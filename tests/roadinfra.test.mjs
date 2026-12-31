@@ -89,11 +89,15 @@ test('高架桥：路线评估/批量施工支持 elev，费用与 setRoad 一�
   assert.equal(res.cost, evElev.cost);
 });
 
-test('红绿灯：只能装在路口（≥3 方向有路），直路/空地/已装格被拒绝；可拆并退费规则正确', () => {
+test('红绿灯默认开启：路口自动有信号灯、直路/空地不能设，可关闭/重开；关闭后不计维护费', () => {
   const c = town();
-  // 空地不能装
-  assert.equal(c.setSignal(40, 40, true).ok, false);
-  // 找直路格（2 方向）不能装
+  c.dirty.graph = true; c._rebuildGraph();
+  // 空地不能设
+  let empty = null;
+  for (let y = 0; y < 48 && !empty; y++) for (let x = 0; x < 48 && !empty; x++) if (!c.road[I(x, y)]) empty = [x, y];
+  assert.ok(empty, '应有空地格');
+  assert.equal(c.setSignal(empty[0], empty[1], true).ok, false);
+  // 找直路格（2 方向）不能设
   let straight = null;
   for (let y = 1; y < GRID - 1 && !straight; y++) for (let x = 1; x < GRID - 1 && !straight; x++) {
     const i = I(x, y);
@@ -103,65 +107,95 @@ test('红绿灯：只能装在路口（≥3 方向有路），直路/空地/已�
     if (bits === 2) straight = [x, y];
   }
   assert.ok(straight, '应存在直路格');
-  const rStraight = c.setSignal(straight[0], straight[1], true);
+  const rStraight = c.setSignal(straight[0], straight[1], false);
   assert.equal(rStraight.ok, false);
   assert.match(rStraight.reason, /路口/);
-  // 找路口装上
-  c._rebuildRoadMasks();
+  // 路口默认已开启（无需安装、不收费）
   let junction = null;
   for (let y = 1; y < GRID - 1 && !junction; y++) for (let x = 1; x < GRID - 1 && !junction; x++) {
     const i = I(x, y);
-    if (!c.road[i]) continue;
-    const m = c.roadMask[i];
-    const bits = (m & 1 ? 1 : 0) + (m & 2 ? 1 : 0) + (m & 4 ? 1 : 0) + (m & 8 ? 1 : 0);
-    if (bits >= 3 && c.canSignalAt(x, y).ok) junction = [x, y];
+    if (c.road[i] && c.isJunction(i)) { junction = [x, y]; break; }
   }
   assert.ok(junction, '应存在路口');
+  const jc = I(junction[0], junction[1]);
+  assert.equal(c.signal[jc], 1, '路口默认信号灯开启');
+  assert.equal(c.signalOn(jc), true);
+  assert.ok(c.signalCount() === c.junctionCount(), '默认所有路口都开启红绿灯');
+  // 重复开启被拒（已是开启态）
+  const again = c.setSignal(junction[0], junction[1], true);
+  assert.equal(again.ok, false);
+  assert.match(again.reason, /已开启/);
+  const upBefore = c.finance.upFac;
+  c.tickDay(1);
+  const upOn = c.finance.upFac;
+  // 关闭：保留路口、灯熄灭（signal=2），不收费
   const m0 = c.money;
-  const ok = c.setSignal(junction[0], junction[1], true);
-  assert.equal(ok.ok, true, '路口应能装红绿灯: ' + ok.reason);
-  assert.equal(ok.cost, SIGNAL.cost);
-  assert.equal(Math.round(m0 - c.money), SIGNAL.cost);
-  assert.equal(c.signal[I(junction[0], junction[1])], 1);
-  assert.equal(c.signalCount(), 1);
-  // 重复装被拒
-  assert.equal(c.setSignal(junction[0], junction[1], true).ok, false);
-  // 拆除（不退全款，直接关掉）
   const off = c.setSignal(junction[0], junction[1], false);
-  assert.equal(off.ok, true);
-  assert.equal(c.signal[I(junction[0], junction[1])], 0);
-  assert.equal(c.signalCount(), 0);
+  assert.equal(off.ok, true, '应可关闭红绿灯: ' + off.reason);
+  assert.equal(off.cost, 0);
+  assert.equal(c.signal[jc], 2, '关闭后为 2（保留关闭标记）');
+  assert.equal(c.signalOn(jc), false);
+  assert.equal(c.signalOff(jc), true);
+  assert.equal(c.isJunction(jc), true, '关闭信号灯不改变路口本身');
+  assert.equal(c.money, m0, '开关红绿灯不收费');
+  c.tickDay(1);
+  assert.ok(c.finance.upFac < upOn, `关闭后路口不计信号灯维护费（${upOn} → ${c.finance.upFac}）`);
+  // 重新开启
+  const on = c.setSignal(junction[0], junction[1], true);
+  assert.equal(on.ok, true);
+  assert.equal(c.signal[jc], 1);
+  // 拆除道路 → 不再是路口 → 信号状态清零（重新成路口会再次默认开启）
+  c.freeMode = true;
+  c.setRoad(junction[0], junction[1], 0);
+  c.dirty.graph = true; c._rebuildGraph();
+  assert.equal(c.signal[jc], 0, '拆路后信号状态清除');
 });
 
-test('红绿灯：装了之后路口拥堵系数被封印（不会超过 capC），并且边权增加等待时间', () => {
+test('红绿灯：开启时路口拥堵封顶且边权加等待；关闭后恢复自由通行（无封顶/无等待）', () => {
   const c = town(150);
-  // 找最拥堵的路口
+  c.dirty.graph = true; c._rebuildGraph();
+  // 找最拥堵的路口（默认已开启）
   let best = -1, bestC = 0, bx = 0, by = 0;
   for (let y = 1; y < GRID - 1; y++) for (let x = 1; x < GRID - 1; x++) {
     const i = I(x, y);
-    if (!c.road[i] || !c.canSignalAt(x, y).ok) continue;
+    if (!c.road[i] || !c.isJunction(i)) continue;
     if (c.congestion[i] > bestC) { bestC = c.congestion[i]; best = i; bx = x; by = y; }
   }
-  assert.ok(best >= 0, '应存在可装灯的路口');
-  // 未装灯时：如果本来就很堵（>1.0），装灯后封顶
-  const r = c.setSignal(bx, by, true);
-  assert.equal(r.ok, true);
-  c.dirty.graph = true;
+  assert.ok(best >= 0, '应存在路口');
+  assert.equal(c.signal[best], 1, '路口默认开启信号灯');
   for (let k = 0; k < 3; k++) c.tickDay(1);
   assert.ok(c.congestion[best] <= SIGNAL.capC + 1e-6, `红绿灯路口拥堵应封顶在 ${SIGNAL.capC}，实际 ${c.congestion[best]}`);
-  // 边权：经过信号灯路口的边，时间应 ≥ 自由流 + waitMin（取 pred 边检查不现实，直接看 rebuildGraph 的 eTime）
+  // 边权：经过开启信号灯路口的边，时间应 ≥ 自由流 + waitMin
   c._rebuildGraph();
-  const { eA, eB, eTime, eCount } = c.edge;
-  let checked = 0;
-  for (let e = 0; e < eCount; e++) {
-    const a = eA[e], b = eB[e];
-    if (c.signal[a] || c.signal[b]) {
-      const base = Math.min(ROAD_DEF[c.road[a]].time, ROAD_DEF[c.road[b]].time);
-      assert.ok(eTime[e] >= base + SIGNAL.waitMin - 1e-6, '信号灯边的时间应包含等待');
-      checked++;
+  let checked = 0, checkedOff = 0;
+  {
+    const { eA, eB, eTime, eCount } = c.edge;
+    for (let e = 0; e < eCount; e++) {
+      const a = eA[e], b = eB[e];
+      if (c.signal[a] === 1 || c.signal[b] === 1) {
+        const base = Math.min(ROAD_DEF[c.road[a]].time, ROAD_DEF[c.road[b]].time);
+        assert.ok(eTime[e] >= base + SIGNAL.waitMin - 1e-6, '信号灯边的时间应包含等待');
+        checked++;
+      }
     }
   }
   assert.ok(checked > 0, '应有经过信号灯路口的边');
+  // 关闭该路口：灯熄灭 → 经过它的边不再加等待；拥堵不再封顶（可能超过 capC）
+  const off = c.setSignal(bx, by, false);
+  assert.equal(off.ok, true);
+  c.dirty.graph = true; c._rebuildGraph();
+  {
+    const { eA, eB, eTime, eCount } = c.edge;
+    for (let e = 0; e < eCount; e++) {
+      const a = eA[e], b = eB[e];
+      if (a === best || b === best) {
+        const base = Math.min(ROAD_DEF[c.road[a]].time, ROAD_DEF[c.road[b]].time);
+        assert.ok(eTime[e] <= base + 1e-6, '关闭信号灯后该路口边不应再加等待时间');
+        checkedOff++;
+      }
+    }
+  }
+  assert.ok(checkedOff > 0, '应检查到关闭路口的边');
 });
 
 test('存档与回归：roadElev / signal 随存档保存；高架和红绿灯在载入后仍生效', () => {
@@ -171,18 +205,19 @@ test('存档与回归：roadElev / signal 随存档保存；高架和红绿灯�
   c.setRoad(w[0], w[1], R_ARTERIAL, { elev: true });
   let j = null;
   for (let y = 1; y < GRID - 1 && !j; y++) for (let x = 1; x < GRID - 1 && !j; x++) {
-    if (c.road[I(x, y)] && c.canSignalAt(x, y).ok) j = [x, y];
+    if (c.road[I(x, y)] && c.isJunction(I(x, y))) j = [x, y];
   }
   assert.ok(j);
-  assert.equal(c.setSignal(j[0], j[1], true).ok, true);
+  // 手动关闭一个路口，验证「关闭」状态也随存档保存
+  assert.equal(c.setSignal(j[0], j[1], false).ok, true);
   const s = JSON.parse(JSON.stringify(c.toJSON()));
   assert.ok(Array.isArray(s.roadElev) && s.roadElev.length === s.rect.w * s.rect.h, '存档按已拥有范围裁剪 roadElev');
   assert.ok(Array.isArray(s.signal) && s.signal.length === s.rect.w * s.rect.h);
   const d = new City(1);
   d.loadJSON(s);
   assert.equal(d.roadElev[I(w[0], w[1])], 1, '高架标记应恢复');
-  assert.equal(d.signal[I(j[0], j[1])], 1, '红绿灯应恢复');
-  assert.equal(d.signalCount(), 1);
+  assert.equal(d.signal[I(j[0], j[1])], 2, '红绿灯关闭状态应恢复');
+  assert.equal(d.signalOn(I(j[0], j[1])), false, '恢复后仍为关闭');
   // 载入后继续模拟不报错
   for (let i = 0; i < 10; i++) d.tickDay(1);
   assert.ok(d.tot.pop > 0);

@@ -698,9 +698,13 @@ export class WorldView {
     this._sigPoleMesh.count = 0; this._sigPoleMesh.frustumCulled = false; this._sigPoleMesh.castShadow = true;
     this.scene.add(this._sigPoleMesh);
     // 灯箱横梁（把各圆灯连成一体）
-    this._sigBarMesh = new THREE.InstancedMesh(barGeo, new THREE.MeshLambertMaterial({ color: 0x252d36 }), 1200);
+    this._sigBarMesh = new THREE.InstancedMesh(barGeo, new THREE.MeshLambertMaterial({ color: 0x2b333d }), 1600);
     this._sigBarMesh.count = 0; this._sigBarMesh.frustumCulled = false;
     this.scene.add(this._sigBarMesh);
+    // 关闭态标牌（亮黄小牌，挂在灯箱下：提示此路口信号灯已关闭）
+    this._sigOffMesh = new THREE.InstancedMesh(barGeo, new THREE.MeshBasicMaterial({ color: 0xf2c037 }), 1600);
+    this._sigOffMesh.count = 0; this._sigOffMesh.frustumCulled = false; this._sigOffMesh.renderOrder = 2;
+    this.scene.add(this._sigOffMesh);
     this._sigDummy = new THREE.Object3D();
   }
 
@@ -708,7 +712,7 @@ export class WorldView {
   _clearSignals() {
     this._signalObjs = [];
     this._signalCount = 0;
-    if (this._sigLampMesh) { this._sigLampMesh.count = 0; this._sigBackMesh.count = 0; this._sigPoleMesh.count = 0; this._sigBarMesh.count = 0; }
+    if (this._sigLampMesh) { this._sigLampMesh.count = 0; this._sigBackMesh.count = 0; this._sigPoleMesh.count = 0; this._sigBarMesh.count = 0; if (this._sigOffMesh) this._sigOffMesh.count = 0; }
   }
 
   // =====================================================================
@@ -722,7 +726,7 @@ export class WorldView {
     for (let k = 0; k < ML.length; k++) {
       const i = ML[k];
       const r = c.road[i];
-      if (r) rs = (rs * 31 + i * 7 + r + (c.roadElev ? (c.roadElev[i] | 0) * 131 : 0) + (c.signal && c.signal[i] ? 17 : 0)) | 0;
+      if (r) rs = (rs * 31 + i * 7 + r + (c.roadElev ? (c.roadElev[i] | 0) * 131 : 0) + (c.signal ? (c.signal[i] | 0) * 17 : 0)) | 0;
       // 地形签名：高度 ×1000 取整参与哈希（地形编辑后触发地表/水面/物件贴地刷新）
       ts = (ts * 31 + Math.round((c.hgt[i] || 0) * 1000)) | 0;
     }
@@ -1989,6 +1993,16 @@ export class WorldView {
       this.hoverMesh.visible = false;
       const def = FAC_DEF[info.facType];
       if (def) this._updateFacGhost(def);
+    } else if (tool === 'signal') {
+      // 红绿灯工具：悬停路口时高亮该格（绿 = 点击关闭 / 蓝 = 点击开启 / 红 = 非路口不可设）
+      const c = this.city;
+      this.hoverMesh.visible = true;
+      this.hoverMesh.scale.set(1, 1, 1);
+      this.hoverMesh.material.opacity = 0.42;
+      this.hoverMesh.position.set(wx(x), this.groundY(cell) + 0.10, wz(y));
+      if (c.isJunction && c.isJunction(cell)) this.hoverMesh.material.color.setHex(c.signal[cell] === 1 ? 0x2ecc71 : 0x2f7de1);
+      else this.hoverMesh.material.color.setHex(0xd23b3b);
+      if (this.facGhost) this.facGhost.visible = false;
     } else {
       this.hoverMesh.visible = false;
       this._updateFacGhost(null);
@@ -2349,13 +2363,14 @@ export class WorldView {
     this._clearSignals();
     const MLs = c.ownedMapList || [];
     const dummy = this._sigDummy;
-    let lampK = 0, backK = 0, poleK = 0, barK = 0;
-    const LAMP_R = 0.30, BACK_R = 0.37, GAP = 0.76;
-    // 四个方向灯组：角点（格内偏移 ±0.5）、灯面法线朝向 yaw（法线 = (sin yaw, cos yaw)）
-    //   来车从北驶入(N，向南开) → 灯面朝北(-z) → yaw = π，立在西北角（来车右侧）
-    //   来车从东驶入(E) → 朝东(+x) → yaw = π/2，立在东北角
-    //   来车从南驶入(S) → 朝南(+z) → yaw = 0，立在东南角
-    //   来车从西驶入(W) → 朝西(-x) → yaw = -π/2，立在西南角
+    let lampK = 0, poleK = 0, barK = 0, offK = 0;
+    // 灯箱：横式四灯（红 / 黄 / 绿 大圆 + 右转小圆），直径 0.58、间距 0.70，互不重叠
+    const LAMP_R = 0.29, SMALL_R = 0.20;
+    const OFF_OFF = [-0.70, 0.0, 0.70];      // 红 / 黄 / 绿 相对灯箱中心的横向偏移
+    const RIGHT_OFF = 1.36;                  // 右转小圆偏移
+    const BOX_CX = 0.30, BOX_W = 2.62, BOX_H = 0.84, BOX_D = 0.26;
+    const ARM_LEN = 0.92;
+    // 四个方向灯组：来车从哪侧驶入 → 灯面朝那侧；灯杆立在来车方向右侧路缘角上
     const groups = [
       { dir: 'N', bit: 1, corner: [-1, -1], yaw: Math.PI },
       { dir: 'E', bit: 2, corner: [1, -1], yaw: Math.PI / 2 },
@@ -2364,79 +2379,102 @@ export class WorldView {
     ];
     for (let q = 0; q < MLs.length; q++) {
       const i = MLs[q];
-      if (!c.signal[i]) continue;
+      const sv = c.signal ? (c.signal[i] | 0) : 0;
+      if (sv !== 1 && sv !== 2) continue;
+      const enabled = sv === 1;
       const x = i % GRID, y = (i / GRID) | 0;
       const px = wx(x), pz = wz(y);
       const gyS = this.groundY(i);
       const elev = c.roadElev ? (c.roadElev[i] | 0) : 0;
       const baseY = gyS + elev * ELEV_H;
       const mask = c.roadMask[i] || 15;
-      const obj = { i, x, y, groups: [] };
+      // 路缘位置：由路口内最宽道路宽度决定（灯杆不侵入行车道）
+      const def = ROAD_DEF[c.road[i]] || ROAD_DEF[1];
+      const curb = Math.min(0.5, Math.max(0.32, (def.width / CELL) * 0.5 + 0.06));
+      const headY = baseY + 2.85;
+      const poleTop = headY + 0.42;
+      const poleH = poleTop - gyS;
+      const obj = { i, x, y, enabled, groups: [] };
       for (let gi = 0; gi < 4; gi++) {
         const gr = groups[gi];
         if (!(mask & gr.bit)) { obj.groups.push(null); continue; }
-        // 灯杆位置：路口角点（略靠路缘内侧 0.42 格）
-        const poleX = px + gr.corner[0] * 0.42 * CELL, poleZ = pz + gr.corner[1] * 0.42 * CELL;
-        const nx = Math.sin(gr.yaw), nz = Math.cos(gr.yaw); // 法线（朝来车）
-        const rx = Math.cos(gr.yaw), rz = -Math.sin(gr.yaw); // 灯组局部“右”（面向来车看时的右？用于横向排布）
-        // 灯箱中心：从灯杆向路口内侧（-右）水平伸出 0.55 单位，高 2.5
-        const hx = poleX - rx * 0.85, hz = poleZ - rz * 0.85;
-        const headY = baseY + 2.65;
-        const entries = [];
-        const specs = [
-          { off: -GAP * 0.56, r: 1.0 },  // 红（左）
-          { off: -GAP / 6, r: 1.0 },    // 黄（中）
-          { off: GAP / 6, r: 1.0 },     // 绿（右）
-          { off: GAP * 0.78, r: 0.72 }, // 右转绿（更小，最右）
-        ];
-        // 灯箱横梁（在灯面后方 0.04）
-        dummy.position.set(hx - nx * 0.07, headY, hz - nz * 0.07);
+        const poleX = px + gr.corner[0] * curb * CELL, poleZ = pz + gr.corner[1] * curb * CELL;
+        const nx = Math.sin(gr.yaw), nz = Math.cos(gr.yaw);   // 灯面法线（朝来车）
+        const rx = Math.cos(gr.yaw), rz = -Math.sin(gr.yaw);  // 灯箱横向右方向
+        // 悬臂：从灯杆顶端向路口内侧水平伸出
+        const hx = poleX - rx * ARM_LEN, hz = poleZ - rz * ARM_LEN;
+        // 灯杆（圆柱，底面落地）
+        dummy.position.set(poleX, gyS + poleH * 0.5, poleZ);
+        dummy.rotation.set(0, 0, 0);
+        dummy.scale.set(1.15, poleH / 3.0, 1.15);
+        dummy.updateMatrix();
+        if (poleK < this._sigPoleMesh.instanceMatrix.count) this._sigPoleMesh.setMatrixAt(poleK++, dummy.matrix);
+        // 悬臂（横杆）
+        dummy.position.set(poleX - rx * (ARM_LEN * 0.5), headY + 0.36, poleZ - rz * (ARM_LEN * 0.5));
         dummy.rotation.set(0, gr.yaw, 0);
-        dummy.scale.set(GAP * 2 + 0.55, 0.86, 0.10);
+        dummy.scale.set(ARM_LEN + 0.1, 0.12, 0.12);
         dummy.updateMatrix();
         if (barK < this._sigBarMesh.instanceMatrix.count) this._sigBarMesh.setMatrixAt(barK++, dummy.matrix);
-        for (const sp of specs) {
-          const cxp = hx + rx * sp.off + nx * 0.05;
-          const czp = hz + rz * sp.off + nz * 0.05;
-          // 背板（深色圆）
-          dummy.position.set(cxp - nx * 0.012, headY, czp - nz * 0.012);
+        // 灯箱外壳（背面/侧面为深灰盒体）
+        dummy.position.set(hx + rx * BOX_CX - nx * 0.02, headY, hz + rz * BOX_CX - nz * 0.02);
+        dummy.rotation.set(0, gr.yaw, 0);
+        dummy.scale.set(BOX_W, BOX_H, BOX_D);
+        dummy.updateMatrix();
+        if (barK < this._sigBarMesh.instanceMatrix.count) this._sigBarMesh.setMatrixAt(barK++, dummy.matrix);
+        // 前面板（比外壳略小、略亮一点的深色板，让灯面像嵌在灯箱里）
+        dummy.position.set(hx + rx * BOX_CX + nx * (BOX_D * 0.5 + 0.005), headY, hz + rz * BOX_CX + nz * (BOX_D * 0.5 + 0.005));
+        dummy.rotation.set(0, gr.yaw, 0);
+        dummy.scale.set(BOX_W - 0.14, BOX_H - 0.14, 0.04);
+        dummy.updateMatrix();
+        if (barK < this._sigBarMesh.instanceMatrix.count) this._sigBarMesh.setMatrixAt(barK++, dummy.matrix);
+        // 底部遮阳檐（细长条，伸出灯面一点，增加层次）
+        dummy.position.set(hx + rx * BOX_CX + nx * (BOX_D * 0.5 + 0.14), headY + BOX_H * 0.5 + 0.03, hz + rz * BOX_CX + nz * (BOX_D * 0.5 + 0.14));
+        dummy.rotation.set(0, gr.yaw, 0);
+        dummy.scale.set(BOX_W - 0.06, 0.06, 0.3);
+        dummy.updateMatrix();
+        if (barK < this._sigBarMesh.instanceMatrix.count) this._sigBarMesh.setMatrixAt(barK++, dummy.matrix);
+        if (!enabled) {
+          // 关闭状态：不点灯；灯箱下方挂一块亮黄小牌提示（灯面保持暗色圆）
+          dummy.position.set(hx + rx * BOX_CX + nx * (BOX_D * 0.5 + 0.03), headY - BOX_H * 0.5 - 0.24, hz + rz * BOX_CX + nz * (BOX_D * 0.5 + 0.03));
           dummy.rotation.set(0, gr.yaw, 0);
-          dummy.scale.set(BACK_R * (sp.r > 0.9 ? 1 : 0.9), BACK_R * (sp.r > 0.9 ? 1 : 0.9), 1);
+          dummy.scale.set(1.0, 0.3, 0.06);
           dummy.updateMatrix();
-          if (backK < this._sigCap) this._sigBackMesh.setMatrixAt(backK++, dummy.matrix);
-          // 圆形灯面
-          dummy.position.set(cxp, headY, czp);
+          if (offK < this._sigOffMesh.instanceMatrix.count) this._sigOffMesh.setMatrixAt(offK++, dummy.matrix);
+        }
+        // 灯面（红 / 黄 / 绿 大圆 + 右转小圆），贴在灯箱正面
+        const entries = [];
+        const faceX = hx + rx * BOX_CX + nx * (BOX_D * 0.5 + 0.03), faceZ = hz + rz * BOX_CX + nz * (BOX_D * 0.5 + 0.03);
+        const allOff = [
+          ...OFF_OFF.map((off) => ({ off, r: LAMP_R })),
+          { off: RIGHT_OFF, r: SMALL_R },
+        ];
+        for (const sp of allOff) {
+          dummy.position.set(faceX + rx * sp.off, headY, faceZ + rz * sp.off);
           dummy.rotation.set(0, gr.yaw, 0);
-          dummy.scale.set(LAMP_R * sp.r, LAMP_R * sp.r, 1);
+          dummy.scale.set(sp.r, sp.r, 1);
           dummy.updateMatrix();
           if (lampK < this._sigCap) {
             this._sigLampMesh.setMatrixAt(lampK, dummy.matrix);
             const cols = this._sigLampMesh.instanceColor.array;
-            cols[lampK * 3] = 0.09; cols[lampK * 3 + 1] = 0.105; cols[lampK * 3 + 2] = 0.125;
+            cols[lampK * 3] = 0.075; cols[lampK * 3 + 1] = 0.09; cols[lampK * 3 + 2] = 0.105;
           }
           entries.push(lampK);
           lampK++;
         }
-        // 灯杆：底部在地面，顶端到灯箱中心（+ 灯帽）
-        dummy.position.set(poleX, gyS + 1.25, poleZ);
-        dummy.rotation.set(0, 0, 0);
-        dummy.scale.set(1, 1, 1);
-        dummy.updateMatrix();
-        if (poleK < this._sigPoleMesh.instanceMatrix.count) this._sigPoleMesh.setMatrixAt(poleK++, dummy.matrix);
         obj.groups.push({ dir: gr.dir, lamps: entries });
       }
       this._signalObjs.push(obj);
     }
     this._sigLampMesh.count = lampK;
-    this._sigBackMesh.count = backK;
+    this._sigBackMesh.count = 0;
     this._sigPoleMesh.count = poleK;
     this._sigBarMesh.count = barK;
+    if (this._sigOffMesh) { this._sigOffMesh.count = offK; this._sigOffMesh.instanceMatrix.needsUpdate = true; }
     this._sigLampMesh.instanceMatrix.needsUpdate = true;
     this._sigLampMesh.instanceColor.needsUpdate = true;
-    this._sigBackMesh.instanceMatrix.needsUpdate = true;
     this._sigPoleMesh.instanceMatrix.needsUpdate = true;
     this._sigBarMesh.instanceMatrix.needsUpdate = true;
-    this._signalCount = this._signalObjs.length;
+    this._signalCount = this._signalObjs.filter((o) => o.enabled).length;
   }
 
   /**
@@ -2449,10 +2487,12 @@ export class WorldView {
     const c = this.city;
     const t = this._simT || 0;
     const cols = this._sigLampMesh.instanceColor.array;
-    const ON = { red: [1.0, 0.16, 0.12], yellow: [1.0, 0.78, 0.08], green: [0.10, 0.90, 0.36] };
-    const OFF = [0.085, 0.10, 0.12];
+    // 亮灯用高饱和纯色（场景开了 ACES 色调映射，低饱和色会被洗成粉/灰）
+    const ON = { red: [1.0, 0.06, 0.03], yellow: [1.0, 0.72, 0.02], green: [0.05, 0.95, 0.26], right: [0.06, 0.62, 0.26] };
+    const OFF = [0.07, 0.085, 0.10];
     for (let q = 0; q < this._signalObjs.length; q++) {
       const o = this._signalObjs[q];
+      if (!o.enabled) continue;
       const cy = signalCycleAt(c, o.i, t);
       for (let gi = 0; gi < 4; gi++) {
         const g = o.groups[gi];
@@ -2463,7 +2503,7 @@ export class WorldView {
         set(redI, st === 'red' ? ON.red : OFF);
         set(yelI, st === 'yellow' ? ON.yellow : OFF);
         set(grnI, st === 'green' ? ON.green : OFF);
-        set(rgtI, st === 'green' ? [0.14, 0.68, 0.32] : OFF);
+        set(rgtI, st === 'green' ? ON.right : OFF);
       }
     }
     this._sigLampMesh.instanceColor.needsUpdate = true;

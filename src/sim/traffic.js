@@ -199,7 +199,7 @@ function edgeCost(city, road, con, truck, bias, e, eOutCell, eTurn, eLen) {
   if (turn === 2) c += 0.5; else if (turn === 1) c += 0.1; else if (turn === 3) c += 1.0;
   const cg = con ? Math.min(1.5, con[j] || 0) : 0;
   if (cg > 0.05) c *= 1 + cg * cg * 1.4;
-  if (city.signal && city.signal[j]) c += 0.32;
+  if (city.signal && city.signal[j] === 1) c += 0.32;
   if (bias > 0) c += bias * ((((e * 2654435761) >>> 0) % 977) / 977);
   return c;
 }
@@ -249,7 +249,7 @@ export function findRoadRoute(city, from, to, opts = {}) {
     if (truck && (rd.lanes <= 1 || rd.pedestrian)) c *= 4.0;
     const cg = con ? Math.min(1.5, con[j] || 0) : 0;
     if (cg > 0.05) c *= 1 + cg * cg * 1.4;
-    if (city.signal && city.signal[j]) c += 0.32;
+    if (city.signal && city.signal[j] === 1) c += 0.32;
     if (stamp[to_n] !== sid || c < dist[to_n]) {
       stamp[to_n] = sid; dist[to_n] = c; prevN[to_n] = -1;
       heap.push(c + heur(j), to_n);
@@ -1008,7 +1008,7 @@ export class TrafficSystem {
     for (let k = 0; k < ML.length; k++) {
       const i = ML[k];
       const r = c.road[i];
-      if (r) s = (s * 31 + i * 7 + r + (c.roadElev ? c.roadElev[i] * 131 : 0) + (c.signal && c.signal[i] ? 17 : 0)) | 0;
+      if (r) s = (s * 31 + i * 7 + r + (c.roadElev ? c.roadElev[i] * 131 : 0) + (c.signal && c.signal[i] === 1 ? 17 : 0)) | 0;
     }
     for (let k = 0; k < c.facilities.length; k++) { const f = c.facilities[k]; s = (s * 31 + f.type * 131 + f.x * 17 + f.y + ((f.lv | 0) || 1) * 997) | 0; }
     for (const l of c.lines) s = (s * 31 + l.cells.length * 7 + (l.cells[0] ? l.cells[0][0] : 0)) | 0;
@@ -1702,7 +1702,7 @@ export class TrafficSystem {
       if (p.s - s0 > look) break;
       const cc = p.cell;
       if (cc === prevCell || cc < 0) { prevS = p.s; continue; }
-      if (sig[cc]) {
+      if (sig[cc] === 1) {
         // 是否正在路口内？若当前已在 cc 中（s0 之后到达 cc 的 waypoint 是当前点）则跳过
         if (p.s - 0.5 > s0 + 0.05) {
           // 灯色按“从哪一侧驶入”判定：行驶方向 dirBetween 转成对向来车（向南行驶 → 从北驶入 'N'）

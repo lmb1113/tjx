@@ -130,6 +130,7 @@ export class UIManager {
             <div class="kv"><span class="k">失业率</span><span class="v" id="kvUnemp">0%</span></div>
             <div class="kv"><span class="k">外部通勤</span><span class="v" id="kvExt">0%</span></div>
             <div class="kv"><span class="k">货运/供给</span><span class="v" id="kvGoods">—</span></div>
+            <div class="kv"><span class="k">红绿灯</span><span class="v" id="kvSig">—</span></div>
           </div>
         </div>
         <div class="card">
@@ -301,6 +302,11 @@ export class UIManager {
       }
       if (btn.dataset.facUp !== undefined) {
         app.upgradeFacilityAt(+btn.dataset.facUp);
+        return;
+      }
+      if (btn.dataset.sigToggle !== undefined) {
+        const c0 = +btn.dataset.sigToggle;
+        app._toggleSignal(c0 % GRID, (c0 / GRID) | 0);
         return;
       }
       if (btn.dataset.tool) {
@@ -749,6 +755,7 @@ export class UIManager {
     this.syncSpeed();
     if (this._inspectCell >= 0) this.showInspect(this._inspectCell, false);
     if (this._subOpen === 'land') this._refreshLandInfo();
+    this._refreshSigKv();
   }
 
   frameUpdate() {
@@ -862,6 +869,7 @@ export class UIManager {
     $('#kvJobs').textContent = fmt(t.jobs) + ' 个';
     $('#kvJobCap').textContent = fmt(t.cCapacity + t.iCapacity) + ' 个';
     $('#kvLabor').textContent = fmt(t.workers) + ' 人';
+    // 红绿灯：路口默认开启，可手动关闭（摘要放在悬停到「最堵路段」时展示，这里保持简洁）
     const uEl = $('#kvUnemp');
     uEl.textContent = pct(t.unempRate);
     uEl.className = 'v ' + (t.unempRate < 0.05 ? 'good' : t.unempRate < 0.12 ? 'warn' : 'bad');
@@ -923,6 +931,7 @@ export class UIManager {
     $('#kvJobs').textContent = fmt(t.jobs) + ' 个';
     $('#kvJobCap').textContent = fmt(t.cCapacity + t.iCapacity) + ' 个';
     $('#kvLabor').textContent = fmt(t.workers) + ' 人';
+    // 红绿灯：路口默认开启，可手动关闭（摘要放在悬停到「最堵路段」时展示，这里保持简洁）
     const uEl = $('#kvUnemp');
     uEl.textContent = pct(t.unempRate);
     uEl.className = 'v ' + (t.unempRate < 0.05 ? 'good' : t.unempRate < 0.12 ? 'warn' : 'bad');
@@ -933,6 +942,17 @@ export class UIManager {
     const gEl = $('#kvGoods');
     gEl.textContent = g < 0.92 ? '货物短缺 ' + g.toFixed(2) : g > 1.08 ? '货物过剩 ' + g.toFixed(2) : '均衡 ' + g.toFixed(2);
     gEl.className = 'v ' + (g < 0.92 || g > 1.08 ? 'warn' : 'good');
+    this._refreshSigKv();
+  }
+
+  /** 红绿灯摘要：开启 / 关闭 / 路口总数（路口默认开启，可在「红绿灯」工具或查看面板里关闭） */
+  _refreshSigKv() {
+    const c = this.app.city;
+    const el = $('#kvSig');
+    if (!el) return;
+    const on = c.signalCount(), off = c.signalOffCount(), jn = c.junctionCount();
+    el.textContent = jn === 0 ? '无路口' : off > 0 ? `${on} 开 / ${off} 关（${jn} 路口）` : `${on} 开（${jn} 路口）`;
+    el.className = 'v ' + (off > 0 ? 'warn' : '');
   }
 
   refreshFinance() {
@@ -1017,10 +1037,10 @@ export class UIManager {
       rows.push(['车道 / 路宽', `${effLanes} 车道${effLanes !== def.lanes ? '（手动覆盖）' : ''} · 路宽 ${def.width.toFixed(1)} 单位（单车道 ${def.laneW.toFixed(1)}）· 限速 ${def.speed} km/h`]);
       rows.push(['临街许可', def.zoning ? `可临街地块 ≤ ${def.maxFrontage} 分区格宽` : '不临街（两侧不能规划/建房）']);
       // 单行方向 / 节点类型
-      const rd = c.roadDir ? c.roadDir[cell] : 0;
-      if (rd) {
+      const rdir = c.roadDir ? c.roadDir[cell] : 0;
+      if (rdir) {
         const DN = { 1: '北 ↑', 2: '东 →', 4: '南 ↓', 8: '西 ←' };
-        rows.push(['单行道', `仅允许 ${DN[rd] || rd} 行驶（反方向车辆需绕行）`]);
+        rows.push(['单行道', `仅允许 ${DN[rdir] || rdir} 行驶（反方向车辆需绕行）`]);
       } else {
         rows.push(['通行方向', '双向']);
       }
@@ -1039,21 +1059,27 @@ export class UIManager {
       } else if (c.connections && c.connections.length === 0) {
         rows.push(['连接状态', '⚠ 没有城市连接口：外来人口/车流进不来']);
       }
+
+      // 路口红绿灯数量摘要（右侧交通视图 / 顶栏不需要，这里放在道路行末尾不占空间）
       rows.push(['饱和度', Math.round(c.congestion[cell] * 100) + '%（≥100% 拥堵）']);
       rows.push(['日流量', fmt(c.trafficMod[cell]) + ' 次/天']);
       rows.push(['单格容量', def.cap + ' 次/天']);
       rows.push(['行程时间系数', c.travelTime[cell].toFixed(2) + 'x']);
       if (onElev) rows.push(['结构', `高架 ${elevLv} 级 · 桥面 +${elevLv * 3} 单位（最高 ${3 * 3}）· 桥墩 + 引桥坡道`]);
-      if (c.signal && c.signal[cell]) {
+      const junc = c.isJunction ? c.isJunction(cell) : false;
+      const sv = c.signal ? (c.signal[cell] | 0) : 0;
+      if (junc && sv === 1) {
         // 四向独立相位：显示当前放行方向 / 倒计时 / 各方向灯色（红/黄/绿）
         const tt = this.app.world ? (this.app.world._simT || 0) : 0;
         const cy = signalCycleAt(c, cell, tt);
         const DIRN = { N: '北', E: '东', S: '南', W: '西' };
         const CN = { red: '红灯', yellow: '黄灯', green: '绿灯', off: '无路' };
         const stTxt = SIG_DIRS.map((d) => `${DIRN[d]}${CN[cy.states[d]]}`).join(' · ');
-        rows.push(['信号灯', `四向独立相位：${phaseName(cy)} · 剩余 ${cy.remain.toFixed(1)}s（周期 ${cy.cycleLen.toFixed(1)}s）`]);
+        rows.push(['信号灯', `开启 · ${phaseName(cy)} ${cy.remain.toFixed(1)}s（周期 ${cy.cycleLen.toFixed(1)}s）`]);
         rows.push(['四向灯色', stTxt]);
         rows.push(['信号规则', '红停 · 黄判断 · 绿行；绿灯时长按该方向进口拥堵自适应；右转随本向绿灯']);
+      } else if (junc && sv === 2) {
+        rows.push(['信号灯', '已关闭 · 车辆自由通行，不限灯、不封顶拥堵']);
       }
     } else if (z !== 0) {
       const zd = ZONE_DEF[z];
@@ -1104,6 +1130,13 @@ export class UIManager {
       rows.push(['分区细格', `${ZGRID}×${ZGRID} 格（每格 ${ZCELL} 世界单位，每模拟格 2×2）`]);
       desc = '空地。分区需贴着支路/干道两侧（纵深最多 ' + ZONE_DEPTH + ' 个分区格）；建筑只能从临街第一排分区格生长。';
     }
+    // 路口红绿灯开关按钮（查看模式下点选路口后出现）
+    let sigAction = '';
+    if (ft === 0 && c.road[cell] !== 0 && c.isJunction && c.isJunction(cell)) {
+      const sv = c.signal ? (c.signal[cell] | 0) : 0;
+      const on = sv === 1;
+      sigAction = `<div class="fac-act"><button class="btn-mini sig${on ? ' on' : ' off'}" id="btnSigToggle" data-sig-toggle="${cell}" title="切换该路口的红绿灯开关（路口默认开启）">${on ? '关闭红绿灯' : '开启红绿灯'}</button><span class="fac-hint">${on ? '当前：开启（红灯停/绿灯行）' : '当前：已关闭（自由通行）'}</span></div>`;
+    }
     // 设施升级操作按钮（查看模式下点选设施后出现）
     let facActions = '';
     if (ft !== 0) {
@@ -1121,6 +1154,7 @@ export class UIManager {
     box.innerHTML = `
       <div class="ih"><span class="badge" style="background:${color};color:#0b1118">${badge}</span><span class="title">${title}</span><span class="coords">(${x}, ${y})</span></div>
       ${rows.map(([k, v]) => `<div class="irow"><span>${k}</span><span>${v}</span></div>`).join('')}
+      ${sigAction}
       ${facActions}
       <div class="idesc">${desc}</div>`;
     box.classList.add('show');

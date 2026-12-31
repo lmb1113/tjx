@@ -129,7 +129,8 @@ export class City {
     this.roadDir = new Uint8Array(N);
     // 道路车道数覆盖：0 = 按道路类型默认（ROAD_DEF.lanes）；1..8 = 手动设置的车道数
     this.roadLanes = new Uint8Array(N);
-    this.signal = new Uint8Array(N);   // 1 = 路口已装红绿灯
+    // 红绿灯状态：0 = 非路口（无信号）；1 = 开启（路口默认自动开启）；2 = 玩家手动关闭（保留路口，不参与信号控制）
+    this.signal = new Uint8Array(N);
     this.facType = new Uint8Array(N); // 设施占用（FAC_DEF.id）
     this.facIdx = new Int16Array(N).fill(-1);
 
@@ -743,35 +744,64 @@ export class City {
     return { ok: true, cost, action: 'upgrade' };
   }
 
-  /** 该格是否可装红绿灯（必须是路口：≥3 个方向有路） */
+  /** 该格的路口类型：返回有路的方向数（0..4）；≥3 即丁字/十字路口（默认配红绿灯） */
+  junctionArms(cell) {
+    const m = this.roadMask ? this.roadMask[cell] : 0;
+    return (m & 1 ? 1 : 0) + (m & 2 ? 1 : 0) + (m & 4 ? 1 : 0) + (m & 8 ? 1 : 0);
+  }
+  /** 该格是否路口（≥3 个方向有路） */
+  isJunction(cell) { return this.road[cell] !== 0 && this.junctionArms(cell) >= 3; }
+  /** 该格红绿灯是否开启（路口默认开启；手动关闭为 false） */
+  signalOn(cell) { return this.signal[cell] === 1; }
+  /** 该格红绿灯是否被玩家手动关闭（仅对路口有效） */
+  signalOff(cell) { return this.signal[cell] === 2; }
+
+  /** 该格是否可设置红绿灯（必须是路口：≥3 个方向有路）；返回 { ok, on, disabled } 供界面展示当前开关态 */
   canSignalAt(x, y) {
     if (!this.inb(x, y)) return { ok: false, reason: '超出地图' };
     const i = y * GRID + x;
     if (!this.road[i]) return { ok: false, reason: '只能装在道路路口上' };
-    if (this.signal[i]) return { ok: false, reason: '这里已经有红绿灯了' };
-    const m = this.roadMask[i];
+    const m = this.roadMask ? this.roadMask[i] : 0;
     const bits = (m & 1 ? 1 : 0) + (m & 2 ? 1 : 0) + (m & 4 ? 1 : 0) + (m & 8 ? 1 : 0);
     if (bits < 3) return { ok: false, reason: '红绿灯只能装在路口（丁字/十字路口）' };
-    return { ok: true };
+    return { ok: true, on: this.signal[i] === 1, disabled: this.signal[i] === 2 };
   }
 
-  /** 在路口装红绿灯 */
+  /**
+   * 控制路口红绿灯开 / 关（默认路口自动开启，所以这里只需切换状态，不收安装费）：
+   *   on = true  → 开启（signal = 1）：四向独立相位、车辆按灯停行、路口拥堵封顶、边权加等待
+   *   on = false → 关闭（signal = 2）：保留路口但信号灯熄灯，车辆自由通行、不封顶拥堵、不加等待
+   * 返回 { ok, on, cost: 0 } 或失败原因（非路口 / 已是目标状态）。
+   */
   setSignal(x, y, on = true) {
     if (!this.inb(x, y)) return { ok: false, reason: '超出地图' };
     const i = y * GRID + x;
+    if (!this.road[i]) return { ok: false, reason: '这里没有道路' };
+    const m = this.roadMask ? this.roadMask[i] : 0;
+    const bits = (m & 1 ? 1 : 0) + (m & 2 ? 1 : 0) + (m & 4 ? 1 : 0) + (m & 8 ? 1 : 0);
+    if (bits < 3) return { ok: false, reason: '红绿灯只能装在路口（丁字/十字路口）' };
     if (on) {
-      const c = this.canSignalAt(x, y);
-      if (!c.ok) return c;
-      if (this.money < SIGNAL.cost && !this.freeMode) return { ok: false, reason: '资金不足' };
-      this.money -= SIGNAL.cost;
+      if (this.signal[i] === 1) return { ok: false, reason: '该路口红绿灯已开启', already: true, on: true };
       this.signal[i] = 1;
       this.dirty.graph = true;
-      return { ok: true, cost: SIGNAL.cost };
+      return { ok: true, cost: 0, on: true };
     }
-    if (!this.signal[i]) return { ok: false, reason: '这里没有红绿灯' };
-    this.signal[i] = 0;
+    if (this.signal[i] !== 1) return { ok: false, reason: '该路口红绿灯已关闭', already: true, on: false };
+    this.signal[i] = 2;
     this.dirty.graph = true;
-    return { ok: true, cost: 0 };
+    return { ok: true, cost: 0, on: false };
+  }
+
+  /** 切换某路口红绿灯的开 / 关状态（工具点击用）；返回 setSignal 结果并带 action:'on'|'off' */
+  toggleSignal(x, y) {
+    if (!this.inb(x, y)) return { ok: false, reason: '超出地图' };
+    const i = y * GRID + x;
+    if (!this.road[i]) return { ok: false, reason: '这里没有道路' };
+    if (!this.isJunction(i)) return { ok: false, reason: '红绿灯只能装在路口（丁字/十字路口）' };
+    const on = this.signal[i] !== 1;
+    const r = this.setSignal(x, y, on);
+    if (r.ok) r.action = on ? 'on' : 'off';
+    return r;
   }
 
   /** 设置某格道路的单行方向：dir = 0 双向 / 1=N / 2=E / 4=S / 8=W（与 roadMask 位一致） */
@@ -823,11 +853,25 @@ export class City {
     return null;
   }
 
-  /** 红绿灯数量 */
+  /** 已开启红绿灯的路口数量 */
   signalCount() {
     let n = 0;
     const L = this.ownedMapList;
-    for (let k = 0; k < L.length; k++) { const i = L[k]; if (this.signal[i]) n++; }
+    for (let k = 0; k < L.length; k++) { const i = L[k]; if (this.signal[i] === 1) n++; }
+    return n;
+  }
+  /** 被手动关闭红绿灯的路口数量 */
+  signalOffCount() {
+    let n = 0;
+    const L = this.ownedMapList;
+    for (let k = 0; k < L.length; k++) { const i = L[k]; if (this.signal[i] === 2) n++; }
+    return n;
+  }
+  /** 路口总数（应配红绿灯的路口：≥3 个方向有路） */
+  junctionCount() {
+    let n = 0;
+    const L = this.ownedMapList;
+    for (let k = 0; k < L.length; k++) { const i = L[k]; if (this.isJunction(i)) n++; }
     return n;
   }
 
@@ -1836,6 +1880,16 @@ export class City {
         if (mx !== road[i]) road[i] = mx;
       }
     }
+    // 红绿灯默认规则：任何 ≥3 个方向有路的路口（丁字/十字）默认开启信号灯（signal=1）；
+    //   玩家手动关闭的保留 signal=2；不再是路口（拆路/改型）的清除（含关闭标记，以后重新成路口会再次默认开启）
+    const sgA = this.signal;
+    for (let k = 0; k < this.ownedMapList.length; k++) {
+      const i = this.ownedMapList[k];
+      const m = mask[i];
+      const arms = m ? ((m & 1 ? 1 : 0) + (m & 2 ? 1 : 0) + (m & 4 ? 1 : 0) + (m & 8 ? 1 : 0)) : 0;
+      if (arms >= 3) { if (sgA[i] === 0) sgA[i] = 1; }
+      else if (sgA[i] !== 0) sgA[i] = 0;
+    }
     // 单行方向清理：道路被拆/改型后，单行方向若指向已没有路臂的方向 → 清为双向（避免“单行到死路”）
     const rdir = this.roadDir;
     const rlanes = this.roadLanes;
@@ -2009,16 +2063,16 @@ export class City {
         if (m & 2) {
           const j = i + 1, rb = road[j];
           eA[k] = i; eB[k] = j;
-          eTime[k] = Math.min(ROAD_DEF[ra].time, ROAD_DEF[rb].time) + (this.signal[i] || this.signal[j] ? SIGNAL.waitMin : 0);
-          eCap[k] = Math.min(ROAD_DEF[ra].cap, ROAD_DEF[rb].cap) * (this.signal[i] || this.signal[j] ? SIGNAL.capMul : 1) * this._laneCapFactor(i, j);
+          eTime[k] = Math.min(ROAD_DEF[ra].time, ROAD_DEF[rb].time) + (this.signal[i] === 1 || this.signal[j] === 1 ? SIGNAL.waitMin : 0);
+          eCap[k] = Math.min(ROAD_DEF[ra].cap, ROAD_DEF[rb].cap) * (this.signal[i] === 1 || this.signal[j] === 1 ? SIGNAL.capMul : 1) * this._laneCapFactor(i, j);
           eType[k] = Math.min(ra, rb);
           k++;
         }
         if (m & 4) {
           const j = i + GRID, rb = road[j];
           eA[k] = i; eB[k] = j;
-          eTime[k] = Math.min(ROAD_DEF[ra].time, ROAD_DEF[rb].time) + (this.signal[i] || this.signal[j] ? SIGNAL.waitMin : 0);
-          eCap[k] = Math.min(ROAD_DEF[ra].cap, ROAD_DEF[rb].cap) * (this.signal[i] || this.signal[j] ? SIGNAL.capMul : 1) * this._laneCapFactor(i, j);
+          eTime[k] = Math.min(ROAD_DEF[ra].time, ROAD_DEF[rb].time) + (this.signal[i] === 1 || this.signal[j] === 1 ? SIGNAL.waitMin : 0);
+          eCap[k] = Math.min(ROAD_DEF[ra].cap, ROAD_DEF[rb].cap) * (this.signal[i] === 1 || this.signal[j] === 1 ? SIGNAL.capMul : 1) * this._laneCapFactor(i, j);
           eType[k] = Math.min(ra, rb);
           k++;
         }
@@ -2109,7 +2163,7 @@ export class City {
     // 车道有向图（车辆寻路用）：与路网图同步重建；路网/设施变化会改变签名，车辆系统据此刷新候选池
     buildLaneGraph(this);
     let ms = (ec * 131 + this.network.cells * 7) | 0;
-    for (let k = 0; k < ML.length; k++) { const i = ML[k]; if (road[i]) ms = (ms * 31 + i + road[i] * 17 + (this.roadElev ? this.roadElev[i] * 131 : 0) + (this.roadDir ? this.roadDir[i] * 71 : 0) + (this.roadLanes ? this.roadLanes[i] * 43 : 0)) | 0; }
+    for (let k = 0; k < ML.length; k++) { const i = ML[k]; if (road[i]) ms = (ms * 31 + i + road[i] * 17 + (this.roadElev ? this.roadElev[i] * 131 : 0) + (this.roadDir ? this.roadDir[i] * 71 : 0) + (this.roadLanes ? this.roadLanes[i] * 43 : 0) + (this.signal[i] * 53)) | 0; }
     for (let k = 0; k < this.facilities.length; k++) { const f = this.facilities[k]; ms = (ms * 31 + f.type * 131 + f.x * 17 + f.y + ((f.lv | 0) || 1) * 997) | 0; }
     this._roadMetaSigVal = ms;
   }
@@ -2720,7 +2774,7 @@ export class City {
         if (c > con[i]) con[i] = c;
       }
       // 红绿灯路口：通行能力被封顶（不会无限恶化），但也意味着有上限延迟
-      if (this.signal[i] && con[i] > SIGNAL.capC) con[i] = SIGNAL.capC;
+      if (this.signal[i] === 1 && con[i] > SIGNAL.capC) con[i] = SIGNAL.capC;
       if (con[i] > 1.6) con[i] = 1.6;
     }
     // 道路格的行程时间系数（1 = 畅通）
@@ -2851,6 +2905,9 @@ export class City {
     this._updateHappiness();
     this._grow(dt);
     this._syncPop(); // 生长/升级当天就有容量（避免刚建好的楼当天容量为 0）
+    // 人口/岗位容量变化后重新匹配一次就业：让 transit/commuters 与当天最终 workers 保持一致，
+    // 这样存档后再读档（loadJSON 末尾会按同样公式重算）不会与连续模拟产生漂移。
+    this._matchLabor();
     this._budget(dt);
     this._stats(dt);
     this.day += dt;
@@ -3349,7 +3406,7 @@ export class City {
     let upRoad = 0;
     { const L = this.ownedMapList; for (let k = 0; k < L.length; k++) { const i = L[k]; if (this.road[i]) upRoad += roadUpkeep(this.road[i], this.roadElev[i] | 0); } }
     let upFac = 0;
-    { const L = this.ownedMapList; for (let k = 0; k < L.length; k++) { const i = L[k]; if (this.signal[i]) upFac += SIGNAL.upkeep; } }
+    { const L = this.ownedMapList; for (let k = 0; k < L.length; k++) { const i = L[k]; if (this.signal[i] === 1) upFac += SIGNAL.upkeep; } }
     for (const f of this.facilities) upFac += facStat(FAC_DEF[f.type], facLvOf(f)).upkeep;
     for (const l of this.lines) upFac += TRANSIT.lineTypes[l.type].upkeep * l.len;
     for (const t of this.tracks) upFac += TRANSIT[t.type].upkeep * t.len;
@@ -3417,8 +3474,9 @@ export class City {
     const b = this.ownedBounds();
     const x0 = b.x0, y0 = b.y0, w = b.x1 - x0 + 1, h = b.y1 - y0 + 1;
     const cutM = (arr) => { const out = new Array(w * h); for (let y = 0; y < h; y++) { const row = (y0 + y) * GRID + x0; for (let x = 0; x < w; x++) out[y * w + x] = arr[row + x]; } return out; };
-    const M = (v) => (typeof v === 'number' ? Math.round(v * 100) / 100 : v);
+    const M = (v) => (typeof v === 'number' ? Math.round(v * 10000) / 10000 : v);
     const cutMapR = (arr) => { const out = new Array(w * h); for (let y = 0; y < h; y++) { const row = (y0 + y) * GRID + x0; for (let x = 0; x < w; x++) out[y * w + x] = M(arr[row + x]); } return out; };
+    const cutMapF = (arr) => { const out = new Array(w * h); for (let y = 0; y < h; y++) { const row = (y0 + y) * GRID + x0; for (let x = 0; x < w; x++) out[y * w + x] = arr[row + x]; } return out; };
     const zw = w * ZSUB, zh = h * ZSUB, zx0 = x0 * ZSUB, zy0 = y0 * ZSUB;
     const cutZ = (arr) => { const out = new Array(zw * zh); for (let y = 0; y < zh; y++) { const row = (zy0 + y) * ZGRID + zx0; for (let x = 0; x < zw; x++) out[y * zw + x] = arr[row + x]; } return out; };
     const cutZF = (arr) => { const out = new Array(zw * zh); for (let y = 0; y < zh; y++) { const row = (zy0 + y) * ZGRID + zx0; for (let x = 0; x < zw; x++) out[y * zw + x] = M(arr[row + x]); } return out; };
@@ -3436,11 +3494,14 @@ export class City {
       root: cutZ(this.lotRoot), unit: cutZ(this.lotUnit), span: cutZ(this.lotSpan), side: cutZ(this.lotSide),
       depth: cutZ(this.lotDepth), style: cutZ(this.bldStyle),
       lx0: cutZ(this.lotX0), ly0: cutZ(this.lotY0),
+      jobsC: cutZF(this.jobsC), jobsI: cutZF(this.jobsI), reach: cutZF(this.reachCap), transit: cutZF(this.transit),
       money: this.money, tax: this.tax, day: this.day, clock: this.clock, milestone: this.milestone, history: this.history,
       rngState: this.rng.s,
       happiness: this.happiness,
+      demandR: this.demand.R, demandC: this.demand.C, demandI: this.demand.I,
+      eduBoost: this.eduBoost, parkBoost: this.parkBoost,
       util: JSON.parse(JSON.stringify(this.util)),
-      congestion: cutMapR(this.congestion),
+      congestion: cutMapF(this.congestion),
       lines: this.lines.map((l) => ({ id: l.id, type: l.type, cells: l.cells })),
       tracks: this.tracks.map((t) => ({ id: t.id, type: t.type, cells: t.cells })),
     };
@@ -3479,6 +3540,9 @@ export class City {
       putZ(s.dwellers, this.dwellers);
       putZ(s.root, this.lotRoot); putZ(s.unit, this.lotUnit); putZ(s.span, this.lotSpan); putZ(s.side, this.lotSide);
       putZ(s.depth, this.lotDepth); putZ(s.style, this.bldStyle);
+      putZ(s.jobsC, this.jobsC); putZ(s.jobsI, this.jobsI);
+      if (s.reach) { putZ(s.reach, this.reachCap); const ZLr = this.ownedZoneList; for (let q = 0; q < ZLr.length; q++) { const a = ZLr[q]; if (this.bldLvl[a] > 0 && this.zone[a] === Z_R) this._scanned[a] = 1; } }
+      if (s.transit) putZ(s.transit, this.transit);
       putZ(s.lx0, this.lotX0); putZ(s.ly0, this.lotY0);
       if (s.congestion) putM(s.congestion, this.congestion);
       // 已购区域的地形类型以存的数据为准；未购区域保持由高度场派生
@@ -3577,6 +3641,10 @@ export class City {
     }
     this.dirty.transit = true;
     if (typeof s.happiness === 'number') this.happiness = s.happiness;
+    if (typeof s.demandR === 'number') { this.demand.R = s.demandR; this.demand.C = s.demandC; this.demand.I = s.demandI; }
+    if (typeof s.eduBoost === 'number') this.eduBoost = s.eduBoost;
+    if (typeof s.parkBoost === 'number') this.parkBoost = s.parkBoost;
+    if (typeof s.rngState === 'number') this.rng.s = s.rngState >>> 0;
     if (s.util) for (const k of Object.keys(this.util)) if (s.util[k]) Object.assign(this.util[k], s.util[k]);
     this.dirty.graph = true;
     this.dirty.coverage = true;
@@ -3584,6 +3652,9 @@ export class City {
     this._rebuildGraph();
     this._rebuildCoverage();
     this._syncPop();
+    // 与 tickDay 同序：先 _applyTransit（算 hubBonus 等，影响 _computeJobs 的岗位目标），再 _computeJobs → _matchLabor，
+    // 这样读档后的 transit / commuters / 岗位数与连续模拟城市完全一致（存档确定性）。
+    this._applyTransit();
     this._computeJobs();
     this._matchLabor();
   }

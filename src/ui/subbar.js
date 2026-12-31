@@ -29,7 +29,7 @@ export function roadSubHtml(app) {
     ${row('快速 / 过境', [8, 3])}
     <div class="sub-row">
       <span class="sub-label">其它</span>
-      <button class="sub-btn${app.tool === 'signal' ? ' on' : ''}" data-tool="signal" title="红绿灯（四向独立红/黄/绿圆灯相位，含右转指示）：只能装在路口（≥3 个方向有路）；封顶该路口拥堵，车辆按灯色在停车线前停/行">红绿灯</button>
+      <button class="sub-btn${app.tool === 'signal' ? ' on' : ''}" data-tool="signal" title="红绿灯：路口（丁字/十字，≥3 个方向有路）默认开启；点路口可关闭 / 重新开启。开启时四向独立相位放行、封顶拥堵；关闭时灯熄灭、车辆自由通行">红绿灯</button>
       <span class="sub-tip">道路类型可在同一路段互相覆盖切换（按差价结算）；小巷最便宜、步行街最慢但商业氛围好、林荫大道沿线地价高、快速路/高速不临街</span>
     </div>
     <div class="sub-row">

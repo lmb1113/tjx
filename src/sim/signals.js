@@ -86,10 +86,15 @@ export function signalCycleAt(city, cell, t) {
   return { phase, remain, cyclePos: p0, cycleLen: T, active, activeState, states, order, mask };
 }
 
-/** 某路口某方向在时刻 t 的灯色：'green' | 'yellow' | 'red' | 'off'（无灯 / 该方向无路） */
+/** 某路口某方向在时刻 t 的灯色：'green' | 'yellow' | 'red' | 'off'（无灯 / 已关闭 / 该方向无路） */
 export function signalStateAt(city, cell, t, dir) {
-  if (!city.signal || !city.signal[cell]) return 'off';
+  // signal: 1 = 开启；0/2 = 无信号 / 玩家关闭 → 不限制车辆
+  if (!city.signal || city.signal[cell] !== 1) return 'off';
   return signalCycleAt(city, cell, t).states[dir] || 'off';
+}
+/** 该路口红绿灯是否开启（1 = 开；2 = 手动关闭；0 = 非路口） */
+export function signalEnabled(city, cell) {
+  return !!(city.signal && city.signal[cell] === 1);
 }
 
 /**

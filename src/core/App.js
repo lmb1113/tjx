@@ -924,7 +924,7 @@ export class App {
     if (this.world.setFacilitySelected) this.world.setFacilitySelected(-1);
     this.ui.syncTool();
     if (this.tool === 'road') this.ui.toast('修路', '按住左键拖拽画线；路线按当前角度吸附栅格化，松开即施工' + (this.roadElev ? `（高架 ${this.roadElev} 级：PageUp/PageDown 调高度）` : '（PageUp/PageDown 调道路高度）'), 'info', 2600);
-    if (this.tool === 'demolish') this.ui.toast('拆除', '按住左键拖拽 / 点击推掉建筑、道路与设施（推土机已就位）', 'info', 2400);
+    if (this.tool === 'demolish') this.ui.toast('拆除', '按住左键拖拽 / 点击推掉建筑、道路与设施（推土机已就位）；红绿灯在「红绿灯」工具里开关', 'info', 2400);
     if (this.tool === 'land') {
       const c = this.city;
       this.ui.toast('购买地块', `点击「未购买」的大格子购买（需与已拥有地块相邻）：世界 ${PARCEL_GRID}×${PARCEL_GRID} = ${PARCEL_COUNT} 块 ${PARCEL}×${PARCEL} 地块，当前已拥有 ${c.parcelsOwned} 块`, 'info', 3200);
@@ -947,6 +947,9 @@ export class App {
     }
     if (this.tool === 'laneedit') {
       this.ui.toast('车道设置', '先选车道数（默认/2/4/6），再点道路：手动覆盖该段车道数（影响通行容量与车道线）', 'info', 3000);
+    }
+    if (this.tool === 'signal') {
+      this.ui.toast('红绿灯', '路口默认开启红绿灯（四向独立相位）；点击路口可关闭 / 重新开启信号灯', 'info', 3000);
     }
   }
 
@@ -1064,9 +1067,7 @@ export class App {
     if (this.tool === 'signal') {
       if (cell === this._lastPaintCell) return;
       this._lastPaintCell = cell;
-      const r = this.city.setSignal(cx, cy, true);
-      if (r.ok) { this._changed = true; this.world.rebuildAll(); this.ui.toast('红绿灯', '已安装在路口：四向独立红/黄/绿相位（含右转）；车辆在停车线前按灯色停/行', 'ok', 1800); }
-      else if (r.reason) this.ui.toast('无法安装红绿灯', r.reason, 'warn', 1500);
+      this._toggleSignal(cx, cy);
       return;
     }
     if (this.tool === 'facility') {
@@ -1094,6 +1095,32 @@ export class App {
       }
     }
     if (any) { this._changed = true; this.world.syncBlocks(); }
+  }
+
+  /**
+   * 切换某路口红绿灯开 / 关（信号工具点击用）：
+   *   - 非路口 → 提示只能装在路口
+   *   - 开启 → 关闭（保留路口，信号灯熄灯、车辆自由通行、不再封顶拥堵/不加等待）
+   *   - 关闭 → 开启
+   * 红绿灯是路口的默认配置（无需安装费），这里只做开关切换。
+   */
+  _toggleSignal(x, y) {
+    const c = this.city;
+    const r = c.toggleSignal(x, y);
+    if (r.ok) {
+      this._changed = true;
+      // 路网/车道图/信号相位都依赖开关状态：重算图 + 覆盖，再重建渲染（灯盘/灯杆）
+      c.dirty.graph = true;
+      c._rebuildGraph();
+      this.world.rebuildAll();
+      this.ui.refreshAll();
+      if (r.action === 'off') this.ui.toast('红绿灯 · 已关闭', `路口 (${x}, ${y})：信号灯熄灭，车辆自由通行（不再封顶拥堵、不增加等待）；再次点击可重新开启`, 'info', 2400);
+      else this.ui.toast('红绿灯 · 已开启', `路口 (${x}, ${y})：四向独立红/黄/绿相位（含右转），车辆按灯色在停车线前停/行`, 'ok', 2200);
+      if (this._inspectCell >= 0) this.ui.showInspect(this._inspectCell, false);
+    } else if (r.reason) {
+      this.ui.toast('红绿灯', r.reason, 'warn', 1600);
+    }
+    return r;
   }
 
   /** 单格修路时自动延长 1 格（若新路格是断头且前方为空地且可建）——提高手绘体验 */
@@ -1133,7 +1160,6 @@ export class App {
 
   _demolish(x, y) {
     const i = y * GRID + x;
-    if (this.city.signal[i]) { this.city.setSignal(x, y, false); return { ok: true }; }
     if (this.city.removeLineAt(x, y)) { this.world.rebuildAll(); return { ok: true }; }
     if (this.city.facType[i] !== 0) { this.city.removeFacilityAt(i); if (this.world.refreshFacilities) this.world.refreshFacilities(); else this.world.onFacilityRemoved(); return { ok: true }; }
     if (this.city.road[i] !== 0) return this.city.setRoad(x, y, 0);
