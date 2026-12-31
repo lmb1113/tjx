@@ -180,6 +180,39 @@ function terrainShovel() {
   `;
 }
 
+/** 节点编辑（四向箭头 + 小圆点） */
+function nodeMove() {
+  return `
+    <g fill="${YEL}" ${HALO}>
+      <circle cx="18" cy="18" r="4.2"/>
+    </g>
+    <g fill="${DARK}">
+      <circle cx="18" cy="18" r="2.1"/>
+    </g>
+    ${darkLine('M18 6.5 V11', 2.6, 2.4)}
+    ${darkLine('M18 25 V29.5', 2.6, 2.4)}
+    ${darkLine('M6.5 18 H11', 2.6, 2.4)}
+    ${darkLine('M25 18 H29.5', 2.6, 2.4)}
+  `;
+}
+
+/** 单行道（箭头圆牌） */
+function oneWay() {
+  return `
+    <circle cx="18" cy="18" r="10.5" fill="${YEL}" ${HALO}/>
+    <path d="M11.5 18 H23 M18.5 12.5 L24 18 L18.5 23.5" fill="none" stroke="${DARK}" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+  `;
+}
+
+/** 车道设置（三条平行车道线 + 箭头） */
+function laneEdit() {
+  return `
+    <rect x="8" y="8" width="20" height="20" rx="5" fill="${YEL}" ${HALO}/>
+    <path d="M12.5 13.5 H23.5 M12.5 18 H23.5 M12.5 22.5 H23.5" stroke="${DARK}" stroke-width="2" stroke-linecap="round" stroke-dasharray="4 2.6"/>
+    <path d="M19.5 10.5 L23 14 L19.5 17.5" fill="none" stroke="${DARK}" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+  `;
+}
+
 // ---------------------------------------------------------------------------
 // 光标表
 // ---------------------------------------------------------------------------
@@ -200,6 +233,9 @@ def('facility', hammer(), 18, 18);
 def('signal', trafficLight(), 18, 18);
 def('land', landDeed(), 16, 16);
 def('terrain', terrainShovel(), 14, 22);
+def('nodeedit', nodeMove(), 18, 18);
+def('oneway', oneWay(), 18, 18);
+def('laneedit', laneEdit(), 18, 18);
 def('transit_bus', transitBadge('#f08c00', 'bus'), 18, 18);
 def('transit_taxi', transitBadge('#e6b422', 'taxi'), 18, 18);
 def('transit_freight', transitBadge('#cbd5e1', 'bus'), 18, 18);
@@ -216,6 +252,9 @@ export function cursorKeyFor(tool, opts = {}) {
   if (tool === 'dezone') return 'dezone';
   if (tool === 'facility') return 'facility';
   if (tool === 'signal') return 'signal';
+  if (tool === 'nodeedit') return 'nodeedit';
+  if (tool === 'oneway') return 'oneway';
+  if (tool === 'laneedit') return 'laneedit';
   if (tool === 'land') return 'land';
   if (tool === 'terrain') return 'terrain';
   if (tool === 'transit') {

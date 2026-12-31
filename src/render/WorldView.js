@@ -516,6 +516,22 @@ export class WorldView {
     this.laneMarkMesh.count = 0;
     this.laneMarkMesh.frustumCulled = false;
     this.scene.add(this.laneMarkMesh);
+    // 单行道方向箭头（每个单行格 1 枚三角箭头，贴路面；颜色亮黄，俯视清晰）
+    const owGeo = new THREE.ConeGeometry(0.62, 1.5, 3);
+    owGeo.rotateX(Math.PI / 2); // 圆锥顶点朝 +z（本地前进方向）
+    this.oneWayMesh = new THREE.InstancedMesh(owGeo, new THREE.MeshBasicMaterial({ color: 0xffd23f }), N);
+    this.oneWayMesh.count = 0;
+    this.oneWayMesh.frustumCulled = false;
+    this.oneWayMesh.renderOrder = 6;
+    this.scene.add(this.oneWayMesh);
+    // 道路节点/吸附点提示（节点编辑与起笔吸附用：小圆环 InstancedMesh）
+    const ndGeo = new THREE.RingGeometry(0.55, 0.95, 20);
+    ndGeo.rotateX(-Math.PI / 2);
+    this.nodeMarkMesh = new THREE.InstancedMesh(ndGeo, new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.9, side: THREE.DoubleSide, depthWrite: false }), 256);
+    this.nodeMarkMesh.count = 0;
+    this.nodeMarkMesh.frustumCulled = false;
+    this.nodeMarkMesh.renderOrder = 9;
+    this.scene.add(this.nodeMarkMesh);
     // 道路装饰：林荫大道中央绿化带（绿色）+ 步行街两侧铺装边带（暖色）
     this.roadDecorMesh = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1),
       new THREE.MeshLambertMaterial({ color: 0xffffff }), N * 4);
@@ -602,6 +618,10 @@ export class WorldView {
     this.roadGuide = new THREE.Group();
     this.roadGuide.visible = false;
     this.scene.add(this.roadGuide);
+    // 节点编辑/节点移动预览
+    this.nodePreview = new THREE.Group();
+    this.nodePreview.visible = false;
+    this.scene.add(this.nodePreview);
 
     // 选中框
     this.selectBox = new THREE.LineSegments(
@@ -1054,15 +1074,16 @@ export class WorldView {
         // 拐角/路口处：两带交叉已经很密实，不需要额外盖片
         // 车道线：按道路类型 lanes 数量画车道分隔虚线（2 车道 1 条中线；4 车道 3 条；6 车道 5 条）；
         // 步行街不画车道线（改为两侧绿篱/铺装边带），小巷只有 1 车道不画
-        if (rebuildMarks && def.lanes >= 2 && !def.pedestrian) {
+        const effLanes = c.roadLanes && c.roadLanes[i] ? c.roadLanes[i] : def.lanes;
+        if (rebuildMarks && effLanes >= 2 && !def.pedestrian) {
           const alongX = horiz && (!vert || inH);
-          const nLines = def.lanes - 1;
+          const nLines = effLanes - 1;
           const lw = def.width;
           for (let li = 0; li < nLines; li++) {
             if (mk >= this.laneMarkMesh.instanceMatrix.count) break;
-            const off = -lw / 2 + (li + 1) * (lw / def.lanes);
+            const off = -lw / 2 + (li + 1) * (lw / effLanes);
             // 中线（正中间那条）用更长的连续白线，其余用短虚线
-            const isCenter = (def.lanes % 2 === 0) && li === nLines / 2 - 1;
+            const isCenter = (effLanes % 2 === 0) && li === nLines / 2 - 1;
             const lenSeg = isCenter ? 1.6 : 1.1;
             d.position.set(px + (alongX ? off : 0), y0 + def.h + 0.004, pz + (alongX ? 0 : off));
             d.rotation.set(0, 0, 0);
@@ -1096,6 +1117,28 @@ export class WorldView {
           }
         }
     }
+    // 单行道方向箭头：单独遍历（曲线笔画的格子也在里面），每格沿单行方向放一枚
+    if (rebuildMarks && c.roadDir) {
+      const om = this.oneWayMesh;
+      const okK = this._oneWayK || (this._oneWayK = { v: 0 });
+      const MLow = c.ownedMapList || [];
+      for (let q = 0; q < MLow.length; q++) {
+        const i = MLow[q];
+        const od = c.roadDir[i];
+        if (!od || !c.road[i]) continue;
+        const x = i % GRID, y = (i / GRID) | 0;
+        const def = ROAD_DEF[c.road[i]] || ROAD_DEF[1];
+        const yaw = od === 1 ? Math.PI : od === 2 ? Math.PI / 2 : od === 4 ? 0 : -Math.PI / 2;
+        const elevLv = c.roadElev ? (c.roadElev[i] | 0) : 0;
+        const y0 = this.groundY(i) + elevLv * ELEV_H;
+        if (okK.v >= om.instanceMatrix.count) break;
+        d.position.set(wx(x), y0 + def.h + 0.12, wz(y));
+        d.rotation.set(0, yaw, 0);
+        d.scale.set(1, 1, 1);
+        d.updateMatrix();
+        om.setMatrixAt(okK.v++, d.matrix);
+      }
+    }
     this.roadMesh.count = k;
     this.roadMesh.instanceMatrix.needsUpdate = true;
     this.roadMesh.instanceColor.needsUpdate = true;
@@ -1104,6 +1147,10 @@ export class WorldView {
       this.roadDecorMesh.instanceMatrix.needsUpdate = true;
       this.roadDecorMesh.instanceColor.needsUpdate = true;
       dk2.v = 0; }
+    { const ok2 = this._oneWayK || (this._oneWayK = { v: 0 });
+      this.oneWayMesh.count = ok2.v;
+      this.oneWayMesh.instanceMatrix.needsUpdate = true;
+      ok2.v = 0; }
     const pk2 = this._pierK || (this._pierK = { v: 0 });
     this.elevPierMesh.count = pk2.v;
     this.elevPierMesh.instanceMatrix.needsUpdate = true;
@@ -1916,6 +1963,10 @@ export class WorldView {
     const V = route.previewW;
     const okMat = new THREE.MeshBasicMaterial({ color: 0x2f7de1, transparent: true, opacity: 0.86, depthWrite: false });
     const badMat = new THREE.MeshBasicMaterial({ color: 0xd23b3b, transparent: true, opacity: 0.86, depthWrite: false });
+    // 不可建原因配色：水域=深蓝、未购买=灰紫、设施占用=砖红、资金不足=橙
+    const waterMat = new THREE.MeshBasicMaterial({ color: 0x2563eb, transparent: true, opacity: 0.8, depthWrite: false });
+    const unownedMat = new THREE.MeshBasicMaterial({ color: 0x8b7cf6, transparent: true, opacity: 0.8, depthWrite: false });
+    const poorMat = new THREE.MeshBasicMaterial({ color: 0xf59f00, transparent: true, opacity: 0.86, depthWrite: false });
     const gh = (x, z) => {
       const gx = Math.max(0, Math.min(GRID - 1, x / CELL + GRID / 2 - 0.5));
       const gz = Math.max(0, Math.min(GRID - 1, z / CELL + GRID / 2 - 0.5));
@@ -1927,13 +1978,17 @@ export class WorldView {
       const len = Math.hypot(dx, dz);
       if (len < 1e-3) continue;
       let ok = true;
+      let reason = '';
       if (route.segValid && city) {
         const gx = Math.max(0, Math.min(GRID - 1, Math.round((x0 + x1) / 2 / CELL + GRID / 2 - 0.5)));
         const gy = Math.max(0, Math.min(GRID - 1, Math.round((z0 + z1) / 2 / CELL + GRID / 2 - 0.5)));
-        ok = route.segValid[gy * GRID + gx] !== false;
+        const ci = gy * GRID + gx;
+        ok = route.segValid[ci] !== false;
+        if (!ok && route.reasons) reason = route.reasons[ci] || '';
       }
       const yMid = (gh(x0, z0) + gh(x1, z1)) * 0.5 + yBase;
-      const m = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), ok ? okMat : badMat);
+      const segMat = ok ? (route.affordable === false ? poorMat : okMat) : (reason === 'unowned' ? unownedMat : reason === 'water' ? waterMat : badMat);
+      const m = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), segMat);
       m.scale.set(len + w * 0.9, capH, w);
       m.position.set((x0 + x1) / 2, yMid + capH / 2 + 0.03, (z0 + z1) / 2);
       // 沿地形坡度倾斜（绕局部 X 轴；简单用两点高差）
@@ -2011,6 +2066,84 @@ export class WorldView {
   }
 
   clearRoadGuide() { if (this.roadGuide) this.roadGuide.visible = false; }
+
+  /**
+   * 吸附/节点标记：在指定格位置上放圆环（起笔吸附到路口/端点、节点编辑的当前节点等）。
+   *   items: [{ x, y, color?: 0x.., r?: 1 }]（格坐标浮点；x,y 为格心坐标，世界坐标换算与道路一致）
+   * 传空数组清除。注意与 nodeMarkMesh（InstancedMesh，容量 256）共用。
+   */
+  setNodeMarks(items) {
+    const nm = this.nodeMarkMesh;
+    if (!nm) return;
+    if (!items || !items.length) { nm.count = 0; nm.visible = false; return; }
+    const d = this._sigDummy || (this._sigDummy = new THREE.Object3D());
+    const col = this._nodeMarkCol || (this._nodeMarkCol = new THREE.Color());
+    let k = 0;
+    for (const it of items) {
+      if (k >= nm.instanceMatrix.count) break;
+      const px = (it.x - GRID / 2 + 0.5) * CELL;
+      const pz = (it.y - GRID / 2 + 0.5) * CELL;
+      const py = this.groundYF(it.x, it.y) + 0.35 + (it.dy || 0);
+      d.position.set(px, py, pz);
+      d.rotation.set(0, 0, 0);
+      const sc = it.r || 1;
+      d.scale.set(sc, sc, sc);
+      d.updateMatrix();
+      nm.setMatrixAt(k, d.matrix);
+      col.setHex(it.color === undefined ? 0xffffff : it.color, THREE.SRGBColorSpace);
+      if (!nm.instanceColor) nm.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(nm.instanceMatrix.count * 3), 3);
+      nm.instanceColor.setXYZ(k, col.r, col.g, col.b);
+      k++;
+    }
+    nm.count = k;
+    nm.visible = k > 0;
+    nm.instanceMatrix.needsUpdate = true;
+    if (nm.instanceColor) nm.instanceColor.needsUpdate = true;
+  }
+
+  /**
+   * 节点编辑预览：把「节点移动」的规划结果画出来：
+   *   - 旧节点（红圈）/ 目标节点（绿圈）/ 重连路径（黄色路线带）/ 被占用的冲突格（红叉块）
+   *   plan: { ok, remove:[[x,y]], target:[nx,ny], reconnect:[[x,y]], cells:[[x,y]] } 或 null
+   */
+  setNodeMovePreview(plan, type, city) {
+    const grp = this.nodePreview || (this.nodePreview = new THREE.Group());
+    if (!grp.parent) this.scene.add(grp);
+    while (grp.children.length) {
+      const ch = grp.children.pop();
+      ch.geometry && ch.geometry.dispose && ch.geometry.dispose();
+      ch.material && ch.material.dispose && ch.material.dispose();
+    }
+    if (!plan) { grp.visible = false; return; }
+    const def = ROAD_DEF[type] || ROAD_DEF[1];
+    const w = def.width + 0.2;
+    const yAt = (x, y) => this.groundYF(x, y);
+    const worldXZ = (x, y) => [(x - GRID / 2 + 0.5) * CELL, (y - GRID / 2 + 0.5) * CELL];
+    const add = (x, y, color, opts = {}) => {
+      const [px, pz] = worldXZ(x, y);
+      const g = new THREE.Mesh(new THREE.BoxGeometry(0.9, 0.5, 0.9), new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.9, depthWrite: false }));
+      g.position.set(px, yAt(x, y) + 0.5, pz);
+      g.scale.set(opts.sx || 1, 1, opts.sz || 1);
+      g.renderOrder = 9;
+      grp.add(g);
+    };
+    if (plan.ok) {
+      // 旧节点（要拆）红圈，目标绿圈
+      for (const [x, y] of plan.remove || []) add(x, y, 0xe05252);
+      if (plan.target) add(plan.target[0], plan.target[1], 0x3ddc84);
+      // 重连路径：用路线带（蓝）与蓝图一致
+      for (const [x, y] of plan.reconnect || []) {
+        const [px, pz] = worldXZ(x, y);
+        const m = new THREE.Mesh(new THREE.BoxGeometry(CELL, def.h + 0.18, w), new THREE.MeshBasicMaterial({ color: 0x2f7de1, transparent: true, opacity: 0.7, depthWrite: false }));
+        m.position.set(px, yAt(x, y) + (def.h + 0.18) / 2 + 0.05, pz);
+        m.renderOrder = 8;
+        grp.add(m);
+      }
+    } else {
+      for (const [x, y] of plan.cells || []) add(x, y, 0xd23b3b, { sx: 1.2, sz: 1.2 });
+    }
+    grp.visible = true;
+  }
 
   onFacilityBuilt() { this._dirty.facilities = true; }
   onFacilityRemoved() { this._dirty.facilities = true; }

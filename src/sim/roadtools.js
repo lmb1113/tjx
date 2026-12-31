@@ -75,19 +75,59 @@ export function normElev(elev) {
   return Math.max(0, Math.min(ELEV.levels, n));
 }
 
-/** 估算一条路线（格子序列）的可行性与费用；不修改城市 */
+/** 不可建原因码（供预览高亮、读数面板与测试共用） */
+export const ROUTE_REASON = {
+  WATER: 'water',       // 水域（需高架桥）
+  FACILITY: 'facility', // 设施占用
+  UNOWNED: 'unowned',   // 未购买地块
+  MONEY: 'money',       // 资金不足
+  SHORT: 'short',       // 路线过短
+};
+
+/** 原因码 → 中文提示 */
+export function reasonText(reason) {
+  return {
+    water: '水域（需高架）',
+    facility: '设施占用',
+    unowned: '未购买地块',
+    money: '资金不足',
+    short: '路线过短',
+  }[reason] || '';
+}
+
+/** 评估结果里的逐格原因汇总成一句话（按类型计数），无问题返回 '' */
+export function routeErrorSummary(ev) {
+  if (!ev) return '';
+  const parts = [];
+  const c = ev.counts || {};
+  if (c.water) parts.push(`${c.water} 格水域（需高架桥）`);
+  if (c.facility) parts.push(`${c.facility} 格设施占用`);
+  if (c.unowned) parts.push(`${c.unowned} 格未购买地块`);
+  if (ev.blocked && !parts.length) parts.push(`${ev.blocked} 格不可建`);
+  if (c.money) parts.push('资金不足');
+  return parts.join(' · ');
+}
+
+/**
+ * 估算一条路线（格子序列）的可行性与费用；不修改城市。
+ * 逐格给出 ok 与不可建原因码（reasons[j] = '' 或 ROUTE_REASON.*），
+ * counts 按原因计数，便于预览着色与错误提示。
+ */
 export function evaluateRoute(city, cells, type, opts = {}) {
-  const def = ROAD_DEF[type];
   const elev = normElev(opts.elev);
   const segValid = [];
+  const reasons = [];
+  const counts = { water: 0, facility: 0, unowned: 0, money: 0 };
   let cost = 0, add = 0, upgrade = 0, blocked = 0;
-  const old = [];
   for (const [x, y] of cells) {
     const i = y * GRID + x;
-    let ok = true, c = 0;
-    if (city.terrain[i] === 2 && !elev) { ok = false; blocked++; }
-    else if (city.facType[i] !== 0 && city.road[i] === 0) { ok = false; blocked++; }
-    else {
+    let ok = true, c = 0, why = '';
+    const owned = city._mapOwned ? city._mapOwned(i) : true;
+    if (city.terrain[i] === 2 && !elev) { ok = false; why = ROUTE_REASON.WATER; }
+    else if (city.facType[i] !== 0 && city.road[i] === 0) { ok = false; why = ROUTE_REASON.FACILITY; }
+    else if (!owned) { ok = false; why = ROUTE_REASON.UNOWNED; }
+    if (!ok) { blocked++; counts[why]++; reasons.push(why); segValid.push(false); continue; }
+    {
       const cur = city.road[i];
       const curElev = city.roadElev ? (city.roadElev[i] | 0) : 0;
       if (cur === 0) { c = roadElevCost(type, elev); add++; }
@@ -99,9 +139,14 @@ export function evaluateRoute(city, cells, type, opts = {}) {
       }
     }
     cost += c;
-    segValid.push(ok);
+    segValid.push(true);
+    reasons.push('');
   }
-  return { cost, add, upgrade, blocked, segValid, affordable: cost <= city.money || city.freeMode, elev };
+  return {
+    cost, add, upgrade, blocked, segValid, reasons, counts,
+    affordable: cost <= city.money || city.freeMode, elev,
+    error: routeErrorSummary({ blocked, counts }),
+  };
 }
 
 /** 批量施工：对路线上的格子按顺序 setRoad；返回统计（不负责撤销快照，由调用方处理） */
@@ -258,4 +303,210 @@ export function clampPolyline(pts) {
     out.push({ x: Math.max(0, Math.min(GRID - 1, p.x)), y: Math.max(0, Math.min(GRID - 1, p.y)) });
   }
   return out;
+}
+
+
+// ============================================================================
+// 路网吸附与对齐（参考《城市：天际线》的节点连接 / 角度与长度吸附）
+//   吸附目标优先级：路口 / 端点 / 拐角（节点类） > 直线路段 > 曲线笔画采样点
+//   返回的是格坐标（整数格心）或笔画采样点（浮点），供拖拽时把起点/终点“吸”上去。
+// ============================================================================
+
+/** 某道路格的拓扑类型：endpoint（端点）/ junction（路口 ≥3 臂）/ corner（弯角）/ straight（直行） */
+export function roadCellKind(city, cell) {
+  if (!(cell >= 0 && cell < GRID * GRID)) return null;
+  if (!city.road[cell]) return null;
+  const m = city.roadMask ? city.roadMask[cell] : 0;
+  const bits = (m & 1 ? 1 : 0) + (m & 2 ? 1 : 0) + (m & 4 ? 1 : 0) + (m & 8 ? 1 : 0);
+  if (bits <= 1) return 'endpoint';
+  if (bits >= 3) return 'junction';
+  // 直行：N+S (1+4=5) 或 E+W (2+8=10)
+  if (m === 5 || m === 10) return 'straight';
+  return 'corner';
+}
+
+/** 节点类（优先吸附的目标）：端点 / 路口 / 拐角 */
+export function isRoadNode(city, cell) {
+  const k = roadCellKind(city, cell);
+  return k === 'endpoint' || k === 'junction' || k === 'corner';
+}
+
+/**
+ * 在 (fx,fy) 附近半径 radius（格）内找可吸附的道路目标。
+ *   opts.nodesOnly：只在节点类目标里找（起笔/落笔接路用）
+ *   opts.includeStroke：是否把曲线笔画采样点也当作吸附目标（默认 true）
+ * 返回 { hit, x, y, cell, kind, dist }（未命中 hit=false）
+ */
+export function snapToRoadNet(city, fx, fy, radius = 2.2, opts = {}) {
+  const R = Math.max(0.5, radius);
+  const nodesOnly = !!opts.nodesOnly;
+  const includeStroke = opts.includeStroke !== false;
+  const x0 = Math.max(0, Math.floor(fx - R)), x1 = Math.min(GRID - 1, Math.ceil(fx + R));
+  const y0 = Math.max(0, Math.floor(fy - R)), y1 = Math.min(GRID - 1, Math.ceil(fy + R));
+  const owned = city._mapOwned ? (i) => city._mapOwned(i) : () => true;
+  let bestNode = null;   // 节点类（端点/路口/拐角）与曲线点：优先
+  let bestStraight = null;
+  for (let y = y0; y <= y1; y++) {
+    for (let x = x0; x <= x1; x++) {
+      const i = y * GRID + x;
+      if (!city.road[i] || !owned(i)) continue;
+      const kind = roadCellKind(city, i);
+      const d = Math.hypot(x - fx, y - fy);
+      if (d > R) continue;
+      if (kind === 'straight') {
+        if (!bestStraight || d < bestStraight.dist) bestStraight = { hit: true, x, y, cell: i, kind, dist: d };
+      } else {
+        // 节点类权重：路口略优先于端点/拐角（更容易接进主干）
+        const w = d - (kind === 'junction' ? 0.25 : 0);
+        if (!bestNode || w < bestNode.w) bestNode = { hit: true, x, y, cell: i, kind, dist: d, w };
+      }
+    }
+  }
+  if (includeStroke && city.roadStrokes && city.roadStrokes.length) {
+    for (const st of city.roadStrokes) {
+      for (let k = 0; k < st.p.length; k += 1) {
+        const p = st.p[k];
+        const d = Math.hypot(p[0] - fx, p[1] - fy);
+        if (d > R) continue;
+        if (!bestNode || d < bestNode.w) {
+          const gx = Math.max(0, Math.min(GRID - 1, Math.round(p[0])));
+          const gy = Math.max(0, Math.min(GRID - 1, Math.round(p[1])));
+          bestNode = { hit: true, x: p[0], y: p[1], cell: gy * GRID + gx, kind: 'stroke', dist: d, w: d };
+        }
+      }
+    }
+  }
+  if (bestNode) return { hit: true, x: bestNode.x, y: bestNode.y, cell: bestNode.cell, kind: bestNode.kind, dist: bestNode.dist };
+  if (nodesOnly || !bestStraight) return { hit: false };
+  return bestStraight;
+}
+
+/** 长度吸附：把长度 t（格）吸到 step 的整数倍（step<=0 不吸） */
+export function snapLength(t, step) {
+  if (!(step > 0)) return t;
+  const v = Math.round(t / step) * step;
+  return v < step ? step : v;
+}
+
+/** 平行 / 垂直吸附：把方向吸附到参考方向（refDeg）的平行或垂直方向（最近者） */
+export function snapToAlign(dx, dy, refDeg, stepDeg = 0) {
+  const len = Math.hypot(dx, dy);
+  if (len < 1e-6) return { ux: 1, uy: 0, deg: 0 };
+  const raw = (Math.atan2(dy, dx) * 180) / Math.PI;
+  let ref = ((refDeg % 180) + 180) % 180;
+  // 候选：与参考方向平行（±ref）或垂直（ref±90）
+  const cands = [ref, ref + 90, ref - 90, ref + 180];
+  let best = raw, bd = 1e9;
+  for (const c of cands) {
+    for (const off of [-360, 0, 360]) {
+      const a = c + off;
+      const d = Math.abs(a - raw);
+      if (d < bd) { bd = d; best = a; }
+    }
+  }
+  let deg = best;
+  if (stepDeg > 0) deg = Math.round(deg / stepDeg) * stepDeg;
+  while (deg > 180) deg -= 360;
+  while (deg <= -180) deg += 360;
+  const rad = (deg * Math.PI) / 180;
+  return { ux: Math.cos(rad), uy: Math.sin(rad), deg };
+}
+
+/** 附近连接道路的参考方向（度）：取 (fx,fy) 附近道路的走向（直行/端点的路臂方向）；没有返回 null */
+export function nearbyRoadDirection(city, fx, fy, radius = 3) {
+  const x0 = Math.max(0, Math.floor(fx - radius)), x1 = Math.min(GRID - 1, Math.ceil(fx + radius));
+  const y0 = Math.max(0, Math.floor(fy - radius)), y1 = Math.min(GRID - 1, Math.ceil(fy + radius));
+  let bx = -1, by = -1, bd = 1e9;
+  for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+    const i = y * GRID + x;
+    if (!city.road[i]) continue;
+    const d = Math.hypot(x - fx, y - fy);
+    if (d < bd) { bd = d; bx = x; by = y; }
+  }
+  if (bx < 0) return null;
+  const m = city.roadMask[by * GRID + bx] || 0;
+  // 优先用长臂（直行方向）；否则取某一条臂的方向
+  const arms = [];
+  if (m & 1) arms.push(-90); if (m & 2) arms.push(0); if (m & 4) arms.push(90); if (m & 8) arms.push(180);
+  if (!arms.length) return null;
+  if (arms.length >= 2) {
+    // 对向成对 → 直行方向取第一个（0 或 90 等）
+    for (let k = 0; k < arms.length; k++) {
+      const opp = ((arms[k] + 180) % 360 + 360) % 360;
+      if (arms.some((a) => ((a % 360) + 360) % 360 === opp)) return arms[k];
+    }
+  }
+  return arms[0];
+}
+
+/**
+ * 规划一次「节点移动」：把 (x,y) 处道路节点挪到 (nx,ny)，把原来连着的每条路臂用直线重连过来，
+ * 不修改城市。返回 { ok, reason, type, arms, reconnect:[[x,y]...], remove:[[x,y]], target:[nx,ny], cells }
+ *   - reconnect：需要新铺的格（不含目标格本身；按 4 连通直线栅格化，跳过已有道路格）
+ *   - cells：本次移动涉及的全部格子（旧节点 + 目标格 + reconnect），供预览高亮
+ *   - 任一重连格被设施占用 / 水域（未高架）/ 未购买 → ok=false 并给出原因（预览可提前变红）
+ */
+export function planNodeMove(city, x, y, nx, ny, opts = {}) {
+  if (!city.inb(x, y) || !city.inb(nx, ny)) return { ok: false, reason: '超出地图' };
+  const i = y * GRID + x, j = ny * GRID + nx;
+  if (!city.road[i]) return { ok: false, reason: '这里不是道路节点' };
+  if (i === j) return { ok: true, same: true, type: city.road[i], arms: [], reconnect: [], remove: [], target: [nx, ny], cells: [[x, y]] };
+  const elev = opts.elev || 0;
+  if (city.facType[j] !== 0 && city.road[j] === 0) return { ok: false, reason: '目标格被设施占用' };
+  if (city.terrain[j] === 2 && !elev) return { ok: false, reason: '目标格在水域上（可先升为高架）' };
+  if (city._mapOwned && !city._mapOwned(j)) return { ok: false, reason: '目标格尚未购买' };
+  const type = city.road[i];
+  const m = city.roadMask[i] || 0;
+  const arms = [];
+  if (m & 1) arms.push([x, y - 1]);
+  if (m & 2) arms.push([x + 1, y]);
+  if (m & 4) arms.push([x, y + 1]);
+  if (m & 8) arms.push([x - 1, y]);
+  const seen = new Set();
+  const reconnect = [];
+  for (const [ax, ay] of arms) {
+    const seg = rasterizeLine(ax, ay, nx, ny);
+    for (let k = 1; k < seg.length - 1; k++) {
+      const [sx, sy] = seg[k];
+      const si = sy * GRID + sx;
+      if (si === i || si === j || seen.has(si)) continue;
+      seen.add(si);
+      if (city.road[si]) continue; // 穿越已有道路：直接连通，不重复铺
+      if (city.facType[si] !== 0) return { ok: false, reason: '重连路径被设施占用' };
+      if (city.terrain[si] === 2 && !elev) return { ok: false, reason: '重连路径经过水域（可先升高架）' };
+      if (city._mapOwned && !city._mapOwned(si)) return { ok: false, reason: '重连路径经过未购买地块' };
+      reconnect.push([sx, sy]);
+    }
+  }
+  const cells = [[x, y], [nx, ny], ...reconnect];
+  return { ok: true, type, arms, reconnect, remove: [[x, y]], target: [nx, ny], cells };
+}
+
+/**
+ * 移动道路节点（节点编辑）：应用 planNodeMove 的规划（通过 city.setRoad 施工，费用按新建/拆除结算）。
+ * 调用方负责撤销快照与重建。返回 { ok, reason, removed, added, cost, type }
+ */
+export function moveRoadNode(city, x, y, nx, ny, opts = {}) {
+  const plan = planNodeMove(city, x, y, nx, ny, opts);
+  if (!plan.ok) return { ok: false, reason: plan.reason };
+  if (plan.same) return { ok: true, removed: [], added: [], cost: 0, type: plan.type };
+  const type = plan.type, elev = opts.elev || 0;
+  let cost = 0;
+  const removed = [], added = [];
+  // 先铺新位置与重连格（若新位置原来没有路），再拆旧节点格 → 避免拆完后重连寻路找不到原来的路臂？
+  // 重连格是显式直线栅格化的，不依赖 roadMask，所以顺序无所谓；先拆旧格可以避免旧格残留的路臂影响。
+  const r0 = city.setRoad(x, y, 0);
+  if (r0.ok) { removed.push([x, y]); cost += r0.cost || 0; }
+  const j = ny * GRID + nx;
+  if (!city.road[j]) {
+    const r = city.setRoad(nx, ny, type, { elev });
+    if (!r.ok) return { ok: false, reason: r.reason || '无法在新位置修路' };
+    added.push([nx, ny]); cost += r.cost || 0;
+  }
+  for (const [sx, sy] of plan.reconnect) {
+    const r = city.setRoad(sx, sy, type, { elev });
+    if (r.ok) { added.push([sx, sy]); cost += r.cost || 0; }
+  }
+  city.dirty.graph = true;
+  return { ok: true, removed, added, cost, type };
 }

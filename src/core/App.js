@@ -9,7 +9,7 @@ import {
 import { City, parcelOfMap, parcelRect, parcelPriceForRing } from '../sim/City.js';
 import { applyPreset } from '../sim/preset.js';
 import { WorldView } from '../render/WorldView.js';
-import { snapDirection, snapEndpoint, rasterizeLine, evaluateRoute, commitRoute, arcPoints, arcCells, bulgeFromPointer, freeEndpoint, polylineCells, polylineLength } from '../sim/roadtools.js';
+import { snapDirection, snapEndpoint, rasterizeLine, evaluateRoute, commitRoute, arcPoints, arcCells, bulgeFromPointer, freeEndpoint, polylineCells, polylineLength, snapToRoadNet, snapLength, snapToAlign, nearbyRoadDirection, roadCellKind, planNodeMove, moveRoadNode, routeErrorSummary, ROUTE_REASON } from '../sim/roadtools.js';
 import { UIManager } from '../ui/UIManager.js';
 import { VIEW_KEYS, VIEW_GROUPS, VIEW_BY_KEY } from '../sim/views.js';
 
@@ -75,6 +75,9 @@ export class App {
     this.tool = 'inspect'; // inspect | road | zone | facility | dezone | demolish | transit
     this.roadType = 1;
     this.roadSnap = 0; // 道路角度吸附步长（度）：0 自由角度（默认）/ 15 / 45 / 90
+    this.roadSnapRadius = 2.2; // 端点吸附到路网（路口/端点/拐角/曲线点）的半径（格）：0 = 关闭
+    this.roadAlign = true;     // 对齐吸附：靠近已有道路时自动平行/垂直对齐（按住 Alt 临时关闭）
+    this.roadLenSnap = 0;      // 长度吸附步长（格）：0 = 关闭 / 4 / 8（把终点沿方向吸到整数倍）
     this.roadElev = 0; // 道路高度级别：0 地面 / 1..ELEV.levels 逐级抬高（PageUp 升高、PageDown 降低；每级 +3 世界单位）
     this.roadCurve = 0; // 当前拖拽的矢高比（圆弧弯曲），0 = 直线
     this._phase = null; // 修路手势阶段：'line'（拖出线段）→ 'bend'（移动指针弯曲成弧）
@@ -82,6 +85,10 @@ export class App {
     this.zoneType = Z_R;
     this.facType = 1;
     this.transitKind = 'bus';   // 交通建造工具：bus/taxi/freight 线路，metro/rail 轨道
+    this.dirSel = 0;            // 单行道工具当前选择的方向：0 双向 / 1 N / 2 E / 4 S / 8 W（与 roadMask 位一致）
+    this.laneSel = 0;           // 车道工具当前选择的车道数：0 恢复默认 / 2 / 4 / 6
+    this._nodeDrag = null;      // 节点编辑拖拽状态：{ cell, plan }
+    this._nodeHover = -1;       // 节点编辑悬停的节点格
     this._transitRoute = null;  // 拖拽中的线路/轨道预览
     this.viewMode = 'none';
     this.brush = 1; // 1 / 3 / 5 笔刷尺寸
@@ -90,6 +97,7 @@ export class App {
     this.terrainStrength = 1;   // 每次涂抹的高度变化强度（×0.35 世界单位）
     this._lastTerrainCell = -1; // 地形拖拽：上一格（避免同一格重复叠加）
     this.shiftDown = false;
+    this.altDown = false;
 
     // ---- 输入 / 历史 ----
     this._raycaster = new THREE.Raycaster();
@@ -202,6 +210,7 @@ export class App {
     window.addEventListener('keydown', (e) => {
       if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA')) return;
       if (e.key === 'Shift') this.shiftDown = true;
+      if (e.key === 'Alt') this.altDown = true;
       const k = e.key.toLowerCase();
       if (k === 'b') this.setTool('road');
       else if (k === '1') this.setTool('road', { roadType: 1 });
@@ -218,12 +227,15 @@ export class App {
       else if (k === 'pageup') { e.preventDefault(); this.setRoadElev(this.roadElev + 1); }
       else if (k === 'pagedown') { e.preventDefault(); this.setRoadElev(this.roadElev - 1); }
       else if (k === 't') this.setTool('signal');
+      else if (k === 'u') this.setTool('oneway');
+      else if (k === 'j') this.setTool('laneedit');
+      else if (k === 'k') this.setTool('nodeedit');
       else if (k === '4') this.setTransitTool('bus');
       else if (k === '5') this.setTransitTool('taxi');
       else if (k === '6') this.setTransitTool('metro');
       else if (k === '7') this.setTransitTool('rail');
       else if (k === '8') this.setTransitTool('freight');
-      else if (k === 'i' || k === 'escape') this.setTool('inspect');
+      else if (k === 'i' || k === 'escape') { if (this._drag) { this._cancelDrag(); } else this.setTool('inspect'); }
       else if (k === 'n' && !e.ctrlKey && !e.metaKey) { e.preventDefault(); this.cycleView(e.shiftKey ? -1 : 1); }
       else if (k === '0') this.setViewMode('none');
       else if (k === ' ') { e.preventDefault(); this.togglePause(); }
@@ -234,11 +246,13 @@ export class App {
     });
     window.addEventListener('keyup', (e) => {
       if (e.key === 'Shift') this.shiftDown = false;
+      if (e.key === 'Alt') this.altDown = false;
       this._keys.delete(e.key.toLowerCase());
     });
     window.addEventListener('blur', () => {
       this._keys.clear();
       this.shiftDown = false;
+      this.altDown = false;
       this._qYawTarget = 0;
       this._panTgt = { x: 0, z: 0 };
     });
@@ -394,60 +408,122 @@ export class App {
    *   阶段 2 「bend」：指针的垂直偏移当作“弓高”，把弦弯成圆弧（矢高 = 指针到弦的垂距）。
    *   预览与最终路面都按圆弧采样绘制（顺滑曲线），模拟层按圆弧 4 连通栅格化。
    */
+  /**
+   * 修路拖拽实时计算（精细编辑版，参考《城市：天际线》）：
+   *   1) 起笔吸附：起点若靠近路口/端点/拐角/曲线点（roadSnapRadius 内）→ 吸到该点（节点连接）
+   *   2) 方向吸附：角度步长（自由/15/45/90）；roadAlign 打开时若靠近已有道路，优先平行/垂直对齐
+   *   3) 长度吸附：roadLenSnap（4/8 格）把终点沿方向吸到整数倍
+   *   4) 曲线：指针相对弦的垂直偏移 → 圆弧（矢高比），直线模式强制 0
+   *   5) 评估：逐格可行性与原因（水域/设施/未购买/资金），分段上色 + 读数面板错误提示
+   * 阶段 1「line」直线；阶段 2「bend」弯弧。
+   */
   _updateRoadDrag(cx, cy, startCell) {
     const d = this._drag;
     if (!d) return;
     if (d.tool === 'transit') { this._updateTransitDrag(cx, cy, startCell); return; }
     const w = this._pickWorld(cx, cy);
     if (!w) return;
-    // 起点：格心（画路时从已有路/地块的格心起笔，便于对齐）
-    const sx = startCell % GRID, sy = (startCell / GRID) | 0;
-    // 终点：自由角度（不圆整到格心）—— 这就是“任意角度画路”
-    const sn = freeEndpoint(sx, sy, w.fx, w.fy, d.snapStep, 0.45);
-    const bx = sn.ex, by = sn.ey;
-    // 弯曲量：直线模式下强制 0；弯曲模式由指针相对弦的垂直偏移决定
+    const c = this.city;
+    // ---- 起笔吸附（按下时确定，并固定到 drag 上避免抖动）----
+    if (!d.startSnap) {
+      const sr = this.roadSnapRadius || 0;
+      const sn0 = sr > 0 ? snapToRoadNet(c, w.fx, w.fy, sr, { nodesOnly: false, includeStroke: true }) : { hit: false };
+      // 只在指针确实靠近该点时吸附；起点默认是按下格
+      let sx0 = startCell % GRID, sy0 = (startCell / GRID) | 0;
+      let snapKind = '';
+      if (sn0.hit && sn0.dist <= sr) { sx0 = sn0.x; sy0 = sn0.y; snapKind = sn0.kind; }
+      d.startSnap = { x: sx0, y: sy0, kind: snapKind };
+    }
+    const sx = d.startSnap.x, sy = d.startSnap.y;
+    // ---- 方向：角度吸附 + 平行/垂直对齐 ----
+    let step = d.snapStep;
+    const rawDx = w.fx - sx, rawDy = w.fy - sy;
+    let usedAlign = false;
+    if (!d.forceStraight && step === 0 && this.roadAlign && !this.altDown) {
+      const ref = nearbyRoadDirection(c, sx, sy, 3.5);
+      if (ref !== null) {
+        // 指针远离参考方向超过 12° 才启用对齐（避免小段贴路时被强行对齐）
+        const rawDeg = Math.atan2(rawDy, rawDx) * 180 / Math.PI;
+        const diff = Math.abs(((rawDeg - ref + 540) % 360) - 180);
+        const perp = Math.abs(((rawDeg - (ref + 90) + 540) % 360) - 180);
+        if (Math.min(diff, perp) <= 12) { step = 0; usedAlign = true; }
+      }
+    }
+    let sn;
+    if (usedAlign) {
+      const ref = nearbyRoadDirection(c, sx, sy, 3.5);
+      const al = snapToAlign(rawDx, rawDy, ref, 0);
+      let t = rawDx * al.ux + rawDy * al.uy;
+      if (t < 0.45) t = 0.45;
+      let ex = Math.max(0, Math.min(GRID - 1, sx + al.ux * t));
+      let ey = Math.max(0, Math.min(GRID - 1, sy + al.uy * t));
+      sn = { ex, ey, deg: al.deg, len: Math.hypot(ex - sx, ey - sy), ux: al.ux, uy: al.uy };
+    } else {
+      sn = freeEndpoint(sx, sy, w.fx, w.fy, step, 0.45);
+    }
+    let bx = sn.ex, by = sn.ey;
+    // ---- 长度吸附（沿方向）----
+    if (this.roadLenSnap > 0) {
+      const ux = sn.ux, uy = sn.uy;
+      let t = (bx - sx) * ux + (by - sy) * uy;
+      t = snapLength(t, this.roadLenSnap);
+      bx = Math.max(0, Math.min(GRID - 1, sx + ux * t));
+      by = Math.max(0, Math.min(GRID - 1, sy + uy * t));
+      // 若贴边被裁，重新取裁后长度
+      const alen = Math.hypot(bx - sx, by - sy);
+      sn = { ex: bx, ey: by, deg: Math.atan2(by - sy, bx - sx) * 180 / Math.PI, len: alen, ux: alen > 1e-6 ? (bx - sx) / alen : 0, uy: alen > 1e-6 ? (by - sy) / alen : 0 };
+    }
+    // ---- 弯曲：指针相对弦的垂直偏移 → 矢高比 ----
     let bulge = 0;
     if (!d.forceStraight && Math.hypot(bx - sx, by - sy) >= 1.6) {
       bulge = bulgeFromPointer(sx, sy, bx, by, w.fx, w.fy);
       if (Math.abs(bulge) < 0.022) bulge = 0;
     }
-    const cacheKey = bx.toFixed(3) + ',' + by.toFixed(3) + ':' + bulge.toFixed(3) + ':' + d.roadType + ':e' + this.roadElev + ':' + d.snapStep;
+    const cacheKey = bx.toFixed(3) + ',' + by.toFixed(3) + ':' + bulge.toFixed(3) + ':' + d.roadType + ':e' + this.roadElev + ':' + step + ':' + (usedAlign ? 1 : 0) + ':' + this.roadLenSnap + ':' + sx.toFixed(2) + ',' + sy.toFixed(2);
     if (this._roadCacheKey === cacheKey && this._roadRoute) return;
     const straight = Math.abs(bulge) < 1e-3;
-    // 矢量采样点（格坐标，浮点）：直线 2 点；圆弧按长度采样
     let pts;
     if (straight) pts = [{ x: sx, y: sy }, { x: bx, y: by }];
     else {
       const n = Math.max(10, Math.min(80, Math.ceil(Math.hypot(bx - sx, by - sy) * 1.4)));
       pts = arcPoints(sx, sy, bx, by, bulge, n);
     }
-    // 模拟层：把矢量线栅格成 4 连通格序列（只用于图/流量/地块）
     const cells = polylineCells(pts);
-    const ev = evaluateRoute(this.city, cells, d.roadType, { elev: this.roadElev });
+    const ev = evaluateRoute(c, cells, d.roadType, { elev: this.roadElev });
     const world = (gx, gy) => [(gx - GRID / 2 + 0.5) * CELL, (gy - GRID / 2 + 0.5) * CELL];
     const previewW = pts.map((q) => world(q.x, q.y));
     const arcLen = polylineLength(pts);
-    // 每段是否可建（按段中点的格子判断，供预览上色）
-    const segValid = [];
+    // 分段是否可建（按段中点的格子 + 原因）
+    const segValid = new Array(GRID * GRID).fill(false);
+    const segReason = new Array(GRID * GRID).fill('');
     for (let k = 0; k < pts.length - 1; k++) {
       const mx = (pts[k].x + pts[k + 1].x) / 2, my = (pts[k].y + pts[k + 1].y) / 2;
       const gx = Math.max(0, Math.min(GRID - 1, Math.round(mx)));
       const gy = Math.max(0, Math.min(GRID - 1, Math.round(my)));
       const i = gy * GRID + gx;
-      const ok = !(this.city.terrain[i] === 2 && !this.roadElev) && !(this.city.facType[i] !== 0 && !this.city.road[i]);
-      segValid.push(ok);
+      segValid[i] = !(c.terrain[i] === 2 && !this.roadElev) && !(c.facType[i] !== 0 && !c.road[i]) && c._mapOwned(i);
+      segReason[i] = c.terrain[i] === 2 && !this.roadElev ? ROUTE_REASON.WATER : (c.facType[i] !== 0 && !c.road[i]) ? ROUTE_REASON.FACILITY : !c._mapOwned(i) ? ROUTE_REASON.UNOWNED : '';
     }
     const rawDeg = Math.atan2(w.fy - sy, w.fx - sx) * 180 / Math.PI;
-    const snapDeg = d.snapStep > 0 ? Math.round(rawDeg / d.snapStep) * d.snapStep : rawDeg;
+    const snapDeg = (usedAlign || d.snapStep > 0) ? Math.round(rawDeg / (usedAlign ? 45 : d.snapStep)) * (usedAlign ? 45 : d.snapStep) : rawDeg;
     const realDeg = Math.atan2(by - sy, bx - sx) * 180 / Math.PI;
     const delta = ((realDeg - snapDeg + 540) % 360) - 180;
     this.roadCurve = bulge;
     this._roadRoute = {
       cells, pts, bulge, arcLen, cost: ev.cost, add: ev.add, upgrade: ev.upgrade, blocked: ev.blocked, affordable: ev.affordable,
-      end: [bx, by], bend: !straight, elev: this.roadElev,
+      end: [bx, by], bend: !straight, elev: this.roadElev, reasons: segReason, counts: ev.counts, error: ev.error,
+      startSnap: d.startSnap,
     };
-    this.world.setRoadPreview({ previewW, segValid, snapDeg, angle: realDeg, deltaDeg: straight && d.snapStep > 0 ? delta : 0, elev: this.roadElev }, d.roadType, this.city);
-    this.ui.showRoadReadout(realDeg, arcLen, ev, d.snapStep, bulge, straight, this.roadElev);
+    this.world.setRoadPreview({ previewW, segValid, snapDeg, angle: realDeg, deltaDeg: straight && (d.snapStep > 0 || usedAlign) ? delta : 0, elev: this.roadElev, reasons: segReason, affordable: ev.affordable }, d.roadType, c);
+    // 吸附标记：起点吸附点（绿/黄环）+ 终点（靠近路网时高亮可接）
+    const marks = [];
+    if (d.startSnap.kind) marks.push({ x: sx, y: sy, color: d.startSnap.kind === 'stroke' ? 0xffd166 : 0x3ddc84, r: 1.15 });
+    const endSnap = (this.roadSnapRadius || 0) > 0 ? snapToRoadNet(c, bx, by, this.roadSnapRadius * 0.75, {}) : { hit: false };
+    if (endSnap.hit && endSnap.kind !== 'stroke') marks.push({ x: endSnap.x, y: endSnap.y, color: 0x3ddc84, r: 1.15 });
+    this.world.setNodeMarks(marks);
+    this.ui.showRoadReadout(realDeg, arcLen, ev, d.snapStep, bulge, straight, this.roadElev, {
+      align: usedAlign, lenSnap: this.roadLenSnap > 0, snapKind: d.startSnap.kind, error: ev.error, startSnap: d.startSnap,
+    });
     this._roadCacheKey = cacheKey;
   }
 
@@ -463,7 +539,22 @@ export class App {
         startCell: cell, lastCell: cell, roadStart: cell, roadEnd: cell,
         roadType: this.roadType, snapStep: this._snapStep(), moved: false, tool: this.tool, preSnap: this._snapshot(),
         forceStraight: this.roadStraightMode || this.shiftDown,
+        startSnap: null,
       };
+      if (this.tool === 'nodeedit') {
+        // 节点编辑：必须是道路节点（端点/路口/拐角）才能拖
+        const ni = cell;
+        const kind = roadCellKind(this.city, ni);
+        if (!(kind === 'endpoint' || kind === 'junction' || kind === 'corner')) {
+          const w = this._pickWorld(e.clientX, e.clientY);
+          const sn = w ? snapToRoadNet(this.city, w.fx, w.fy, Math.max(2.2, this.roadSnapRadius || 2.2), { nodesOnly: true }) : { hit: false };
+          if (!sn.hit) { this.ui.toast('节点编辑', '请按住一个道路端点 / 路口 / 拐角拖动（白色圆环提示处）', 'info', 1800); this._drag = null; return; }
+          this._drag.startCell = sn.cell;
+        }
+        this._nodeDrag = { cell: this._drag.startCell, plan: null };
+        this._roadCacheKey = null;
+        return;
+      }
       this._changed = false;
       this._roadCacheKey = null;
       this._lastZoneWarn = '';
@@ -477,6 +568,8 @@ export class App {
       if (this.tool === 'road' || this.tool === 'transit') {
         // 按下时只记起点，不一定立刻铺（松开且未拖动 = 单格）
         this._updateRoadDrag(e.clientX, e.clientY, cell);
+      } else if (this.tool === 'oneway' || this.tool === 'laneedit') {
+        this._paint(cell, this._zoneHover);
       } else {
         this._paint(cell, this._zoneHover);
       }
@@ -488,6 +581,48 @@ export class App {
     }
   }
 
+  /** 节点编辑松开：应用节点移动（撤销快照 → 重建图 → 刷新渲染） */
+  _onNodeUp(e, d) {
+    const nd = this._nodeDrag;
+    this._nodeDrag = null;
+    this._drag = null;
+    this.world.setNodeMovePreview(null);
+    this.world.setNodeMarks([]);
+    this.ui.hideNodeMoveReadout();
+    if (!nd || !nd.plan) return;
+    const plan = nd.plan;
+    if (plan.same) { this.ui.toast('节点编辑', '节点没有移动', 'info', 1200); this._changed = false; return; }
+    if (!plan.ok) {
+      this.ui.toast('无法移动节点', plan.reason || '目标位置不可用', 'warn', 2200);
+      this._changed = false; this.ui.refreshAll(); return;
+    }
+    const sx = nd.cell % GRID, sy = (nd.cell / GRID) | 0;
+    const type = this.city.road[nd.cell] || plan.type || 1;
+    // 沿用节点所在格的原有高度级别（不跟随当前工具栏选择的高度）
+    const nodeElev = this.city.roadElev ? (this.city.roadElev[nd.cell] | 0) : 0;
+    const res = moveRoadNode(this.city, sx, sy, plan.x, plan.y, { elev: nodeElev });
+    if (!res.ok) {
+      this.ui.toast('无法移动节点', res.reason || '目标位置不可用', 'warn', 2200);
+      this._applyMapSnapshot(d.preSnap, d.preSnap.money - this.city.money);
+      this._changed = false; this.ui.refreshAll(); return;
+    }
+    // 移动后：旧节点的笔画（曲线）也搬不了 → 删掉覆盖旧/新格子的笔画（避免渲染残留旧路线）
+    // 并对新节点与重连格登记一条直线笔画（首尾同点），让它们由矢量笔画层渲染，而不是停留在旧路带/缺口上
+    const dropAt = (qx, qy) => { if (this.city._dropStrokesAt) this.city._dropStrokesAt(qy * GRID + qx); };
+    dropAt(sx, sy); dropAt(plan.x, plan.y);
+    for (const [qx, qy] of (plan.reconnect || [])) dropAt(qx, qy);
+    // 清除旧节点的残留笔画格（若旧节点所在笔画已被摘格，剩下的格子由整格路带渲染）
+    this.city.dirty.graph = true;
+    this.city.dirty.coverage = true;
+    this._changed = true;
+    this._pushUndo({ label: '节点编辑 · 移动道路', snap: d.preSnap });
+    this.city.markCoverageDirty();
+    this.world.rebuildAll();
+    this.ui.refreshAll();
+    this.ui.toast('节点已移动', `道路节点 (${sx}, ${sy}) → (${plan.x}, ${plan.y}) · 已重连 ${(plan.reconnect || []).length} 格`, 'ok', 2000);
+    this._changed = false;
+  }
+
   _cancelDrag() {
     if (this.ui.setCursorActive) this.ui.setCursorActive(false);
     const d = this._drag;
@@ -495,9 +630,13 @@ export class App {
     if (!d) return;
     if (this._changed) this._applyMapSnapshot(d.preSnap, d.preSnap.money - this.city.money);
     this.world.clearRoadPreview();
+    this.world.setNodeMovePreview(null);
+    this.world.setNodeMarks([]);
+    this._nodeDrag = null;
     this._roadRoute = null;
     this._transitRoute = null;
     this.ui.hideRoadReadout();
+    this.ui.hideNodeMoveReadout();
     this.ui.refreshAll();
   }
 
@@ -518,6 +657,45 @@ export class App {
         // 悬停提示：从当前格出发，沿吸附角度方向的虚线导引（显示“从这里可以怎么走”）
         const w = this._pickWorld(e.clientX, e.clientY);
         if (w) this.world.setRoadGuide(cell, w, this._snapStep(), this.roadType, this.city);
+        // 悬停起笔吸附点标记：靠近路网节点/曲线点时高亮（提示可接上去）
+        const sr = this.roadSnapRadius || 0;
+        const sn = (sr > 0 && w) ? snapToRoadNet(this.city, w.fx, w.fy, sr, {}) : { hit: false };
+        if (sn.hit) this.world.setNodeMarks([{ x: sn.x, y: sn.y, color: sn.kind === 'stroke' ? 0xffd166 : 0x3ddc84, r: 1.1, dy: 0.35 }]);
+        else this.world.setNodeMarks([]);
+      }
+      if (this.tool === 'nodeedit' && !this._drag) {
+        const w = this._pickWorld(e.clientX, e.clientY);
+        const sr = Math.max(2.2, this.roadSnapRadius || 2.2);
+        const sn = w ? snapToRoadNet(this.city, w.fx, w.fy, sr, { nodesOnly: true }) : { hit: false };
+        if (sn.hit) this.world.setNodeMarks([{ x: sn.x, y: sn.y, color: 0x3ddc84, r: 1.35, dy: 0.35 }]);
+        else this.world.setNodeMarks([]);
+      }
+      if ((this.tool === 'oneway' || this.tool === 'laneedit') && !this._drag) {
+        this.world.setNodeMarks([]);
+      }
+    }
+    if (this._drag && this._drag.tool === 'nodeedit') {
+      const nd = this._nodeDrag;
+      if (nd) {
+        const w = this._pickWorld(e.clientX, e.clientY);
+        if (w) {
+          const sx = nd.cell % GRID, sy = (nd.cell / GRID) | 0;
+          // 拖动节点：目标格 = 指针就近格（按住 Alt 可自由吸附到路网节点）
+          let nx = Math.round(w.fx), ny = Math.round(w.fy);
+          nx = Math.max(0, Math.min(GRID - 1, nx)); ny = Math.max(0, Math.min(GRID - 1, ny));
+          const key = nx + ',' + ny;
+          if (nd.lastKey !== key) {
+            nd.lastKey = key;
+            const nodeElev = this.city.roadElev ? (this.city.roadElev[nd.cell] | 0) : 0;
+            const plan = planNodeMove(this.city, sx, sy, nx, ny, { elev: nodeElev });
+            nd.plan = { x: nx, y: ny, ...plan, type: this.city.road[nd.cell] || 1 };
+            const type = plan.type || this.city.road[nd.cell] || 1;
+            this.world.setNodeMovePreview(plan.ok ? { ok: true, remove: plan.remove, target: plan.target, reconnect: plan.reconnect, cells: plan.cells } : { ok: false, cells: plan.cells || [] }, type, this.city);
+            this.world.setNodeMarks([{ x: sx, y: sy, color: 0xe05252, r: 1.3, dy: 0.35 }, { x: nx, y: ny, color: plan.ok ? 0x3ddc84 : 0xd23b3b, r: 1.3, dy: 0.35 }]);
+            this.ui.showNodeMoveReadout(plan, { x: sx, y: sy, nx, ny });
+          }
+        }
+        return;
       }
     }
     if (this._drag) {
@@ -552,35 +730,42 @@ export class App {
     if (!this._drag) return;
     const d = this._drag;
     if (d.tool === 'transit') { this._onTransitUp(e, d); return; }
+    if (d.tool === 'nodeedit') {
+      this._onNodeUp(e, d);
+      return;
+    }
     this._drag = null;
     if (d.tool === 'road') {
       const route = this._roadRoute;
-      if (d.moved && route && route.cells.length > 1) {
+      // 起笔吸附点（靠近路口/端点/曲线点时，起笔就吸到那一点）
+      const sx0 = d.startSnap ? d.startSnap.x : (d.roadStart % GRID);
+      const sy0 = d.startSnap ? d.startSnap.y : ((d.roadStart / GRID) | 0);
+      const snapStart = !!(d.startSnap && d.startSnap.kind);
+      if (route && route.cells.length >= 2 && (d.moved || snapStart || Math.hypot(route.end[0] - sx0, route.end[1] - sy0) >= 0.9)) {
         const res = commitRoute(this.city, route.cells, d.roadType, { elev: route.elev });
         if (res.changed > 0) {
           this._changed = true;
-          // 登记曲线笔画：渲染走“弧线路面”（真正的曲线，不是格子阶梯）
-          // 采样密度：约每 1.1 个世界单位一个点（段长 ≈ 1.1），段数适度减少可避免接缝摩尔纹
-          // 矢量笔画：任意角度的直线/圆弧都按浮点采样点绘制（不再只是曲线才有笔画）
           const pts = route.pts;
           if (pts && pts.length >= 2) {
-            // 只保留成功铺到的格对应的笔画（失败的格子不显示）
             const cells = route.cells.filter(([x, y]) => this.city.road[y * GRID + x] === d.roadType);
             if (cells.length > 0) this.city.addStroke(d.roadType, pts, cells);
           }
         }
-        if (res.failed > 0 && res.reason) this.ui.toast('部分路段无法施工', `${res.failed} 格：${res.reason}`, 'warn');
+        if (res.failed > 0) {
+          const why = route.error || res.reason || '';
+          this.ui.toast('部分路段无法施工', `${res.failed} 格：${why || res.reason || '条件不允许'}${route.cost ? ` · 已花 $${route.cost.toLocaleString()}` : ''}`, 'warn', 2600);
+        }
         if (route.affordable === false) this.ui.toast('资金不足', `需要 $${route.cost.toLocaleString()}，最多可铺部分路段`, 'warn');
       } else {
-        const sx = d.roadStart % GRID, sy = (d.roadStart / GRID) | 0;
-        const r = this.city.setRoad(sx, sy, d.roadType, { elev: this.roadElev });
+        // 单击：铺单格（若起笔吸附到路网点，则该点就是它的目标格）
+        const r = this.city.setRoad(Math.round(sx0), Math.round(sy0), d.roadType, { elev: this.roadElev });
         if (r.ok) {
           this._changed = true;
-          // 单击也登记一个“点状笔画”（首尾同点），保持矢量道路一致
-          this.city.addStroke(d.roadType, [{ x: sx, y: sy }, { x: sx + 0.001, y: sy }], [[sx, sy]]);
-        } else if (r.reason) this.ui.toast('无法施工', `${r.reason}（${sx}, ${sy}）`, 'warn');
+          this.city.addStroke(d.roadType, [{ x: sx0, y: sy0 }, { x: sx0 + 0.001, y: sy0 }], [[Math.round(sx0), Math.round(sy0)]]);
+        } else if (r.reason) this.ui.toast('无法施工', `${r.reason}（${Math.round(sx0)}, ${Math.round(sy0)}）`, 'warn');
       }
       this.world.clearRoadPreview();
+      if (this.world.setNodeMarks) this.world.setNodeMarks([]);
       this._roadRoute = null;
       this._roadCacheKey = null;
       this.roadCurve = 0;
@@ -694,6 +879,9 @@ export class App {
     if (tool === 'facility') return `设施 · ${FAC_DEF[this.facType].name}`;
     if (tool === 'transit') return `交通 · ${this._transitName(this.transitKind)}`;
     if (tool === 'signal') return '红绿灯';
+    if (tool === 'oneway') return '单行道';
+    if (tool === 'laneedit') return '车道设置';
+    if (tool === 'nodeedit') return '节点编辑';
     if (tool === 'dezone') return '取消分区';
     if (tool === 'land') return '购买地块';
     if (tool === 'terrain') return '地形编辑';
@@ -723,9 +911,13 @@ export class App {
     if (opts.facType) this.facType = opts.facType;
     if (opts.roadElev !== undefined) this.roadElev = Math.max(0, Math.min(ELEV.levels, opts.roadElev === true ? 1 : (opts.roadElev | 0)));
     this._drag = null;
+    this._nodeDrag = null;
     this.world.clearRoadPreview();
+    this.world.setNodeMovePreview(null);
+    if (this.world.setNodeMarks) this.world.setNodeMarks([]);
     this._roadRoute = null;
     this.ui.hideRoadReadout();
+    if (this.ui.hideNodeMoveReadout) this.ui.hideNodeMoveReadout();
     this.world.setHover(this._hoverCell, this.tool, this._brushInfo());
     this.ui.syncTool();
     if (this.tool === 'road') this.ui.toast('修路', '按住左键拖拽画线；路线按当前角度吸附栅格化，松开即施工' + (this.roadElev ? `（高架 ${this.roadElev} 级：PageUp/PageDown 调高度）` : '（PageUp/PageDown 调道路高度）'), 'info', 2600);
@@ -744,6 +936,22 @@ export class App {
       const name = this._transitName(kind);
       this.ui.toast(name, track ? '在地面上按住左键拖拽铺设轨道（地铁可穿建筑，铁路走空地）；连接对应站点后车辆自动运行' : '沿道路按住左键拖拽画线路；建好后巴士/出租车会在线路上循环运行', 'info', 3000);
     }
+    if (this.tool === 'nodeedit') {
+      this.ui.toast('节点编辑', '在底部细类里点「节点编辑」工具后：拖动白色圆环标出的端点 / 路口 / 拐角，相连道路会自动重连（撤销 Ctrl+Z）', 'info', 3200);
+    }
+    if (this.tool === 'oneway') {
+      this.ui.toast('单行道', '先选一个方向（N/E/S/W 或双向），再点/拖道路：车辆只允许按该方向行驶（影响寻路/通勤/车流）', 'info', 3000);
+    }
+    if (this.tool === 'laneedit') {
+      this.ui.toast('车道设置', '先选车道数（默认/2/4/6），再点道路：手动覆盖该段车道数（影响通行容量与车道线）', 'info', 3000);
+    }
+  }
+
+  /** 单行/车道工具改动后刷新渲染与 UI */
+  _renderOneWay() {
+    this.city.dirty.graph = true;
+    this.world.rebuildAll();
+    this.ui.refreshAll();
   }
 
   /** 切换“强制直线”模式（C 键）：开启后拖拽不会弯曲成弧 */
@@ -764,11 +972,11 @@ export class App {
 
   /** 当前生效的角度吸附步长（按住 Shift 临时关闭） */
   _snapStep() {
-    return this.shiftDown ? 0 : this.roadSnap;
+    return (this.shiftDown || this.altDown) ? 0 : this.roadSnap;
   }
 
   _brushInfo() {
-    return { roadType: this.roadType, zoneType: this.zoneType, facType: this.facType, brush: this.brush, shift: this.shiftDown, snap: this.roadSnap, transitKind: this.transitKind, isTransit: this.tool === 'transit', roadElev: this.roadElev, terrainMode: this.terrainMode, terrainRadius: this.terrainRadius, terrainStrength: this.terrainStrength };
+    return { roadType: this.roadType, zoneType: this.zoneType, facType: this.facType, brush: this.brush, shift: this.shiftDown, snap: this.roadSnap, snapRadius: this.roadSnapRadius, align: this.roadAlign, lenSnap: this.roadLenSnap, transitKind: this.transitKind, isTransit: this.tool === 'transit', roadElev: this.roadElev, terrainMode: this.terrainMode, terrainRadius: this.terrainRadius, terrainStrength: this.terrainStrength, dirSel: this.dirSel, laneSel: this.laneSel };
   }
 
   _paint(cell, zoneHit = null) {
@@ -828,6 +1036,26 @@ export class App {
     if (this.tool === 'road') {
       const r = this.city.setRoad(cx, cy, this.roadType, { elev: this.roadElev });
       if (r.ok) this._changed = true;
+      return;
+    }
+    if (this.tool === 'oneway') {
+      if (cell === this._lastPaintCell) return;
+      this._lastPaintCell = cell;
+      const r = this.city.setRoadDir(cx, cy, this.dirSel);
+      if (r.ok) {
+        this._changed = true;
+        if (this._renderOneWay) this._renderOneWay();
+      } else if (r.reason) this.ui.toast('单行道', r.reason + `（${cx}, ${cy}）`, 'warn', 1600);
+      return;
+    }
+    if (this.tool === 'laneedit') {
+      if (cell === this._lastPaintCell) return;
+      this._lastPaintCell = cell;
+      const r = this.city.setRoadLanes(cx, cy, this.laneSel);
+      if (r.ok) {
+        this._changed = true;
+        this.world._rebuildRoads && this.world.rebuildAll && this.world.rebuildAll();
+      } else if (r.reason) this.ui.toast('车道设置', r.reason + `（${cx}, ${cy}）`, 'warn', 1600);
       return;
     }
     if (this.tool === 'signal') {
@@ -916,7 +1144,7 @@ export class App {
   _snapshot() {
     const c = this.city;
     return {
-      zone: c.zone.slice(), road: c.road.slice(), roadElev: c.roadElev.slice(), signal: c.signal.slice(),
+      zone: c.zone.slice(), road: c.road.slice(), roadElev: c.roadElev.slice(), roadDir: c.roadDir.slice(), roadLanes: c.roadLanes.slice(), signal: c.signal.slice(),
       fac: c.facilities.map((f) => [f.type, f.x, f.y]),
       lines: c.lines.map((l) => ({ id: l.id, type: l.type, cells: l.cells.map((q) => [q[0], q[1]]) })),
       tracks: c.tracks.map((t) => ({ id: t.id, type: t.type, cells: t.cells.map((q) => [q[0], q[1]]) })),
@@ -933,6 +1161,8 @@ export class App {
     c.zone.set(s.zone);
     c.road.set(s.road);
     if (s.roadElev) c.roadElev.set(s.roadElev); else c.roadElev.fill(0);
+    if (s.roadDir) c.roadDir.set(s.roadDir); else c.roadDir.fill(0);
+    if (s.roadLanes) c.roadLanes.set(s.roadLanes); else c.roadLanes.fill(0);
     if (s.signal) c.signal.set(s.signal); else c.signal.fill(0);
     // 恢复曲线笔画（渲染用）并重建标记
     c.clearStrokes();

@@ -393,3 +393,8 @@ html.tool-demolish #bottombar button, html.tool-demolish #subbar button, html.to
 .icon-btn .ic { width: 16px; height: 16px; }
 #menuPop .mi-ic { display: grid; place-items: center; width: 16px; height: 16px; color: var(--muted); }
 #menuPop button:hover .mi-ic { color: var(--text); }
+
+
+/* 修路读数：模式标签（对齐 / 长度吸附 / 起笔吸附类型） */
+#roadReadout .rr-tags { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 3px; }
+#roadReadout .rr-tags span { font-size: 10px; padding: 1px 6px; border-radius: 999px; background: rgba(79, 157, 255, 0.18); color: #9fd0ff; border: 1px solid rgba(79, 157, 255, 0.35); }

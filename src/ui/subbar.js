@@ -12,7 +12,7 @@ function btn(attr, val, label, title, on) {
   return `<button class="sub-btn${on ? ' on' : ''}" ${attr}="${val}" title="${esc(title || '')}">${label}</button>`;
 }
 
-/** 道路大类：等级 / 红绿灯 / 修路模式 / 路面 / 角度吸附 / 笔刷 */
+/** 道路大类：等级 / 红绿灯 / 修路模式 / 路面 / 角度吸附 / 笔刷 / 精细编辑（对齐·节点·单行·车道·长度） */
 export function roadSubHtml(app) {
   // 道路按“生活街巷 / 集散连接 / 主干快速”三组排列（ROAD_ORDER 控制显示顺序）
   const roadBtn = (t) => {
@@ -56,12 +56,52 @@ export function roadSubHtml(app) {
       ${btn('data-snap', 45, '45°', '每 45° 吸附', app.roadSnap === 45)}
       ${btn('data-snap', 90, '90°', '仅横/竖（正交）', app.roadSnap === 90)}
       <span class="sub-sep"></span>
+      <span class="sub-label">对齐</span>
+      ${btn('data-align', 1, '平行/垂直', '靠近已有道路时自动对齐（按住 Alt 临时关闭）', app.roadAlign !== false)}
+      ${btn('data-align', 0, '关', '关闭自动对齐', app.roadAlign === false)}
+      <span class="sub-sep"></span>
+      <span class="sub-label">长度吸附</span>
+      ${btn('data-lensnap', 0, '关', '不吸附长度', (app.roadLenSnap | 0) === 0)}
+      ${btn('data-lensnap', 4, '4格', '终点沿方向吸附到 4 格的整数倍', (app.roadLenSnap | 0) === 4)}
+      ${btn('data-lensnap', 8, '8格', '终点沿方向吸附到 8 格的整数倍', (app.roadLenSnap | 0) === 8)}
+    </div>
+    <div class="sub-row">
+      <span class="sub-label">端点吸附</span>
+      ${btn('data-snapradius', 0, '关', '不吸附到已有路网点', (app.roadSnapRadius | 0) === 0)}
+      ${btn('data-snapradius', 1.4, '近', '吸附半径 1.4 格：靠近端点/路口才吸', Math.abs((app.roadSnapRadius || 0) - 1.4) < 0.01)}
+      ${btn('data-snapradius', 2.2, '中', '吸附半径 2.2 格（默认）：起点/终点自动吸到附近的路口、端点、拐角或曲线点', Math.abs((app.roadSnapRadius || 0) - 2.2) < 0.01)}
+      ${btn('data-snapradius', 3.4, '远', '吸附半径 3.4 格', Math.abs((app.roadSnapRadius || 0) - 3.4) < 0.01)}
+      <span class="sub-tip">起笔/落笔自动吸到附近道路节点（绿环）或曲线点（黄环）</span>
+    </div>
+    <div class="sub-row">
+      <span class="sub-label">精细编辑</span>
+      <button class="sub-btn${app.tool === 'nodeedit' ? ' on' : ''}" data-tool="nodeedit" title="节点编辑：拖动白色圆环（端点/路口/拐角），相连道路自动重连">节点编辑</button>
+      <button class="sub-btn${app.tool === 'oneway' ? ' on' : ''}" data-tool="oneway" title="单行道：选择方向后点/拖道路，车辆只按该方向行驶">单行道</button>
+      <button class="sub-btn${app.tool === 'laneedit' ? ' on' : ''}" data-tool="laneedit" title="车道设置：选择车道数后点道路，覆盖该段默认车道数">车道</button>
+      <span class="sub-sep"></span>
       <span class="sub-label">笔刷</span>
       ${btn('data-brush', 1, '1×1', '分区笔刷 1×1 分区格（4 世界单位）', app.brush === 1)}
       ${btn('data-brush', 3, '3×3', '分区笔刷 3×3 分区格', app.brush === 3)}
       ${btn('data-brush', 5, '5×5', '分区笔刷 5×5 分区格', app.brush === 5)}
       ${btn('data-brush', 9, '9×9', '分区笔刷 9×9 分区格 = 一整片街区', app.brush === 9)}
     </div>
+    ${app.tool === 'oneway' ? `<div class="sub-row">
+      <span class="sub-label">单行方向</span>
+      ${btn('data-dirsel', 0, '双向', '双向通行（清除单行）', (app.dirSel | 0) === 0)}
+      ${btn('data-dirsel', 1, '北 ↑', '只允许向北行驶', (app.dirSel | 0) === 1)}
+      ${btn('data-dirsel', 2, '东 →', '只允许向东行驶', (app.dirSel | 0) === 2)}
+      ${btn('data-dirsel', 4, '南 ↓', '只允许向南行驶', (app.dirSel | 0) === 4)}
+      ${btn('data-dirsel', 8, '西 ←', '只允许向西行驶', (app.dirSel | 0) === 8)}
+      <span class="sub-tip">在道路上点击或拖拽设置；方向没有路臂会提示</span>
+    </div>` : ''}
+    ${app.tool === 'laneedit' ? `<div class="sub-row">
+      <span class="sub-label">车道数</span>
+      ${btn('data-lanesel', 0, '默认', '恢复该道路类型的默认车道数', (app.laneSel | 0) === 0)}
+      ${btn('data-lanesel', 2, '2 车道', '覆盖为 2 车道', (app.laneSel | 0) === 2)}
+      ${btn('data-lanesel', 4, '4 车道', '覆盖为 4 车道', (app.laneSel | 0) === 4)}
+      ${btn('data-lanesel', 6, '6 车道', '覆盖为 6 车道', (app.laneSel | 0) === 6)}
+      <span class="sub-tip">在道路上点击或拖拽设置（不能超过该类型 +2 车道）</span>
+    </div>` : ''}
     <div class="sub-row sub-note"><span class="sub-tip">道路类型可随时切换（新工具覆盖旧路）：支路 2 车道 ↔ 干道 4 车道 ↔ 高速 6 车道，费用按差价结算；地块沿街宽受道路限宽约束（支路 ≤ 4、干道 ≤ 8 分区格）</span></div>`;
 }
 
@@ -166,7 +206,7 @@ export function subHtmlFor(cat, app) {
 /** 工具 → 底栏大类（inspect / road / zone / facility / transit / demolish） */
 export function catOf(tool) {
   if (tool === 'zone' || tool === 'dezone') return 'zone';
-  if (tool === 'road' || tool === 'signal') return 'road';
+  if (tool === 'road' || tool === 'signal' || tool === 'oneway' || tool === 'laneedit' || tool === 'nodeedit') return 'road';
   if (tool === 'facility') return 'facility';
   if (tool === 'transit') return 'transit';
   if (tool === 'land') return 'land';

@@ -315,6 +315,29 @@ export class UIManager {
         app.roadSnap = +btn.dataset.snap;
         this.syncTool();
         this.toast('道路角度吸附', this.roadSnap === 0 ? '自由角度（任意角度画路）' : `每 ${this.roadSnap}° 吸附` + (this.roadSnap === 90 ? '（正交）' : ''), 'info', 1600);
+      } else if (btn.dataset.align !== undefined) {
+        app.roadAlign = btn.dataset.align === '1';
+        app._roadCacheKey = null;
+        this.syncTool();
+        this.toast('对齐吸附', app.roadAlign ? '靠近已有道路时自动平行/垂直对齐（按住 Alt 临时关闭）' : '已关闭自动对齐', 'info', 1600);
+      } else if (btn.dataset.lensnap !== undefined) {
+        app.roadLenSnap = +btn.dataset.lensnap;
+        app._roadCacheKey = null;
+        this.syncTool();
+        this.toast('长度吸附', app.roadLenSnap ? `终点沿方向吸附到 ${app.roadLenSnap} 格整数倍` : '已关闭长度吸附', 'info', 1500);
+      } else if (btn.dataset.snapradius !== undefined) {
+        app.roadSnapRadius = +btn.dataset.snapradius;
+        app._roadCacheKey = null;
+        this.syncTool();
+        this.toast('端点吸附', app.roadSnapRadius ? `吸附半径 ${app.roadSnapRadius} 格：靠近道路节点/曲线点自动连接` : '已关闭端点吸附', 'info', 1500);
+      } else if (btn.dataset.dirsel !== undefined) {
+        app.dirSel = +btn.dataset.dirsel;
+        this.syncTool();
+        this.toast('单行方向', app.dirSel === 0 ? '双向通行' : ({ 1: '向北 ↑', 2: '向东 →', 4: '向南 ↓', 8: '向西 ←' }[app.dirSel]), 'info', 1200);
+      } else if (btn.dataset.lanesel !== undefined) {
+        app.laneSel = +btn.dataset.lanesel;
+        this.syncTool();
+        this.toast('车道数', app.laneSel === 0 ? '恢复道路类型默认车道数' : `覆盖为 ${app.laneSel} 车道`, 'info', 1200);
       } else if (btn.dataset.terrainMode) {
         app.terrainMode = btn.dataset.terrainMode;
         this.syncTool();
@@ -563,6 +586,11 @@ export class UIManager {
       else if (b.dataset.snap !== undefined) on = +b.dataset.snap === app.roadSnap;
       else if (b.dataset.curve !== undefined) on = (b.dataset.curve === '0') === !!app.roadStraightMode;
       else if (b.dataset.elev !== undefined) on = +b.dataset.elev === (app.roadElev | 0);
+      else if (b.dataset.align !== undefined) on = (b.dataset.align === '1') === (app.roadAlign !== false);
+      else if (b.dataset.lensnap !== undefined) on = +b.dataset.lensnap === (app.roadLenSnap | 0);
+      else if (b.dataset.snapradius !== undefined) on = Math.abs(+b.dataset.snapradius - (app.roadSnapRadius || 0)) < 0.01;
+      else if (b.dataset.dirsel !== undefined) on = +b.dataset.dirsel === (app.dirSel | 0);
+      else if (b.dataset.lanesel !== undefined) on = +b.dataset.lanesel === (app.laneSel | 0);
       b.classList.toggle('on', on);
     });
   }
@@ -594,11 +622,18 @@ export class UIManager {
     const app = this.app;
     // 工具大类变化（点按钮 / 按快捷键）→ 自动展开对应细类面板（inspect/demolish 收起）
     const cat = catOf(app.tool);
-    if (cat !== this._lastCat) {
+    const toolChanged = app.tool !== this._lastTool;
+    if (cat !== this._lastCat || (toolChanged && this._subOpen === cat)) {
       this._lastCat = cat;
-      this._subOpen = (cat === 'inspect' || cat === 'demolish') ? null : cat;
+      this._lastTool = app.tool;
+      if (cat !== this._lastCatPrev) {
+        this._subOpen = (cat === 'inspect' || cat === 'demolish') ? null : cat;
+      }
       this._renderSubbar();
+    } else {
+      this._lastTool = app.tool;
     }
+    this._lastCatPrev = cat;
     this.syncCursor();
     this.root.querySelectorAll('.tool').forEach((b) => {
       const on = b.dataset.tool === app.tool &&
@@ -617,6 +652,21 @@ export class UIManager {
     });
     this.root.querySelectorAll('[data-snap]').forEach((b) => {
       b.classList.toggle('on', +b.dataset.snap === app.roadSnap);
+    });
+    this.root.querySelectorAll('[data-align]').forEach((b) => {
+      b.classList.toggle('on', (b.dataset.align === '1') === (app.roadAlign !== false));
+    });
+    this.root.querySelectorAll('[data-lensnap]').forEach((b) => {
+      b.classList.toggle('on', +b.dataset.lensnap === (app.roadLenSnap | 0));
+    });
+    this.root.querySelectorAll('[data-snapradius]').forEach((b) => {
+      b.classList.toggle('on', Math.abs(+b.dataset.snapradius - (app.roadSnapRadius || 0)) < 0.01);
+    });
+    this.root.querySelectorAll('[data-dirsel]').forEach((b) => {
+      b.classList.toggle('on', +b.dataset.dirsel === (app.dirSel | 0));
+    });
+    this.root.querySelectorAll('[data-lanesel]').forEach((b) => {
+      b.classList.toggle('on', +b.dataset.lanesel === (app.laneSel | 0));
     });
     this.root.querySelectorAll('[data-curve]').forEach((b) => {
       b.classList.toggle('on', (b.dataset.curve === '0') === !!app.roadStraightMode);
@@ -942,8 +992,23 @@ export class UIManager {
       desc = onElev ? `高架桥面（${elevLv} 级，高出地面 ${elevLv * 3} 单位）：可跨越水面与地面道路，造价与维护更高，容量与速度同等级道路。` : def.desc;
       if (def.landmark) desc += ' 林荫大道：沿线地价 +8、步行氛围好。';
       if (def.pedestrian) desc += ' 步行街：车速极低，但沿线商业地价 +10、商业升级更快。';
-      rows.push(['车道 / 路宽', `${def.lanes} 车道 · 路宽 ${def.width.toFixed(1)} 单位（单车道 ${def.laneW.toFixed(1)}）· 限速 ${def.speed} km/h`]);
+      const effLanes = c.roadLanesAt ? c.roadLanesAt(cell) : def.lanes;
+      rows.push(['车道 / 路宽', `${effLanes} 车道${effLanes !== def.lanes ? '（手动覆盖）' : ''} · 路宽 ${def.width.toFixed(1)} 单位（单车道 ${def.laneW.toFixed(1)}）· 限速 ${def.speed} km/h`]);
       rows.push(['临街许可', def.zoning ? `可临街地块 ≤ ${def.maxFrontage} 分区格宽` : '不临街（两侧不能规划/建房）']);
+      // 单行方向 / 节点类型
+      const rd = c.roadDir ? c.roadDir[cell] : 0;
+      if (rd) {
+        const DN = { 1: '北 ↑', 2: '东 →', 4: '南 ↓', 8: '西 ←' };
+        rows.push(['单行道', `仅允许 ${DN[rd] || rd} 行驶（反方向车辆需绕行）`]);
+      } else {
+        rows.push(['通行方向', '双向']);
+      }
+      if (c.roadMask) {
+        const m = c.roadMask[cell] || 0;
+        const bits = (m & 1 ? 1 : 0) + (m & 2 ? 1 : 0) + (m & 4 ? 1 : 0) + (m & 8 ? 1 : 0);
+        const kd = bits >= 3 ? '路口（可在「节点编辑」里拖动重连）' : bits === 1 ? '端点（可拖动延伸）' : (m === 5 || m === 10) ? '直线路段' : '拐角（可拖动）';
+        rows.push(['节点类型', kd]);
+      }
       // 城市连接口（外部连接）：在已购边界上的道路格 = 城市出入口
       const cn = c.connectionAt ? c.connectionAt(cell) : null;
       if (cn) {
@@ -1028,25 +1093,53 @@ export class UIManager {
   // =====================================================================
   // 修路读数（角度 / 长度 / 费用）——跟随鼠标
   // =====================================================================
-  showRoadReadout(deg, len, ev, snapStep, bulge, straight, elev) {
+  showRoadReadout(deg, len, ev, snapStep, bulge, straight, elev, opts = {}) {
     const el = document.getElementById('roadReadout');
     if (!el) return;
     const d = Math.round(deg);
     const arrow = ['→', '↘', '↓', '↙', '←', '↖', '↑', '↗'][((Math.round((((deg % 360) + 360) % 360) / 45)) % 8)];
     const costCls = ev.affordable ? '' : 'bad';
-    const blocked = ev.blocked > 0 ? ` · <span class="bad">${ev.blocked} 格不可建</span>` : '';
+    const reasonTxt = ev.error || (ev.counts ? [ev.counts.water ? `${ev.counts.water} 格水域（需高架桥）` : '', ev.counts.facility ? `${ev.counts.facility} 格设施占用` : '', ev.counts.unowned ? `${ev.counts.unowned} 格未购买地块` : ''].filter(Boolean).join(' · ') : '');
+    const blocked = (ev.blocked > 0 || reasonTxt) ? ` · <span class="bad">${reasonTxt || (ev.blocked + ' 格不可建')}</span>` : '';
     const app = this.app;
     const targetLen = app._roadRoute ? app._roadRoute.cells.length : Math.max(1, Math.round(len));
     const curves = !straight && Math.abs(bulge || 0) >= 0.022;
     const bdeg = curves ? ` · 弧 ${(Math.abs(bulge) * 180).toFixed(0)}° ${bulge > 0 ? '左' : '右'}弯` : '';
+    const tags = [];
+    if (opts.align) tags.push('对齐');
+    if (opts.lenSnap) tags.push('长度吸附');
+    if (opts.snapKind === 'junction') tags.push('起笔·路口');
+    else if (opts.snapKind === 'endpoint') tags.push('起笔·端点');
+    else if (opts.snapKind === 'corner') tags.push('起笔·拐角');
+    else if (opts.snapKind === 'stroke') tags.push('起笔·曲线点');
+    const modeLine = tags.length ? `<div class="rr-tags">${tags.map((t) => `<span>${t}</span>`).join('')}</div>` : '';
+    const errLine = (!ev.affordable && ev.cost > 0) ? `<div class="rr-line bad">资金不足：需要 $${ev.cost.toLocaleString()}${ev.blocked ? '' : '（可在设置里买地/攒钱）'}</div>` : (reasonTxt ? `<div class="rr-line bad">不可建：${reasonTxt}</div>` : '');
     el.innerHTML = `
-      <div class="rr-angle"><b>${d}°</b><span>${arrow}</span>${snapStep ? `<em>吸附 ${snapStep}°</em>` : `<em>自由</em>`}</div>
+      <div class="rr-angle"><b>${d}°</b><span>${arrow}</span>${(snapStep && !opts.align) ? `<em>吸附 ${snapStep}°</em>` : `<em>${opts.align ? '平行/垂直对齐' : '自由'}</em>`}</div>
       <div class="rr-line">路线 <b>${targetLen}</b> 格（约 ${(len * 0.08).toFixed(2)} km）${curves ? bdeg : ''}${elev ? ` · <span style="color:#ffd166">高架 ${elev} 级 (+${elev * 3} 单位)</span>` : ''}${ev.upgrade ? ` · 升级 ${ev.upgrade} 格` : ''}${blocked}</div>
-      <div class="rr-line ${costCls}">费用 <b>$${ev.cost.toLocaleString()}</b>${ev.add ? ` · 新建 ${ev.add} 格` : ''}</div>`;
-    el.style.left = Math.min(window.innerWidth - 210, app._lastMouseX + 18) + 'px';
+      <div class="rr-line ${costCls}">费用 <b>$${ev.cost.toLocaleString()}</b>${ev.add ? ` · 新建 ${ev.add} 格` : ''}${ev.upgrade ? ` · 升级 ${ev.upgrade} 格` : ''}</div>
+      ${modeLine}${errLine}`;
+    el.style.left = Math.min(window.innerWidth - 230, app._lastMouseX + 18) + 'px';
     el.style.top = Math.max(70, app._lastMouseY - 74) + 'px';
     el.classList.add('show');
   }
+
+  /** 节点编辑读数（跟随鼠标）：旧位置 → 新位置、重连格数、不可行原因 */
+  showNodeMoveReadout(plan, pos) {
+    const el = document.getElementById('roadReadout');
+    if (!el) return;
+    const app = this.app;
+    const same = plan.same || (plan.x === pos.x && plan.y === pos.y);
+    let body;
+    if (same) body = `<div class="rr-line">节点位置未变</div>`;
+    else if (plan.ok) body = `<div class="rr-line">节点 (${pos.x}, ${pos.y}) → <b>(${pos.nx}, ${pos.ny})</b> · 重连 <b>${plan.reconnect.length}</b> 格</div><div class="rr-line">松开提交 · 右键 / Esc 取消</div>`;
+    else body = `<div class="rr-line bad">不可移动：${plan.reason || ''}</div>`;
+    el.innerHTML = `<div class="rr-angle"><b>节点编辑</b><span>✥</span><em>拖动</em></div>${body}`;
+    el.style.left = Math.min(window.innerWidth - 230, app._lastMouseX + 18) + 'px';
+    el.style.top = Math.max(70, app._lastMouseY - 70) + 'px';
+    el.classList.add('show');
+  }
+  hideNodeMoveReadout() { this.hideRoadReadout(); }
 
   hideRoadReadout() {
     const el = document.getElementById('roadReadout');

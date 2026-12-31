@@ -125,6 +125,10 @@ export class City {
     this.roadStrokes = []; // [{ t: 等级, p: [[fx,fy],...] 格坐标采样点, cells: [[x,y],...] }]
     this.roadLink = new Uint8Array(N); // 0 自动 1 优先横 2 优先竖（棋盘歧义时用）
     this.roadElev = new Uint8Array(N); // 道路高度级别：0 地面；1..ELEV.levels 逐级抬高（每级 +ELEV.height 世界单位，可跨水）
+    // 道路方向：0 = 双向（默认）；1=N 2=E 4=S 8=W = 单行道，只允许该方向行驶（与 roadMask 位一致）
+    this.roadDir = new Uint8Array(N);
+    // 道路车道数覆盖：0 = 按道路类型默认（ROAD_DEF.lanes）；1..8 = 手动设置的车道数
+    this.roadLanes = new Uint8Array(N);
     this.signal = new Uint8Array(N);   // 1 = 路口已装红绿灯
     this.facType = new Uint8Array(N); // 设施占用（FAC_DEF.id）
     this.facIdx = new Int16Array(N).fill(-1);
@@ -656,6 +660,8 @@ export class City {
     if (type === 0) {
       this.road[i] = 0;
       this.roadElev[i] = 0;
+      this.roadDir[i] = 0;
+      this.roadLanes[i] = 0;
       this.signal[i] = 0;
       this.money -= 40;
       return { ok: true, cost: 40, action: 'remove' };
@@ -670,6 +676,8 @@ export class City {
       for (const zi of zcells) { this.zone[zi] = 0; this._removeLotAt(zi); }
       this.road[i] = type;
       this.roadElev[i] = elev;
+      this.roadDir[i] = 0;
+      this.roadLanes[i] = 0;
       this.money -= c0;
       return { ok: true, cost: c0, action: 'add' };
     }
@@ -681,6 +689,10 @@ export class City {
     if (cost > this.money && !this.freeMode) return { ok: false, reason: '资金不足' };
     this.road[i] = type;
     this.roadElev[i] = elev;
+    // 改型后车道覆盖超出新类型上限 → 回落为默认；单行方向若新类型只有 1 车道（小巷/步行街）则清除（无意义）
+    const nd = ROAD_DEF[type];
+    if (this.roadLanes[i] && (!nd || this.roadLanes[i] > (nd.lanes || 1))) this.roadLanes[i] = 0;
+    if (this.roadDir[i] && nd && nd.lanes <= 1) this.roadDir[i] = 0;
     this.money -= cost;
     return { ok: true, cost, action: 'upgrade' };
   }
@@ -714,6 +726,48 @@ export class City {
     this.signal[i] = 0;
     this.dirty.graph = true;
     return { ok: true, cost: 0 };
+  }
+
+  /** 设置某格道路的单行方向：dir = 0 双向 / 1=N / 2=E / 4=S / 8=W（与 roadMask 位一致） */
+  setRoadDir(x, y, dir) {
+    if (!this.inb(x, y)) return { ok: false, reason: '超出地图' };
+    const i = y * GRID + x;
+    const t = this.road[i];
+    if (!t) return { ok: false, reason: '这里没有道路' };
+    const def = ROAD_DEF[t];
+    let d = dir | 0;
+    if (d && (!(d === 1 || d === 2 || d === 4 || d === 8))) d = 0;
+    if (d && def && def.lanes <= 1) return { ok: false, reason: `${def.name}只有 1 车道，不能设单行` };
+    if (d && !(this.roadMask[i] & d)) return { ok: false, reason: '这个方向没有道路连接，不能设为单行方向' };
+    if (this.roadDir[i] === d) return { ok: false, reason: '' };
+    this.roadDir[i] = d;
+    this.dirty.graph = true;
+    return { ok: true, dir: d };
+  }
+
+  /** 设置某格道路的车道数覆盖：lanes = 0 恢复类型默认；1..8 手动设置（不能超过类型上限 +2） */
+  setRoadLanes(x, y, lanes) {
+    if (!this.inb(x, y)) return { ok: false, reason: '超出地图' };
+    const i = y * GRID + x;
+    const t = this.road[i];
+    if (!t) return { ok: false, reason: '这里没有道路' };
+    const def = ROAD_DEF[t];
+    const n = lanes | 0;
+    if (n === 0) { this.roadLanes[i] = 0; this.dirty.graph = true; return { ok: true, lanes: 0, effective: def.lanes }; }
+    const maxL = Math.min(8, (def.lanes || 2) + 2);
+    if (n < 1 || n > maxL) return { ok: false, reason: `${def.name}车道数范围 1~${maxL}` };
+    if (this.roadLanes[i] === n) return { ok: false, reason: '' };
+    this.roadLanes[i] = n;
+    this.dirty.graph = true;
+    return { ok: true, lanes: n, effective: n };
+  }
+
+  /** 某格的有效车道数（手动覆盖优先，否则用道路类型默认） */
+  roadLanesAt(i) {
+    const t = this.road[i];
+    if (!t) return 0;
+    const o = this.roadLanes ? this.roadLanes[i] : 0;
+    return o || (ROAD_DEF[t] ? ROAD_DEF[t].lanes : 1);
   }
 
   /** 某格作为城市连接口时的描述（供悬停面板/提示用）；不是连接口返回 null */
@@ -1736,6 +1790,21 @@ export class City {
         if (mx !== road[i]) road[i] = mx;
       }
     }
+    // 单行方向清理：道路被拆/改型后，单行方向若指向已没有路臂的方向 → 清为双向（避免“单行到死路”）
+    const rdir = this.roadDir;
+    const rlanes = this.roadLanes;
+    for (let k = 0; k < this.ownedMapList.length; k++) {
+      const i = this.ownedMapList[k];
+      const d = rdir[i];
+      if (d && (!mask[i] || !(mask[i] & d))) rdir[i] = 0;
+      // 车道覆盖清理：道路被拆 → 清 0；改型后超过新类型上限 → 清 0（恢复默认）
+      const ln = rlanes[i];
+      if (ln) {
+        const t = road[i];
+        const def = t ? ROAD_DEF[t] : null;
+        if (!def || ln > Math.min(8, (def.lanes || 2) + 2)) rlanes[i] = 0;
+      }
+    }
     // 渲染用“显示等级”：路口按相连道路里最高等级显示（干道穿过支路十字口时不断开、不变窄）
     const disp = this.roadDisp;
     for (let k = 0; k < this.ownedMapList.length; k++) {
@@ -1835,6 +1904,33 @@ export class City {
     return false;
   }
 
+  /** 车道覆盖对通行容量的折算：两格都取「有效车道 / 类型默认车道」的较小值（1 = 不变） */
+  _laneCapFactor(i, j) {
+    const L = this.roadLanes;
+    if (!L) return 1;
+    let f = 1;
+    for (const c of [i, j]) {
+      const o = L[c];
+      const t = this.road[c];
+      const d = t ? ROAD_DEF[t] : null;
+      if (!d || !(d.lanes > 0)) continue;
+      // 两格各自「有效车道 / 类型默认车道」相乘：4 车道覆盖在 2 车道支路上 → 2 倍容量
+      f *= o ? (o / d.lanes) : 1;
+    }
+    return Math.max(0.25, Math.min(4, f));
+  }
+
+  /** 单行规则：从 a 格驶向相邻的 b 格是否允许（a/b 都必须允许沿 a→b 方向通行） */
+  _canTravel(a, b) {
+    const dir = this.roadDir;
+    if (!dir || (!dir[a] && !dir[b])) return true;
+    const d = b === a + 1 ? 2 : b === a + GRID ? 4 : b === a - 1 ? 8 : b === a - GRID ? 1 : 0;
+    if (!d) return true;
+    if (dir[a] && dir[a] !== d) return false;
+    if (dir[b] && dir[b] !== d) return false;
+    return true;
+  }
+
   _rebuildGraph() {
     this.dirty.graph = false;
     this._rebuildRoadMasks();
@@ -1868,7 +1964,7 @@ export class City {
           const j = i + 1, rb = road[j];
           eA[k] = i; eB[k] = j;
           eTime[k] = Math.min(ROAD_DEF[ra].time, ROAD_DEF[rb].time) + (this.signal[i] || this.signal[j] ? SIGNAL.waitMin : 0);
-          eCap[k] = Math.min(ROAD_DEF[ra].cap, ROAD_DEF[rb].cap) * (this.signal[i] || this.signal[j] ? SIGNAL.capMul : 1);
+          eCap[k] = Math.min(ROAD_DEF[ra].cap, ROAD_DEF[rb].cap) * (this.signal[i] || this.signal[j] ? SIGNAL.capMul : 1) * this._laneCapFactor(i, j);
           eType[k] = Math.min(ra, rb);
           k++;
         }
@@ -1876,7 +1972,7 @@ export class City {
           const j = i + GRID, rb = road[j];
           eA[k] = i; eB[k] = j;
           eTime[k] = Math.min(ROAD_DEF[ra].time, ROAD_DEF[rb].time) + (this.signal[i] || this.signal[j] ? SIGNAL.waitMin : 0);
-          eCap[k] = Math.min(ROAD_DEF[ra].cap, ROAD_DEF[rb].cap) * (this.signal[i] || this.signal[j] ? SIGNAL.capMul : 1);
+          eCap[k] = Math.min(ROAD_DEF[ra].cap, ROAD_DEF[rb].cap) * (this.signal[i] || this.signal[j] ? SIGNAL.capMul : 1) * this._laneCapFactor(i, j);
           eType[k] = Math.min(ra, rb);
           k++;
         }
@@ -1951,6 +2047,7 @@ export class City {
       for (let p = off[u]; p < off[u + 1]; p++) {
         const v = adjN[p];
         const e = adjE[p];
+        if (!this._canTravel(v, u)) continue; // 单行道：从 v 驶向 u 才可用于“驶向连接口”
         const nd = key + eTime[e];
         if (nd < distB[v]) {
           distB[v] = nd;
@@ -1966,7 +2063,7 @@ export class City {
     // 车道有向图（车辆寻路用）：与路网图同步重建；路网/设施变化会改变签名，车辆系统据此刷新候选池
     buildLaneGraph(this);
     let ms = (ec * 131 + this.network.cells * 7) | 0;
-    for (let k = 0; k < ML.length; k++) { const i = ML[k]; if (road[i]) ms = (ms * 31 + i + road[i] * 17 + (this.roadElev ? this.roadElev[i] * 131 : 0)) | 0; }
+    for (let k = 0; k < ML.length; k++) { const i = ML[k]; if (road[i]) ms = (ms * 31 + i + road[i] * 17 + (this.roadElev ? this.roadElev[i] * 131 : 0) + (this.roadDir ? this.roadDir[i] * 71 : 0) + (this.roadLanes ? this.roadLanes[i] * 43 : 0)) | 0; }
     for (let k = 0; k < this.facilities.length; k++) { const f = this.facilities[k]; ms = (ms * 31 + f.type * 131 + f.x * 17 + f.y) | 0; }
     this._roadMetaSigVal = ms;
   }
@@ -2312,6 +2409,7 @@ export class City {
       if (key > MAX_MIN) break;
       for (let p = off[u]; p < off[u + 1]; p++) {
         const v = adjN[p];
+        if (!this._canTravel(u, v)) continue; // 单行道：反方向不能走
         const nd = key + this._bpr(adjE[p], this._edgeFlow[adjE[p]]);
         if (nd < dist[v] && nd <= MAX_MIN) {
           dist[v] = nd;
@@ -2660,6 +2758,7 @@ export class City {
         if (u === o.d) { found = true; break; }
         for (let p = off[u]; p < off[u + 1]; p++) {
           const v = adjN[p];
+          if (!this._canTravel(u, v)) continue; // 单行道
           const w = this._bpr(adjE[p], this._edgeFlow[adjE[p]]);
           const nd = key + w;
           if (stArr[v] !== stamp || nd < dist[v]) {
@@ -3282,7 +3381,7 @@ export class City {
       terrain: cutM(this.terrain), hgt: cutMapR(this.hgt),
       zone: cutZ(this.zone), road: cutM(this.road), roadLink: cutM(this.roadLink),
       strokes: this.roadStrokes.map((st) => ({ t: st.t, p: st.p, c: st.cells })),
-      roadElev: cutM(this.roadElev), signal: cutM(this.signal),
+      roadElev: cutM(this.roadElev), roadDir: cutM(this.roadDir), roadLanes: cutM(this.roadLanes), signal: cutM(this.signal),
       fac: this.facilities.map((f) => ({ t: f.type, x: f.x, y: f.y })),
       lvl: cutZ(this.bldLvl), age: cutZF(this.bldAge), pen: cutZF(this.bldPenalty),
       dwellers: cutZ(this.dwellers),
@@ -3326,7 +3425,7 @@ export class City {
       putM(s.terrain, this.terrain);
       putM(s.hgt, this.hgt);
       putM(s.road, this.road); putM(s.roadLink, this.roadLink);
-      putM(s.roadElev, this.roadElev); putM(s.signal, this.signal);
+      putM(s.roadElev, this.roadElev); putM(s.roadDir, this.roadDir); putM(s.roadLanes, this.roadLanes); putM(s.signal, this.signal);
       putZ(s.zone, this.zone);
       putZ(s.lvl, this.bldLvl); putZ(s.age, this.bldAge); putZ(s.pen, this.bldPenalty);
       putZ(s.dwellers, this.dwellers);
@@ -3361,6 +3460,8 @@ export class City {
         if (s.road) this.road.set(s.road);
         if (s.roadLink) this.roadLink.set(s.roadLink);
         if (s.roadElev) this.roadElev.set(s.roadElev);
+        if (s.roadDir) this.roadDir.set(s.roadDir);
+        if (s.roadLanes) this.roadLanes.set(s.roadLanes);
         if (s.signal) this.signal.set(s.signal);
         if (s.terrain) this.terrain.set(s.terrain);
         if (s.hgt) this.hgt.set(s.hgt);
@@ -3385,6 +3486,8 @@ export class City {
           if (s.road) this.road[wi] = s.road[i] || 0;
           if (s.roadLink) this.roadLink[wi] = s.roadLink[i] || 0;
           if (s.roadElev) this.roadElev[wi] = s.roadElev[i] || 0;
+          if (s.roadDir) this.roadDir[wi] = s.roadDir[i] || 0;
+          if (s.roadLanes) this.roadLanes[wi] = s.roadLanes[i] || 0;
           if (s.signal) this.signal[wi] = s.signal[i] || 0;
         }
         if (s.strokes) for (const st of s.strokes) this.addStroke(st.t, st.p.map(([x, y]) => ({ x, y })), st.c);

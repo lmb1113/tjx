@@ -145,6 +145,11 @@ export function buildLaneGraph(city) {
         if (nx < 0 || ny < 0 || nx >= GRID || ny >= GRID) continue;
         const j = ny * GRID + nx;
         if (!road[j] || !mask[j]) continue;
+        // 单行道：从 i 驶向 j 必须同时满足 i/j 的单行方向（否则禁止这条边）
+        if (city.roadDir) {
+          const bit = BIT[dout];
+          if ((city.roadDir[i] && city.roadDir[i] !== bit) || (city.roadDir[j] && city.roadDir[j] !== bit)) continue;
+        }
         const to = j * 4 + dout;
         if (!nodeOk[to]) continue;
         const turn = dout === din ? 0 : dout === ((din + 1) & 3) ? 1 : dout === ((din + 3) & 3) ? 2 : 3;
@@ -233,6 +238,10 @@ export function findRoadRoute(city, from, to, opts = {}) {
     if (nx < 0 || ny < 0 || nx >= GRID || ny >= GRID) continue;
     const j = ny * GRID + nx;
     if (!road[j] || !city.roadMask[j]) continue;
+    if (city.roadDir) {
+      const bit = BIT[dout];
+      if ((city.roadDir[from] && city.roadDir[from] !== bit) || (city.roadDir[j] && city.roadDir[j] !== bit)) continue;
+    }
     const to_n = j * 4 + dout;
     if (!nodeOk[to_n]) continue;
     const rd = ROAD_DEF[road[j]] || ROAD_DEF[1];
