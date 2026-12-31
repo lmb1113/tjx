@@ -503,7 +503,7 @@ export const LINE_TYPES = [
 
 // 站点线路（天际线式）：地铁线 / 铁路线 / 公交线等。lineTypes 里补充 metro/rail，供线路/站点功能共用
 export const ROUTE_TYPES = [
-  { key: 'bus',   name: '公交线',   color: 0xe8590c, hsl: '#f08c00', track: false, station: '',            stopHint: '点击道路设站（沿路网连通）' },
+  { key: 'bus',   name: '公交线',   color: 0xe8590c, hsl: '#f08c00', track: false, station: '',            stopHint: '点击道路设站（沿路网连通成闭环）' },
   { key: 'metro', name: '地铁线',   color: 0x8b5cf6, hsl: '#8b5cf6', track: true,  station: 'METRO_STATION', stopHint: '点击地铁站设站（需轨道连通）' },
   { key: 'rail',  name: '铁路线',   color: 0x64748b, hsl: '#64748b', track: true,  station: 'TRAIN_STATION', stopHint: '点击火车站设站（需轨道连通）' },
 ];

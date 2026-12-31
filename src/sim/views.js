@@ -180,6 +180,7 @@ const transitView = {
       ['公交 / 地铁 / 铁路', n0(tr.busRiders) + ' / ' + n0(tr.metroRiders) + ' / ' + n0(tr.railRiders) + ' 人次/天'],
       ['航班 / 货轮班次', n0(tr.airTrips) + ' / ' + n0(tr.shipTrips) + ' 班/天'],
       ['线路 / 轨道', (c.lines || []).length + ' / ' + (c.tracks || []).length + ' 条'],
+      ['站点线路', (c.routes || []).length + ' 条（公交环线 / 地铁线 / 铁路线）'],
     ];
   },
 };

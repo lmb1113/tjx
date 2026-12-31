@@ -142,12 +142,15 @@ test('站点线路：铁路线（站+铁轨）与公交线（道路）同样可�
   const rr = c.addRoute('rail', railStops);
   assert.equal(rr.ok, true, '铁路线应可设：' + rr.reason);
   assert.equal(c.routes.filter((x) => x.type === 'rail').length, 1);
-  // 公交：普通道路 + 两站在路上
+  // 公交：普通道路围成的一个环（矩形环路，两站在环上）→ 可设环线
   for (let x = 8; x <= 30; x++) c.setRoad(x, 38, R_LOCAL);
+  for (let x = 8; x <= 30; x++) c.setRoad(x, 42, R_LOCAL);
+  for (let y = 38; y <= 42; y++) { c.setRoad(8, y, R_LOCAL); c.setRoad(30, y, R_LOCAL); }
   c.dirty.graph = true; c._rebuildGraph();
-  const rbus = c.addRoute('bus', [[10, 38], [28, 38]]);
-  assert.equal(rbus.ok, true, '公交线应可设：' + rbus.reason);
+  const rbus = c.addRoute('bus', [[10, 38], [10, 42]]);
+  assert.equal(rbus.ok, true, '公交环线应可设：' + rbus.reason);
   assert.equal(c.routes.filter((x) => x.type === 'bus').length, 1);
+  assert.equal(c.routes[c.routes.length - 1].loop, true, '公交线路应闭合');
   // 公交线若把站设在轨道上 → 拒绝（必须是普通道路）
   for (let x = 10; x <= 14; x++) c.setRoad(x, 40, 9);
   const bad = c.addRoute('bus', [[10, 40], [14, 40]]);

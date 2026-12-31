@@ -95,11 +95,7 @@ export function applyPreset(city) {
   city._rebuildGraph();
   city._rebuildCoverage();
 
-  // 起步公交线：沿主干道绕一圈（全部落在真实道路上：y=24 干道 → x=32 干道 → y=32 干道 → x=16 干道）
-  const busLoop = [];
-  for (let x = 16; x <= 32; x++) busLoop.push([x, 24]);
-  for (let y = 25; y <= 32; y++) busLoop.push([32, y]);
-  for (let x = 31; x >= 16; x--) busLoop.push([x, 32]);
-  for (let y = 31; y >= 25; y--) busLoop.push([16, y]);
-  city.addLine('bus', busLoop);
+  // 起步公交环线：设 4 个站点（主干道绕一圈：y=24 干道 → x=32 干道 → y=32 干道 → x=16 干道）
+  //   现在公交与地铁/铁路一样是「站点线路」：在站点之间沿道路连通成闭环
+  city.addRoute('bus', [[16, 24], [32, 24], [32, 32], [16, 32]]);
 }

@@ -712,6 +712,8 @@ export class City {
       this.roadLanes[i] = 0;
       this.signal[i] = 0;
       this.money -= 40;
+      // 拆掉道路后，经过它的公交线路（站点线路）可能断开 → 自动作废受影响的线路
+      if (this.routes && this.routes.length) { this.pruneRoutes(); this.dirty.transit = true; }
       return { ok: true, cost: 40, action: 'remove' };
     }
     const def = ROAD_DEF[type];
@@ -1450,7 +1452,30 @@ export class City {
     }
     const a0 = anchors[0], a1 = anchors[anchors.length - 1];
     const adjacent = (c1, c2) => Math.abs((c1 % GRID) - (c2 % GRID)) + Math.abs(((c1 / GRID) | 0) - ((c2 / GRID) | 0)) === 1;
-    const loop = adjacent(a0, a1);
+    let loop = adjacent(a0, a1);
+    // 公交线必须闭环（参考《城市：天际线》的公交环线）：
+    //   ① 末站与起点相邻 → 直接闭合；
+    //   ② 否则必须沿「不重复去程路段」的另一条路绕回起点，形成真正的环线；
+    //   ③ 只能原路折返（直线往返）时拒绝，并说明如何改成环线。
+    if (type === 'bus' && !loop) {
+      if (cells.length < 3) {
+        return { ok: false, error: '公交环线至少要能围成一圈：请把站点设在环路/街区道路上（直线往返不算闭环）', anchors, cells: [] };
+      }
+      const inner = new Set();
+      for (let k = 1; k < cells.length - 1; k++) inner.add(cells[k][1] * GRID + cells[k][0]);
+      if (inner.size > 0) {
+        const predBack = (c) => pred(c) && !inner.has(c);
+        const back = this._pathBetween(a1, a0, predBack);
+        if (back && back.length >= 2) {
+          for (let k = 1; k < back.length; k++) pushCell(back[k][1] * GRID + back[k][0]);
+          // 回程末格 = 起点（已去过重）→ cells 首尾相邻，构成闭环
+          loop = true;
+        }
+      }
+      if (!loop) {
+        return { ok: false, error: '公交线必须闭环：末站到起点之间需要另一条不重复的回程道路（把站点设在环形/网格道路上，或再点起点闭合）', anchors, cells: [] };
+      }
+    }
     return { ok: true, anchors, cells, loop, len: cells.length };
   }
 
@@ -1583,7 +1608,7 @@ export class City {
 
     // 分担率：各方式按覆盖强度加权（公交最基础、轨道更快更受欢迎、机场/港口带来额外客货流）
     const rates = this._transitRates || (this._transitRates = { bus: 0, taxi: 0, metro: 0, rail: 0, air: 0, sea: 0 });
-    rates.bus = Math.min(0.6, busShare / Math.max(1, popSum) * 0.85) * (this.lineHas('bus') ? 1 : 0.35);
+    rates.bus = Math.min(0.6, busShare / Math.max(1, popSum) * 0.85) * ((this.lineHas('bus') || this.routeCountOf('bus') > 0) ? 1 : 0.35);
     const hasMetroNet = this.hasTrack('metro') && (this.routeCountOf('metro') > 0 || this.trackCellCount('metro') >= 2);
     const hasRailNet = this.hasTrack('rail') && (this.routeCountOf('rail') > 0 || this.trackCellCount('rail') >= 2);
     rates.metro = Math.min(0.55, metroShare / Math.max(1, popSum) * 0.8) * (hasMetroNet ? 1 : 0);
@@ -1621,22 +1646,31 @@ export class City {
     tr.taxiRiders += Math.round(taxiRiders);
     tr.freightHaul = Math.round(freightHaul);
 
-    // 站点线路（地铁线/铁路线）：按线路经过的站点与沿途居住/岗位估算载客量
+    // 站点线路（公交环线/地铁线/铁路线）：按线路沿线周边的居住与岗位估算载客量
+    //   线路格本身多是道路/轨道（上面没有建筑），所以统计沿线 2 格范围内的建筑锚点
     let metroRouteRiders = 0, railRouteRiders = 0;
+    let busRouteRiders = 0;
     for (const r of this.routes) {
       let load = 0;
+      const seen = new Set();
       for (const [x, y] of r.cells || []) {
-        const mi = y * GRID + x;
-        const a = this._anchorInMap(mi);
-        if (a < 0) continue;
-        const near = this._mapHasZone(mi) ? 1 : 0.25;
-        load += (this.dwellers[a] + this.jobsC[a] + this.jobsI[a] * 0.6) * near;
+        for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) {
+          const nx = x + dx, ny = y + dy;
+          if (!this.inb(nx, ny)) continue;
+          const mi = ny * GRID + nx;
+          const a = this._anchorInMap(mi);
+          if (a < 0 || seen.has(a)) continue;
+          seen.add(a);
+          load += (this.dwellers[a] + this.jobsC[a] + this.jobsI[a] * 0.6) * (Math.abs(dx) <= 1 && Math.abs(dy) <= 1 ? 1 : 0.5);
+        }
       }
       const ld = TRANSIT.lineTypes[r.type];
       if (!ld) continue;
       if (r.type === 'metro') { r.ridersToday = Math.min(ld.cap, load * 0.5); metroRouteRiders += r.ridersToday; }
       else if (r.type === 'rail') { r.ridersToday = Math.min(ld.cap, load * 0.4); railRouteRiders += r.ridersToday; }
+      else if (r.type === 'bus') { r.ridersToday = Math.min(ld.cap, load * 0.35); busRouteRiders += r.ridersToday; }
     }
+    tr.busRiders = Math.round(tr.busRiders + busRouteRiders);
     tr.metroRiders = Math.round(tr.metroRiders + metroRouteRiders);
     tr.railRiders = Math.round(tr.railRiders + railRouteRiders);
 
@@ -3726,6 +3760,8 @@ export class City {
     { const L = this.ownedMapList; for (let k = 0; k < L.length; k++) { const i = L[k]; if (this.signal[i] === 1) upFac += SIGNAL.upkeep; } }
     for (const f of this.facilities) upFac += facStat(FAC_DEF[f.type], facLvOf(f)).upkeep;
     for (const l of this.lines) upFac += (TRANSIT.lineTypes[l.type] ? TRANSIT.lineTypes[l.type].upkeep : 1) * l.len;
+    // 站点线路（公交环线/地铁线/铁路线）：按线路长度计维护费
+    for (const r of this.routes) { const ld = TRANSIT.lineTypes[r.type]; if (ld) upFac += ld.upkeep * r.len; }
     for (const t of this.tracks) upFac += TRANSIT[t.type].upkeep * t.len; // 旧版独立轨道（仅旧存档迁移前存在）
     const rev = taxR + taxC + taxI;
     this.finance.taxR = taxR; this.finance.taxC = taxC; this.finance.taxI = taxI;

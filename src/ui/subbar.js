@@ -156,15 +156,15 @@ export function transitSubHtml(app) {
     ['rail', '铁路轨', '#64748b', '铁路轨道：与修路同一套工具铺设，连接火车站或修到边界接驳城际'],
     ['freight', '货运线', '#cbd5e1', '货运线：沿道路/设施的物流线，提升工业货物外运'],
   ].map(([k, n, c, tip]) => `<button class="sub-btn tr${app.tool === 'transit' && app.transitKind === k ? ' on' : ''}" data-transit="${k}" title="${esc(tip)}"><span class="ti" style="background:${c}${k === 'freight' ? ';color:#1e293b' : ''}">${iconSvg(TRANSIT_ICON[k] || 'bus', 13)}</span>${n}</button>`).join('');
-  // 站点线路绘制（天际线式）：地铁线 / 铁路线 / 公交线
+  // 站点线路绘制（天际线式）：地铁线 / 铁路线 / 公交环线（公交必须闭环）
   const rt = app.routeType || 'metro';
   const routeKinds = [
     ['metro', '地铁线', '#8b5cf6', '地铁线：依次点击地铁站设站，列车沿地铁轨在线路上往返（需先用地铁轨把站连起来）'],
     ['rail', '铁路线', '#64748b', '铁路线：依次点击火车站设站，火车沿铁路轨往返'],
-    ['bus', '公交线', '#f08c00', '公交线：依次点击道路设站，巴士沿道路往返'],
+    ['bus', '公交环线', '#f08c00', '公交环线：依次点击道路设站，巴士沿道路闭环运行（必须围成一圈，直线往返不算）'],
   ].map(([k, n, c, tip]) => `<button class="sub-btn rt${app.tool === 'route' && rt === k ? ' on' : ''}" data-route="${k}" title="${esc(tip)}"><span class="ti" style="background:${c}">${iconSvg(TRANSIT_ICON[k] || 'bus', 13)}</span>${n}</button>`).join('');
   return `<div class="sub-row"><span class="sub-label">线路 / 轨道</span>${kinds}</div>`
-    + `<div class="sub-row"><span class="sub-label">站点线路</span>${routeKinds}<span class="sub-tip">依次点击站点设线（轨道线需先用轨道把站连起来），右键或再点起点闭合，Enter 完成</span></div>`
+    + `<div class="sub-row"><span class="sub-label">站点线路</span>${routeKinds}<span class="sub-tip">依次点击站点设线（轨道线需先用轨道把站连起来；公交线必须闭环），再点起点闭合 / Enter 完成</span></div>`
     + `<div class="sub-row sub-only" id="transitInfo"></div>`;
 }
 

@@ -1231,10 +1231,16 @@ export class UIManager {
       const col = opts.routeColor || '#3b82f6';
       const stopsN = opts.stops || 0, cellsN = opts.cells || 0;
       const err = opts.error ? `<div class="rr-line bad">不可设线：${opts.error}</div>` : '';
+      // 公交线必须闭环：未闭环时给出明确的下一步提示（已报错时不重复）
+      const loopHint = opts.mustLoop && !opts.error
+        ? (opts.loop ? '<div class="rr-line">公交环线已<b>闭环</b> · 按 Enter 或再点起点完成</div>'
+          : `<div class="rr-line bad">公交线必须闭环：继续加站或把末站接到起点${stopsN >= 2 ? '（再点起点 / 相邻站点闭合）' : ''}</div>`)
+        : '';
       el.innerHTML = `
-        <div class="rr-angle"><b style="color:${col}">${nm}</b><span>◉</span><em>站点线路</em></div>
-        <div class="rr-line">已选站点 <b>${stopsN}</b> 个${cellsN ? ` · 连通 <b>${cellsN}</b> 格 (${(cellsN * 0.08).toFixed(2)} km)` : ''}${opts.loop ? ' · 环线' : ''}</div>
+        <div class="rr-angle"><b style="color:${col}">${nm}</b><span>◉</span><em>${opts.mustLoop ? '公交环线' : '站点线路'}</em></div>
+        <div class="rr-line">已选站点 <b>${stopsN}</b> 个${cellsN ? ` · 连通 <b>${cellsN}</b> 格 (${(cellsN * 0.08).toFixed(2)} km)` : ''}${opts.loop ? ' · <b>环线</b>' : ''}</div>
         <div class="rr-line">点击站点继续加站 · 再点起点闭合 · Enter 完成 · 右键取消</div>
+        ${loopHint}
         ${err}`;
       el.style.left = Math.min(window.innerWidth - 260, app._lastMouseX + 18) + 'px';
       el.style.top = Math.max(70, app._lastMouseY - 74) + 'px';

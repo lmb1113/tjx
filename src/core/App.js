@@ -981,7 +981,7 @@ export class App {
     this.ui.refreshAll();
   }
 
-  /** 站点线路：点击地图加站（地铁/铁路吸附到车站旁轨道，公交吸附到道路） */
+  /** 站点线路：点击地图加站（地铁/铁路吸附到车站旁轨道，公交吸附到道路；公交线必须闭环） */
   _onRouteClick(cell) {
     const c = this.city;
     const x = cell % GRID, y = (cell / GRID) | 0;
@@ -1009,7 +1009,7 @@ export class App {
       const near = c.nearestTrackCell(stop[1] * GRID + stop[0], type, 6);
       if (near < 0) { this.ui.toast('站点线路', `该站附近没有${type === 'metro' ? '地铁' : '铁路'}轨道，请先用轨道工具把轨道铺到站边`, 'warn', 2400); return; }
     }
-    // 双击完成：与上一个站点相同（再次点击最后一站）→ 完成线路
+    // 双击完成：与上一个站点相同（再次点击最后一站）→ 完成线路（公交必须是闭环，_finishRoute 会校验）
     const last = this._routeStops[this._routeStops.length - 1];
     const now = performance.now ? performance.now() : Date.now();
     if (last && last[0] === stop[0] && last[1] === stop[1] && this._routeLastT && now - this._routeLastT < 420) {
@@ -1024,6 +1024,7 @@ export class App {
       return;
     }
     if (this._routeStops.some((st) => same(st, stop))) { this.ui.toast('站点线路', '这个站点已经在线路里了', 'info', 1400); return; }
+    // 公交环线：闭环就是全部意义 → 第 3 站起若已经能闭环（起点之后有回程路），自动把起点补到末尾提示已可闭合
     this._routeStops.push(stop);
     this._updateRoutePreview();
   }
@@ -1048,20 +1049,22 @@ export class App {
       this.world.setNodeMarks(stops.map(([sx, sy], k) => ({ x: sx, y: sy, color: k === 0 ? 0xffd166 : 0x3ddc84, r: 1.25, dy: 0.4 })));
     }
     const world = (gx, gy) => [(gx - GRID / 2 + 0.5) * CELL, (gy - GRID / 2 + 0.5) * CELL];
+    const COL = { metro: '#8b5cf6', rail: '#64748b', bus: '#f08c00' };
+    const nm = { metro: '地铁线', rail: '铁路线', bus: '公交环线' }[type];
     if (pl.ok && pl.cells.length >= 2) {
       const previewW = pl.cells.map(([x, y]) => world(x, y));
+      // 公交闭环时预览路径把终点连回起点（显示成完整环线）
+      if (type === 'bus' && pl.loop) previewW.push(world(pl.cells[0][0], pl.cells[0][1]));
       const segValid = new Array(N).fill(true);
       this.world.setRoadPreview({ previewW, segValid, deltaDeg: 0 }, type === 'metro' ? 9 : type === 'rail' ? 10 : 1, c);
-      const COL = { metro: '#8b5cf6', rail: '#64748b', bus: '#f08c00' };
-      const nm = { metro: '地铁线', rail: '铁路线', bus: '公交线' }[type];
-      this.ui.showRoadReadout(0, pl.len, { cost: 0, add: pl.len, upgrade: 0, blocked: 0, affordable: true }, 0, 0, true, 0, { routeMode: true, routeName: nm, routeColor: COL[type], stops: stops.length, cells: pl.cells.length, loop: pl.loop, error: pl.error || '' });
+      this.ui.showRoadReadout(0, pl.len, { cost: 0, add: pl.len, upgrade: 0, blocked: 0, affordable: true }, 0, 0, true, 0, { routeMode: true, routeName: nm, routeColor: COL[type], stops: stops.length, cells: pl.cells.length, loop: pl.loop, mustLoop: type === 'bus', error: pl.error || '' });
     } else {
       this.world.clearRoadPreview();
-      this.ui.showRoadReadout(0, 0, { cost: 0, add: 0, upgrade: 0, blocked: 1, affordable: true, error: pl.error || '线路无法连通' }, 0, 0, true, 0, { routeMode: true, stops: stops.length, cells: 0, error: pl.error || '线路无法连通' });
+      this.ui.showRoadReadout(0, 0, { cost: 0, add: 0, upgrade: 0, blocked: 1, affordable: true, error: pl.error || '线路无法连通' }, 0, 0, true, 0, { routeMode: true, routeName: nm, routeColor: COL[type], stops: stops.length, cells: 0, mustLoop: type === 'bus', error: pl.error || '线路无法连通' });
     }
   }
 
-  /** 完成并提交站点线路（需要 >= 2 站且路径连通） */
+  /** 完成并提交站点线路（需要 >= 2 站且路径连通；公交线必须闭环） */
   _finishRoute() {
     const c = this.city;
     const stops = this._routeStops;
@@ -1069,7 +1072,7 @@ export class App {
     const preSnap = this._snapshot();
     const r = c.addRoute(this.routeType, stops);
     if (!r.ok) {
-      this.ui.toast('无法设线', r.reason || '线路无法连通', 'warn', 2600);
+      this.ui.toast('无法设线', r.reason || '线路无法连通', 'warn', 2800);
       return;
     }
     this._routeStops = [];
@@ -1082,7 +1085,8 @@ export class App {
     c._applyTransit && c._applyTransit();
     this.world.rebuildAll();
     this.ui.refreshAll();
-    this.ui.toast('站点线路已建成', `${({ metro: '地铁线', rail: '铁路线', bus: '公交线' }[this.routeType] || '线路')}：${stops.length} 站 · ${r.cells} 格`, 'ok', 2600);
+    const rtName = { metro: '地铁线', rail: '铁路线', bus: '公交环线' }[this.routeType] || '线路';
+    this.ui.toast('站点线路已建成', `${rtName}：${stops.length} 站 · ${r.cells} 格${this.routeType === 'bus' ? ' · 已闭环' : ''}`, 'ok', 2600);
   }
 
   _toolLabel(tool) {
@@ -1090,7 +1094,7 @@ export class App {
     if (tool === 'zone') return `分区 · ${ZONE_DEF[this.zoneType].name}`;
     if (tool === 'facility') return `设施 · ${FAC_DEF[this.facType].name}`;
     if (tool === 'transit') return `交通 · ${this._transitName(this.transitKind)}`;
-    if (tool === 'route') return `站点线路 · ${({ metro: '地铁线', rail: '铁路线', bus: '公交线' }[this.routeType] || '线路')}`;
+    if (tool === 'route') return `站点线路 · ${({ metro: '地铁线', rail: '铁路线', bus: '公交环线' }[this.routeType] || '线路')}`;
     if (tool === 'signal') return '红绿灯';
     if (tool === 'oneway') return '单行道';
     if (tool === 'laneedit') return '车道设置';
@@ -1159,8 +1163,11 @@ export class App {
       this.ui.toast(name, track ? '轨道与修路同一套工具：按住左键拖拽铺设（可曲线/吸附/高架，地铁不占临街面、铁路走空地）' : '沿道路按住左键拖拽画线路；建好后巴士/出租车会在线路上循环运行', 'info', 3000);
     }
     if (this.tool === 'route') {
-      const nm = { metro: '地铁线', rail: '铁路线', bus: '公交线' }[this.routeType] || '线路';
-      this.ui.toast('站点线路 · ' + nm, '依次点击站点设线：地铁/铁路点站点设施（站边要有轨道且轨道连通），公交点道路；再点起点闭合、Enter 或双击完成，右键取消', 'info', 3600);
+      const nm = { metro: '地铁线', rail: '铁路线', bus: '公交环线' }[this.routeType] || '线路';
+      const isBus = this.routeType === 'bus';
+      this.ui.toast('站点线路 · ' + nm, isBus
+        ? '公交环线：依次点击道路设站，线路沿道路绕回起点闭合（必须闭环，直线往返不算）；再点起点、Enter 或双击最后一站完成，Backspace 删上一站，右键取消'
+        : '依次点击站点设线：地铁/铁路点站点设施（站边要有轨道且轨道连通）；再点起点闭合、Enter 或双击完成，Backspace 删上一站，右键取消', 'info', 3600);
     }
     if (this.tool === 'nodeedit') {
       this.ui.toast('节点编辑', '在底部细类里点「节点编辑」工具后：拖动白色圆环标出的端点 / 路口 / 拐角，相连道路会自动重连（撤销 Ctrl+Z）', 'info', 3200);

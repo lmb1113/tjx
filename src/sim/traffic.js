@@ -875,11 +875,30 @@ export function buildVehicles(city) {
   }
 
   // ------------------------------------------------------------------
-  // D) 火车 / 地铁：沿「站点线路」运行（routes: { type:'metro'|'rail', cells, stops }）
+  // D) 火车 / 地铁 / 公交环线：沿「站点线路」运行（routes: { type:'metro'|'rail'|'bus', cells, stops }）
   //    轨道本身就是路网里的格（ROAD_DEF 9/10），车道路径同样用 buildLanePath 生成
   // ------------------------------------------------------------------
   for (const r of city.routes || []) {
     if (!r.cells || r.cells.length < 2) continue;
+    if (r.type === 'bus') {
+      // 公交环线：沿道路闭环运行（站点线路必须是闭环；非闭环的旧数据自动补成往返）
+      const cells = [];
+      for (const [x, y] of r.cells) {
+        const i = y * GRID + x;
+        if (!cells.length || cells[cells.length - 1] !== i) cells.push(i);
+      }
+      if (cells.length < 2) continue;
+      const b0 = cells[0], b1 = cells[cells.length - 1];
+      const isRing = Math.abs((b0 % GRID) - (b1 % GRID)) + Math.abs(((b0 / GRID) | 0) - ((b1 / GRID) | 0)) === 1;
+      if (isRing) cells.push(b0);
+      else for (let k = cells.length - 2; k >= 0; k--) cells.push(cells[k]);
+      const nStops = (r.stops || []).length;
+      const n = Math.min(4, Math.max(1, Math.round(Math.max(1, nStops - 1) * 0.6) + 1));
+      for (let q = 0; q < n; q++) {
+        if (addVehicle('bus', cells, { role: 'bus', loop: true, off: q / n, vmax: 4.8 })) stats.bus++;
+      }
+      continue;
+    }
     const track = r.type === 'metro' || r.type === 'rail';
     if (!track) continue;
     const cells = [];
@@ -1008,7 +1027,7 @@ export class TrafficSystem {
     for (let k = 0; k < c.facilities.length; k++) { const f = c.facilities[k]; s = (s * 31 + f.type * 131 + f.x * 17 + f.y + ((f.lv | 0) || 1) * 997) | 0; }
     for (const l of c.lines) s = (s * 31 + l.cells.length * 7 + (l.cells[0] ? l.cells[0][0] : 0)) | 0;
     s = (s * 31 + (c.lines.length * 13 + (c.routes ? c.routes.length : 0) * 23 + c.tracks.length * 17)) | 0;
-    for (const r of c.routes || []) s = (s * 31 + r.cells.length * 11 + (r.stops ? r.stops.length * 71 : 0) + (r.type === 'metro' ? 3 : 5)) | 0;
+    for (const r of c.routes || []) s = (s * 31 + r.cells.length * 11 + (r.stops ? r.stops.length * 71 : 0) + (r.type === 'metro' ? 3 : r.type === 'rail' ? 5 : 7)) | 0;
     return s;
   }
 
