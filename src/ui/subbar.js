@@ -1,0 +1,170 @@
+// 底部「细类」面板：按当前大类（道路 / 分区 / 设施 / 公共交通）生成按钮 HTML
+// 纯函数（不依赖 DOM），便于测试与在 UIManager 里复用。
+import { FAC_DEF, FAC_GROUPS, ZONE_DEF, Z_R, Z_C, Z_I, ROAD_DEF, ROAD_ORDER, ZGRID, ZCELL, ZONE_DEPTH, PARCEL, PARCEL_COUNT, LAND, COV_UNIT } from '../sim/constants.js';
+
+function fmt(n) { return Math.round(n).toLocaleString('en-US'); }
+
+const esc = (s) => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
+
+/** 一个通用小按钮 */
+function btn(attr, val, label, title, on) {
+  return `<button class="sub-btn${on ? ' on' : ''}" ${attr}="${val}" title="${esc(title || '')}">${label}</button>`;
+}
+
+/** 道路大类：等级 / 红绿灯 / 修路模式 / 路面 / 角度吸附 / 笔刷 */
+export function roadSubHtml(app) {
+  // 道路按“生活街巷 / 集散连接 / 主干快速”三组排列（ROAD_ORDER 控制显示顺序）
+  const roadBtn = (t) => {
+    const d = ROAD_DEF[t];
+    if (!d) return '';
+    const tip = `${d.name}：${d.lanes} 车道 · 路宽 ${d.width}（单车道 ${d.laneW.toFixed(1)}）· 容量 ${d.cap} 次/天 · 速度 ${d.speed} km/h · ${d.zoning ? `可临街 ≤ ${d.maxFrontage} 分区格` : '不临街'}\n${d.desc}`;
+    const cls = 'sub-btn rk' + (d.key === 'HIGHWAY' || d.key === 'EXPRESSWAY' ? ' hw' : d.key === 'ALLEY' ? ' al' : '');
+    return `<button class="${cls}${app.tool === 'road' && app.roadType === t ? ' on' : ''}" data-tool="road" data-road="${t}" title="${esc(tip)}">${d.name}<small>${d.lanes}车道</small></button>`;
+  };
+  const row = (label, ids) => `<div class="sub-row"><span class="sub-label">${label}</span>${ids.map(roadBtn).join('')}</div>`;
+  return `
+    ${row('街巷', [4, 1, 7])}
+    ${row('集散 / 主干', [6, 2, 5])}
+    ${row('快速 / 过境', [8, 3])}
+    <div class="sub-row">
+      <span class="sub-label">其它</span>
+      <button class="sub-btn${app.tool === 'signal' ? ' on' : ''}" data-tool="signal" title="红绿灯（四向独立红/黄/绿圆灯相位，含右转指示）：只能装在路口（≥3 个方向有路）；封顶该路口拥堵，车辆按灯色在停车线前停/行">红绿灯</button>
+      <span class="sub-tip">道路类型可在同一路段互相覆盖切换（按差价结算）；小巷最便宜、步行街最慢但商业氛围好、林荫大道沿线地价高、快速路/高速不临街</span>
+    </div>
+    <div class="sub-row">
+      <span class="sub-label">修路模式</span>
+      <button class="sub-btn${!app.roadStraightMode ? ' on' : ''}" data-curve="1" title="拖出线段后继续移动指针即可弯成圆弧">曲线</button>
+      <button class="sub-btn${app.roadStraightMode ? ' on' : ''}" data-curve="0" title="强制直线（不弯）">直线</button>
+    </div>
+    <div class="sub-row">
+      <span class="sub-label">道路高度</span>
+      <span class="sub-elev-tip">PageUp 升高 / PageDown 降低</span>
+      <button class="sub-btn${(app.roadElev | 0) === 0 ? ' on' : ''}" data-elev="0" title="地面道路（高度 0）">地面</button>
+      <button class="sub-btn${(app.roadElev | 0) === 1 ? ' on' : ''}" data-elev="1" title="高架 1 级（+3 单位）：可跨水；造价 ×1.7 + 700/格">+3</button>
+      <button class="sub-btn${(app.roadElev | 0) === 2 ? ' on' : ''}" data-elev="2" title="高架 2 级（+6 单位）">+6</button>
+      <button class="sub-btn${(app.roadElev | 0) === 3 ? ' on' : ''}" data-elev="3" title="高架 3 级（+9 单位，最高）">+9</button>
+      <span class="sub-sep"></span>
+      <span class="sub-label">选中高度</span>
+      <button class="sub-btn" data-elev-delta="-1" title="PageDown：降低一级">−1</button>
+      <button class="sub-btn" data-elev-delta="1" title="PageUp：升高一级">+1</button>
+    </div>
+    <div class="sub-row">
+      <span class="sub-label">角度吸附</span>
+      ${btn('data-snap', 0, '自由', '自由角度：任意角度画路（默认）', app.roadSnap === 0)}
+      ${btn('data-snap', 15, '15°', '每 15° 吸附', app.roadSnap === 15)}
+      ${btn('data-snap', 45, '45°', '每 45° 吸附', app.roadSnap === 45)}
+      ${btn('data-snap', 90, '90°', '仅横/竖（正交）', app.roadSnap === 90)}
+      <span class="sub-sep"></span>
+      <span class="sub-label">笔刷</span>
+      ${btn('data-brush', 1, '1×1', '分区笔刷 1×1 分区格（4 世界单位）', app.brush === 1)}
+      ${btn('data-brush', 3, '3×3', '分区笔刷 3×3 分区格', app.brush === 3)}
+      ${btn('data-brush', 5, '5×5', '分区笔刷 5×5 分区格', app.brush === 5)}
+      ${btn('data-brush', 9, '9×9', '分区笔刷 9×9 分区格 = 一整片街区', app.brush === 9)}
+    </div>
+    <div class="sub-row sub-note"><span class="sub-tip">道路类型可随时切换（新工具覆盖旧路）：支路 2 车道 ↔ 干道 4 车道 ↔ 高速 6 车道，费用按差价结算；地块沿街宽受道路限宽约束（支路 ≤ 4、干道 ≤ 8 分区格）</span></div>`;
+}
+
+/** 分区大类：R/C/I + 取消分区 + 笔刷 */
+export function zoneSubHtml(app) {
+  const zc = (z, cls) => `<button class="sub-btn z${app.tool === 'zone' && app.zoneType === z ? ' on' : ''}" data-tool="zone" data-zone="${z}" title="规划为${esc(ZONE_DEF[z].name)}"><span class="zi ${cls}">${ZONE_DEF[z].key}</span>${esc(ZONE_DEF[z].name)}</button>`;
+  return `
+    <div class="sub-row">
+      <span class="sub-label">分区</span>
+      ${zc(Z_R, 'r')}${zc(Z_C, 'c')}${zc(Z_I, 'i')}
+      <button class="sub-btn${app.tool === 'dezone' ? ' on' : ''}" data-tool="dezone" title="取消分区：把已规划地块擦回空地">取消分区</button>
+    </div>
+    <div class="sub-row">
+      <span class="sub-label">涂区笔刷</span>
+      ${btn('data-brush', 1, '1×1', '1×1 分区格（4 世界单位）', app.brush === 1)}
+      ${btn('data-brush', 3, '3×3', '3×3 分区格', app.brush === 3)}
+      ${btn('data-brush', 5, '5×5', '5×5 分区格', app.brush === 5)}
+      ${btn('data-brush', 9, '9×9', '9×9 分区格 = 4.5×4.5 模拟格', app.brush === 9)}
+    </div>
+    <div class="sub-row sub-note"><span class="sub-tip">分区细格 ${ZGRID}×${ZGRID}（每格 ${ZCELL} 世界单位，每模拟格 2×2）：只能贴着支路/干道两侧、沿街向内最多 ${ZONE_DEPTH} 个分区格深规划；高速公路两侧不能规划；建筑必须临街（贴路第一排分区格）才可建造</span></div>`;
+}
+
+/** 设施大类：按 FAC_GROUPS 每组一行，图标 + 名称 + 造价 */
+export function facilitySubHtml(app) {
+  return '<div class="sub-row sub-note"><span class="sub-tip">设施可以建在分区/建筑上：建成时自动清掉分区、推倒范围内的房子（像天际线里把消防站塞进街区）</span></div>' + FAC_GROUPS.map((g) => {
+    const btns = g.ids.map((key) => {
+      const def = FAC_DEF.find((d) => d && d.key === key);
+      if (!def) return '';
+      const hex = '#' + (def.color || def.accent).toString(16).padStart(6, '0');
+      const on = app.tool === 'facility' && app.facType === def.id;
+      const unit = COV_UNIT[def.cov] || '人';
+      const tip = `${def.name} · $${fmt(def.cost)} · 维护 $${def.upkeep}/天 · 覆盖半径 ${def.radius} 格${def.capacity ? ` · 容量 ${fmt(def.capacity)} ${unit}` : ''}\n${def.desc}`;
+      return `<button class="sub-btn fac${on ? ' on' : ''}" data-tool="facility" data-fac="${def.id}" title="${esc(tip)}"><span class="fi" style="background:${hex}">${esc(def.icon || def.name.slice(0, 1))}</span><span class="fnn">${esc(def.short || def.name)}</span><span class="fc">${fmt(def.cost)}</span></button>`;
+    }).join('');
+    return `<div class="sub-row"><span class="sub-label">${esc(g.name)}</span>${btns}</div>`;
+  }).join('');
+}
+
+/** 公共交通大类：线路/轨道 5 种 + 摘要（摘要由 UIManager 填充 #transitInfo） */
+export function transitSubHtml(app) {
+  const kinds = [
+    ['bus', '公交线', '#f08c00', '公交线：沿道路拖拽画线，巴士在线路上循环运行'],
+    ['taxi', '出租车', '#e6b422', '出租车线：沿道路巡游接客，灵活但运力小'],
+    ['metro', '地铁轨', '#8b5cf6', '地铁轨道：站点之间连接，独立地下轨道不堵车'],
+    ['rail', '铁路轨', '#64748b', '铁路轨道：火车站之间连接，火车沿轨道运行'],
+    ['freight', '货运线', '#cbd5e1', '货运线：沿道路/设施的物流线，提升工业货物外运'],
+  ].map(([k, n, c, tip]) => `<button class="sub-btn tr${app.tool === 'transit' && app.transitKind === k ? ' on' : ''}" data-transit="${k}" title="${esc(tip)}"><span class="ti" style="background:${c}${k === 'freight' ? ';color:#1e293b' : ''}">${n.slice(0, 1)}</span>${n}</button>`).join('');
+  return `<div class="sub-row"><span class="sub-label">线路 / 轨道</span>${kinds}</div><div class="sub-row sub-only" id="transitInfo"></div>`;
+}
+
+/** 地块大类：购买地块（扩容地图）说明 + 实时摘要（摘要由 UIManager 填充 #landInfo） */
+export function landSubHtml(app) {
+  return `<div class="sub-row">
+      <span class="sub-label">地块</span>
+      <span class="sub-tip">左键点击「未购买」的大格子购买（需与已拥有地块相邻）；世界 ${PARCEL * 16}×${PARCEL * 16} 模拟格 = ${PARCEL_COUNT} 块 ${PARCEL}×${PARCEL} 地块，初始拥有 3×3（48×48）</span>
+    </div>
+    <div class="sub-row sub-only" id="landInfo"></div>`;
+}
+
+/** 地形编辑大类：抬高/降低/整平 + 笔刷半径 + 强度 */
+export function terrainSubHtml(app) {
+  const bold = app.tool === 'terrain';
+  const t = app.terrainMode || 'raise';
+  const r = app.terrainRadius || 3;
+  const st = app.terrainStrength || 1;
+  const modeBtn = (m, label, tip) => `<button class="sub-btn tr${bold && t === m ? ' on' : ''}" data-terrain-mode="${m}" title="${esc(tip)}">${label}</button>`;
+  const radBtn = (n) => btn('data-terrain-radius', n, String(n), `笔刷半径 ${n} 模拟格`, r === n);
+  const stBtn = (n, label) => btn('data-terrain-strength', n, label, `每次改动强度 ×${n}`, st === n);
+  return `
+    <div class="sub-row">
+      <span class="sub-label">地形</span>
+      ${modeBtn('raise', '抬高', '按住左键涂抹：把地面抬高成丘陵/山包（拖拽连续抬高）')}
+      ${modeBtn('lower', '降低', '按住左键涂抹：把地面挖低；低于水位线会变成水域（可挖湖/河）')}
+      ${modeBtn('flat', '整平', '按住左键涂抹：把范围内地面压平到当前笔刷中心的高度（整地造台地）')}
+    </div>
+    <div class="sub-row">
+      <span class="sub-label">笔刷半径</span>
+      ${radBtn(1)}${radBtn(2)}${radBtn(3)}${radBtn(5)}${radBtn(8)}
+      <span class="sub-sep"></span>
+      <span class="sub-label">强度</span>
+      ${stBtn(0.5, '弱')}${stBtn(1, '中')}${stBtn(2, '强')}
+    </div>
+    <div class="sub-row sub-note"><span class="sub-tip">地形编辑作用于已购买地块：抬高/挖低/整平会平滑过渡；地面被明显改动的格子上的道路、设施与建筑会被拆除并给出提示；挖到水位线以下变成水域（可通航/不可建造），填平后恢复陆地</span></div>`;
+}
+
+/** 大类 → 细类 HTML；inspect / demolish 没有细类（返回空串） */
+export function subHtmlFor(cat, app) {
+  if (cat === 'road') return roadSubHtml(app);
+  if (cat === 'zone') return zoneSubHtml(app);
+  if (cat === 'facility') return facilitySubHtml(app);
+  if (cat === 'transit') return transitSubHtml(app);
+  if (cat === 'land') return landSubHtml(app);
+  if (cat === 'terrain') return terrainSubHtml(app);
+  return '';
+}
+
+/** 工具 → 底栏大类（inspect / road / zone / facility / transit / demolish） */
+export function catOf(tool) {
+  if (tool === 'zone' || tool === 'dezone') return 'zone';
+  if (tool === 'road' || tool === 'signal') return 'road';
+  if (tool === 'facility') return 'facility';
+  if (tool === 'transit') return 'transit';
+  if (tool === 'land') return 'land';
+  if (tool === 'terrain') return 'terrain';
+  if (tool === 'demolish') return 'demolish';
+  return 'inspect';
+}

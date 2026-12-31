@@ -1,0 +1,3494 @@
+// 城市模拟核心：路网图 / 交通分配 / 分区 / 人口 / 需求 / 服务覆盖 / 生长 / 预算
+// 纯逻辑模块：不依赖 DOM 与渲染，可直接在 Node 中跑测试与基准。
+import {
+  GRID, N, Z_NONE, Z_R, Z_C, Z_I, ROAD_DEF, LOT_UNITS, PER_LOT, FAC_DEF, COV_KEYS,
+  TAX_BASE, DEFAULT_TAX, MILESTONES, START_MONEY, TRAFFIC, TRANSIT,
+  MAX_LV, LOT_SHAPES, LV_DENSITY, ELEV, roadElevCost, roadUpkeep, SIGNAL, roadRank,
+  ZSUB, ZGRID, ZN, ZONE_DEPTH, ZONE_COST,
+  PARCEL, PARCEL_GRID, PARCEL_COUNT, PARCEL_ZONE, HOME_PARCELS, HOME, LAND,
+} from './constants.js';
+import { MinHeap } from './heap.js';
+import { generateHeight, fillTerrainTypes, heightAt, terrainTypeOf } from './terrain.js';
+import { buildLaneGraph } from './traffic.js';
+import { DAY, normHour } from './daytime.js';
+
+const TAU = TRAFFIC.tau;
+const BPR_K = TRAFFIC.bprK;
+const MAX_UTIL = TRAFFIC.maxUtil;
+const MAX_MIN = TRAFFIC.maxMinutes;
+
+// ---------------------------------------------------------------------------
+// 分区细格（zone cell）坐标系：每个模拟格 2×2 → 96×96 分区格
+//   map cell (x,y) 覆盖 zone cell [2x..2x+1] × [2y..2y+1]
+//   模拟格内 4 个象限：q=0 左上(北西) 1 右上(北东) 2 左下(南西) 3 右下(南东)
+// ---------------------------------------------------------------------------
+/** 模拟格 → 4 个分区格索引（按 q 顺序） */
+export function mapToZoneCells(mi, out) {
+  const x = mi % GRID, y = (mi / GRID) | 0;
+  const o = out || [0, 0, 0, 0];
+  const zx = x * ZSUB, zy = y * ZSUB;
+  o[0] = zy * ZGRID + zx;
+  o[1] = zy * ZGRID + zx + 1;
+  o[2] = (zy + 1) * ZGRID + zx;
+  o[3] = (zy + 1) * ZGRID + zx + 1;
+  return o;
+}
+/** 分区格 → 所属模拟格索引 */
+export function zoneCellToMap(zi) {
+  const zx = zi % ZGRID, zy = (zi / ZGRID) | 0;
+  return ((zy / ZSUB) | 0) * GRID + ((zx / ZSUB) | 0);
+}
+/** 模拟格 (x,y) → 所属地块（大格子）索引 */
+export function parcelOfMap(x, y) {
+  return ((y / PARCEL) | 0) * PARCEL_GRID + ((x / PARCEL) | 0);
+}
+/** 地块索引 → 左上角模拟格坐标与边长 */
+export function parcelRect(pi) {
+  return { x0: (pi % PARCEL_GRID) * PARCEL, y0: ((pi / PARCEL_GRID) | 0) * PARCEL, size: PARCEL };
+}
+/** 第 ring 圈（以初始 3×3 中心块为原点，Chebyshev 距离）的单块地块价格 */
+export function parcelPriceForRing(ring) {
+  return Math.round(LAND.priceBase + LAND.priceStep * Math.max(0, ring - 1));
+}
+/** 模拟格内第 q 个象限的模拟格内偏移（dx,dy ∈ 0..1） */
+export function mapQuadOffset(q) { return [(q & 1) ? 1 : 0, (q & 2) ? 1 : 0]; }
+/** 由模拟格 + 象限得到分区格索引 */
+export function mapQuadToZone(mi, q) {
+  const x = mi % GRID, y = (mi / GRID) | 0;
+  return (y * ZSUB + ((q & 2) ? 1 : 0)) * ZGRID + (x * ZSUB + ((q & 1) ? 1 : 0));
+}
+
+/** 模拟层 70% 随机：保证在同一批调用序列下确定性（不改变 RNG 调用顺序语义） */
+function rnd(rng, a, b) { return a + rng() * (b - a); }
+function rndInt(rng, a, b) { return a + Math.floor(rng() * (b - a + 1)); }
+
+export function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function () {
+    a |= 0;
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/** 可存档的确定性随机数发生器：函数本体 + 可序列化的状态属性 .s */
+export function makeRng(seed = 1) {
+  const f = () => {
+    f.s = (f.s + 0x6d2b79f5) | 0;
+    let t = f.s;
+    t = Math.imul(t ^ (t >>> 15), 1 | t);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  f.s = seed >>> 0;
+  return f;
+}
+
+const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
+
+export class City {
+  constructor(seed = 20261231) {
+    this.seed = seed;
+    this.reset(seed);
+  }
+
+  reset(seed = this.seed) {
+    this.seed = seed;
+    this.rng = makeRng(seed);
+    this.freeMode = false;
+
+    // ---- 世界 / 地块（大格子）拥有状态 ----
+    //   世界 256×256 模拟格；world 数组按世界全尺寸分配（未购买地块保持空地/不可用），
+    //   逻辑上只有「已拥有地块」参与模拟（owned[]）。初始拥有中心 3×3 块（48×48 模拟格）。
+    this.owned = new Uint8Array(PARCEL_COUNT); // 0 未购买 1 已拥有
+    this.parcelsOwned = 0;
+    // 初始拥有：以 (0,0) 为原点的左上 3×3 块（保持旧地图范围 = 48×48，与既有预设/测试一致）
+    for (let py = 0; py < HOME_PARCELS; py++) for (let px = 0; px < HOME_PARCELS; px++) {
+      this.owned[py * PARCEL_GRID + px] = 1;
+      this.parcelsOwned++;
+    }
+    // 已拥有模拟格范围（含端点）与分区格范围：随购买动态更新
+    this.ownedRects = [];
+    this._refreshOwnedExtents();
+
+    // ---- 地图层（世界全尺寸）----
+    this.terrain = new Uint8Array(N); // 0 平原 1 丘陵 2 水域（由高程场派生）
+    this.hgt = new Float32Array(N);   // 连续高程（世界单位，0 = 水面；水域为负值）
+    this.zone = new Uint8Array(ZN);   // 分区细格：512×512（每模拟格 2×2），0 未规划 / Z_R / Z_C / Z_I
+    this.road = new Uint8Array(N);
+    this.roadMask = new Uint8Array(N); // 4 方向路臂：1=N 2=E 4=S 8=W（按 x 单调连接）
+    this.roadRender = new Uint8Array(N); // 0 无路 1 水平 2 垂直 3 + 4 卄
+    this.roadDisp = new Uint8Array(N); // 渲染用等级（路口取相连道路最高等级）
+    this.roadStroke = new Uint8Array(N); // 1 = 该格路面由「曲线/直线笔画」渲染（不再用整格路带）
+    this.roadStrokes = []; // [{ t: 等级, p: [[fx,fy],...] 格坐标采样点, cells: [[x,y],...] }]
+    this.roadLink = new Uint8Array(N); // 0 自动 1 优先横 2 优先竖（棋盘歧义时用）
+    this.roadElev = new Uint8Array(N); // 道路高度级别：0 地面；1..ELEV.levels 逐级抬高（每级 +ELEV.height 世界单位，可跨水）
+    this.signal = new Uint8Array(N);   // 1 = 路口已装红绿灯
+    this.facType = new Uint8Array(N); // 设施占用（FAC_DEF.id）
+    this.facIdx = new Int16Array(N).fill(-1);
+
+    // ---- 建筑（以“地块锚点”为单位，索引 = 分区格；等级 1..MAX_LV）----
+    //   lotSpan/lotDepth 存地块矩形 w×h（分区格）；lotX0/lotY0 为矩形左上角
+    this.bldLvl = new Uint8Array(ZN); // 锚点（分区格）上的等级 1..5
+    this.bldAge = new Float32Array(ZN);
+    this.bldPenalty = new Float32Array(ZN);
+    this.bldStyle = new Uint8Array(ZN);
+    this.lotRoot = new Int32Array(ZN).fill(-1); // 每个分区格归属的锚点（分区格索引，-1 空地）
+    this.lotUnit = new Uint8Array(ZN);
+    this.lotSpan = new Uint8Array(ZN);
+    this.lotDepth = new Uint8Array(ZN);
+    this.lotSide = new Uint8Array(ZN);
+    this.lotX0 = new Uint16Array(ZN);
+    this.lotY0 = new Uint16Array(ZN);
+    this._bldN = 0;
+
+    // ---- 场数据（世界全尺寸）----
+    this.congestion = new Float32Array(N);
+    this.trafficMod = new Float32Array(N);
+    this.commuteFlow = new Float32Array(N);
+    this.travelTime = new Float32Array(N);
+    this.access = new Float32Array(N);
+    this.landValue = new Float32Array(N);
+    this.pollution = new Float32Array(N);
+    this.pollutionIn = new Float32Array(N);
+    this.noise = new Float32Array(N);
+    this.noiseFac = new Float32Array(N);
+    this.living = new Float32Array(N);
+    this.service = new Float32Array(N);
+    this.cov = {};
+    for (const k of COV_KEYS) this.cov[k] = new Float32Array(N);
+    this.trafficFactor = new Float32Array(N);
+
+    // ---- 居民 / 岗位（逐建筑，索引 = 建筑锚点分区格）----
+    this.workers = new Float32Array(ZN);
+    this.dwellers = new Float32Array(ZN);
+    this.commuters = new Float32Array(ZN);
+    this.transit = new Float32Array(ZN);
+    this.jobsR = new Float32Array(ZN);
+    this.jobsC = new Float32Array(ZN);
+    this.jobsI = new Float32Array(ZN);
+    this.jobCapC = new Float32Array(ZN);
+    this.jobCapI = new Float32Array(ZN);
+    this.jobCapR = new Float32Array(ZN);
+    this.reachCap = new Float32Array(ZN);
+    this.extQuota = new Float32Array(ZN);
+
+    this.facilities = [];
+    this.facCount = new Uint8Array(FAC_DEF.length);
+
+    // ---- 公共交通 ----
+    this.lines = [];
+    this.tracks = [];
+    this.trackType = new Uint8Array(N);
+    this.lineKind = new Uint8Array(N);
+    this.transitInfo = {
+      busRiders: 0, taxiRiders: 0, metroRiders: 0, railRiders: 0, airTrips: 0, shipTrips: 0,
+      freightHaul: 0, transitShare: 0,
+    };
+    this._od = [];
+
+    // ---- 预算 / 时间 ----
+    this.money = START_MONEY;
+    this.tax = { ...DEFAULT_TAX };
+    this.day = 0;
+    this.clock = DAY.startHour; // 一天内的时刻（0..24 小时）；车流按此分时段生成与退役
+    this.milestone = 0;
+    this.finance = { taxR: 0, taxC: 0, taxI: 0, upRoad: 0, upFac: 0, rev: 0, net: 0 };
+    this.demand = { R: 30, C: 20, I: 20 };
+    this.desiredC = 6;
+    this.desiredI = 4;
+    this.happiness = 60;
+    this.happinessParts = { service: 0.5, traffic: 0.5, rent: 0.5, env: 0.5, jobs: 0.5, leisure: 0.5 };
+    this.eduBoost = 0;
+    this.parkBoost = 0;
+
+    this.tot = {
+      pop: 0, dwellers: 0, workers: 0, jobsR: 0, jobsC: 0, jobsI: 0, jobs: 0, desiredJobs: 0,
+      commuters: 0, transit: 0, ext: 0, employed: 0, unemployed: 0, unempRate: 0, laborForce: 0,
+      vacancy: 0, rCapacity: 0, cCapacity: 0, iCapacity: 0, jobCap: 0, extShare: 0,
+      goodsRatio: 1, jobSignal: 0, capR: 0, capC: 0, capI: 0, extJobs: 0, borderAccess: 0, cNeed: 0, iNeed: 0,
+    };
+    this.network = { cells: 0, edges: 0, comps: 0, compList: [], length: 0 };
+    // 外部连接口（城市出入口）：只有"有道路直通已购范围边界"的边界道路格才算连接；
+    // 初始没有任何连接 → 人和车进不来（人口不迁入、无通勤车、无外来通勤岗位）。
+    //   由 _rebuildGraph 动态计算：connections[] = [{ cell, side:'N'|'S'|'E'|'W', isNew?:false }]
+    this.connections = [];
+    this._connMask = new Uint8Array(N);
+    this._connList = [];
+    this._extFlow = 0;
+    this._connInited = false;
+    this._lastConnCount = 0;
+    this.util = {};
+    for (const k of ['power', 'water', 'trash', 'school', 'health', 'police', 'fire']) {
+      this.util[k] = { sup: 0, dem: 0, eff: 1 };
+    }
+    this.peak = { maxVT: 0, jamCells: 0, avgTime: 0 };
+    this.month = this._newMonth();
+    this.history = [];
+    this.events = [];
+    this.dirty = { graph: true, coverage: true };
+    this._inflow = { R: 0 };
+    this._outflow = { R: 0 };
+
+    // 交通分配工作区
+    this._dist = new Float32Array(N);
+    this._predEdge = new Int32Array(N);
+    this._predNode = new Int32Array(N);
+    this._stamp = new Int32Array(N);
+    this._stampId = 1;
+    this._curStamp = 0;
+    this._heap = new MinHeap(4096);
+    this._edgeFlow = new Float32Array(0);
+    this._borderFlow = new Float32Array(N);
+    this._distBorder = new Float32Array(N).fill(Infinity);
+    this._nextEdge = new Int32Array(N).fill(-1);
+    this._comp = new Int32Array(N).fill(-1);
+    this._scanned = new Uint8Array(N);
+    this._queue = new Int32Array(N);
+    this._hasFlow = false;
+    this._lane = null;          // 车道有向图（traffic.js 在 _rebuildGraph 末尾重建）
+    this._roadMetaSigVal = '';  // 路网/设施签名（车辆候选池缓存用）
+    this._vehRoadPool = null;
+    this._last = { trips: 0, tripTime: 0, extTrips: 0, goodsTrips: 0, maxEdgeC: 0, avgTime: 0 };
+    this.edge = { eA: new Int32Array(0), eB: new Int32Array(0), eTime: new Float32Array(0), eCap: new Float32Array(0), eType: new Uint8Array(0), eCount: 0, off: new Int32Array(N + 1), adjE: new Int32Array(0), adjN: new Int32Array(0), deg: new Uint8Array(N) };
+  }
+
+  /**
+   * 刷新已拥有范围（模拟格与分区格）：ownedRects 为若干矩形，
+   * 并预计算「已拥有模拟格索引列表」与「已拥有分区格索引列表」——所有按全图遍历的模拟循环
+   * 改为只遍历这两个列表（初始 2304 / 9216，最大 65536 / 262144），保证扩容后模拟开销只随已购面积增长。
+   */
+  _refreshOwnedExtents() {
+    const rects = [];
+    const mapList = [];
+    const zoneList = [];
+    for (let pi = 0; pi < PARCEL_COUNT; pi++) {
+      if (!this.owned[pi]) continue;
+      const x0 = (pi % PARCEL_GRID) * PARCEL, y0 = ((pi / PARCEL_GRID) | 0) * PARCEL;
+      rects.push({ x0, y0, x1: x0 + PARCEL - 1, y1: y0 + PARCEL - 1 });
+      for (let y = y0; y < y0 + PARCEL; y++) {
+        const row = y * GRID;
+        for (let x = x0; x < x0 + PARCEL; x++) mapList.push(row + x);
+      }
+      const zx0 = x0 * ZSUB, zy0 = y0 * ZSUB, zx1 = zx0 + PARCEL * ZSUB, zy1 = zy0 + PARCEL * ZSUB;
+      for (let zy = zy0; zy < zy1; zy++) {
+        const row = zy * ZGRID;
+        for (let zx = zx0; zx < zx1; zx++) zoneList.push(row + zx);
+      }
+    }
+    mapList.sort((a, b) => a - b);
+    zoneList.sort((a, b) => a - b);
+    this.ownedRects = rects;
+    this.ownedMapList = mapList;
+    this.ownedZoneList = zoneList;
+  }
+
+  /** 模拟格 (x,y) 是否在已购买范围内 */
+  ownedCell(x, y) {
+    if (x < 0 || y < 0 || x >= GRID || y >= GRID) return false;
+    return !!this.owned[parcelOfMap(x, y)];
+  }
+  /** 分区格 (zx,zy) 是否在已购买范围内 */
+  ownedZoneCell(zx, zy) {
+    if (zx < 0 || zy < 0 || zx >= ZGRID || zy >= ZGRID) return false;
+    return !!this.owned[parcelOfMap((zx / ZSUB) | 0, (zy / ZSUB) | 0)];
+  }
+  /** 模拟格是否属于已拥有的、已连通的可模拟区域（未购买地块不可建造） */
+  _mapOwned(mi) { return !!this.owned[parcelOfMap(mi % GRID, (mi / GRID) | 0)]; }
+
+  _newMonth() {
+    return {
+      taxR: 0, taxC: 0, taxI: 0, upkeepRoad: 0, upkeepFac: 0, inflow: 0, outflow: 0,
+      trips: 0, tripTime: 0, extTrips: 0, unempSum: 0, happySum: 0, days: 0, maxVT: 0, jamDays: 0,
+      goods: 0,
+    };
+  }
+
+  inb(x, y) { return x >= 0 && y >= 0 && x < GRID && y < GRID; }
+
+  // ---- 分区格 ↔ 模拟格 桥接（模拟层逐格读取用；把 96×96 的分区/建筑数据映射到 48×48 场）----
+  /** 建筑锚点（分区格）所属模拟格索引 */
+  anchorMap(anchor) { return zoneCellToMap(anchor); }
+  /** 锚点所在模拟格的临街可建道路等级（0 = 不临路 / 只临高速 / 高架） */
+  _anchorRoadLevel(anchor) {
+    const adj = this._adjRoadCellOf(anchor);
+    return adj >= 0 ? this._adjRoadBonusCell(anchor) : 0;
+  }
+  /** 锚点是否有“有效临街”（贴路整段为可建道路，沿街宽 a ≤ 道路 maxFrontage） */
+  _anchorOnStreet(anchor) {
+    if (this.bldLvl[anchor] === 0) return false;
+    const w = this.lotSpan[anchor] || 0, h = this.lotDepth[anchor] || 0;
+    const side = String.fromCharCode(this.lotSide[anchor] || 78);
+    const x0 = this.lotX0[anchor], y0 = this.lotY0[anchor];
+    if (!w || !h) return false;
+    const a = (side === 'N' || side === 'S') ? w : h;
+    if (x0 < 0 || y0 < 0 || x0 + w > ZGRID || y0 + h > ZGRID) return false;
+    if (side === 'N') {
+      if (y0 - 1 < 0) return false;
+      const row = ((y0 - 1) / ZSUB) | 0;
+      for (let xx = x0; xx < x0 + w; xx++) {
+        const mi = row * GRID + ((xx / ZSUB) | 0);
+        if (!this._isBuildRoad(mi)) return false;
+        if (a > ROAD_DEF[this.road[mi]].maxFrontage) return false;
+      }
+    } else if (side === 'S') {
+      if (y0 + h >= ZGRID) return false;
+      const row = ((y0 + h) / ZSUB) | 0;
+      for (let xx = x0; xx < x0 + w; xx++) {
+        const mi = row * GRID + ((xx / ZSUB) | 0);
+        if (!this._isBuildRoad(mi)) return false;
+        if (a > ROAD_DEF[this.road[mi]].maxFrontage) return false;
+      }
+    } else if (side === 'W') {
+      if (x0 - 1 < 0) return false;
+      const col = ((x0 - 1) / ZSUB) | 0;
+      for (let yy = y0; yy < y0 + h; yy++) {
+        const mi = ((yy / ZSUB) | 0) * GRID + col;
+        if (!this._isBuildRoad(mi)) return false;
+        if (a > ROAD_DEF[this.road[mi]].maxFrontage) return false;
+      }
+    } else {
+      if (x0 + w >= ZGRID) return false;
+      const col = ((x0 + w) / ZSUB) | 0;
+      for (let yy = y0; yy < y0 + h; yy++) {
+        const mi = ((yy / ZSUB) | 0) * GRID + col;
+        if (!this._isBuildRoad(mi)) return false;
+        if (a > ROAD_DEF[this.road[mi]].maxFrontage) return false;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * 模拟格上的“分区/建筑代理索引”：返回该模拟格范围内（2×2 分区格）最具代表性的锚点，
+   * 没有建筑则返回 -1。用于模拟层（交通/覆盖/人口/迁移等）按模拟格遍历时仍能拿到建筑数据。
+   */
+  _anchorInMap(mi) {
+    const zc = mapToZoneCells(mi, this._zcTmp || (this._zcTmp = [0, 0, 0, 0]));
+    let best = -1, bl = 0;
+    for (let q = 0; q < 4; q++) {
+      const c = zc[q];
+      if (this.bldLvl[c] > bl) { bl = this.bldLvl[c]; best = c; }
+    }
+    return best;
+  }
+
+  /** 模拟格内的分区（多数表决）；没有分区返回 0。用于渲染/视图的 48×48 面场 */
+  _zoneOfMap(mi) {
+    return this.zoneAtMap(mi);
+  }
+
+  /** 模拟格内是否有任何分区格被规划 */
+  _mapHasZone(mi) {
+    const zc = mapToZoneCells(mi, this._zcTmp || (this._zcTmp = [0, 0, 0, 0]));
+    return !!(this.zone[zc[0]] | this.zone[zc[1]] | this.zone[zc[2]] | this.zone[zc[3]]);
+  }
+
+  /** 模拟格内是否有建筑（2×2 分区格中任意锚点有等级） */
+  _mapHasBld(mi) {
+    const zc = mapToZoneCells(mi, this._zcTmp || (this._zcTmp = [0, 0, 0, 0]));
+    for (let q = 0; q < 4; q++) if (this.bldLvl[zc[q]] > 0) return true;
+    return false;
+  }
+
+  /** 模拟格所属的分区格锚点（2×2 中第一个有分区的格；无分区返回 -1） */
+  _zoneCellInMap(mi) {
+    const zc = mapToZoneCells(mi, this._zcTmp || (this._zcTmp = [0, 0, 0, 0]));
+    for (let q = 0; q < 4; q++) if (this.zone[zc[q]] !== 0) return zc[q];
+    return -1;
+  }
+
+  // ---- 模拟格级道路邻接（按 48×48 模拟格；分区格级见 _adjRoadCellOf / _adjRoadBonusCell）----
+  /** 相邻的最高等级道路模拟格（任意道路；没有返回 -1） */
+  _adjRoadMap(cell) {
+    const x = cell % GRID, y = (cell / GRID) | 0;
+    let best = -1, bestR = 0;
+    const chk = (j) => { const t = this.road[j]; if (t && roadRank(t) > bestR) { bestR = roadRank(t); best = j; } };
+    if (x > 0) chk(cell - 1);
+    if (x < GRID - 1) chk(cell + 1);
+    if (y > 0) chk(cell - GRID);
+    if (y < GRID - 1) chk(cell + GRID);
+    return best;
+  }
+  /** 相邻道路模拟格的最高等级（0 = 不临路） */
+  _adjRoadBonusMap(cell) {
+    const x = cell % GRID, y = (cell / GRID) | 0;
+    let best = 0;
+    const chk = (j) => { const t = this.road[j]; if (t) { const r = roadRank(t); if (r > best) best = r; } };
+    if (x > 0) chk(cell - 1);
+    if (x < GRID - 1) chk(cell + 1);
+    if (y > 0) chk(cell - GRID);
+    if (y < GRID - 1) chk(cell + GRID);
+    return best;
+  }
+  /** 兼容旧名：分区格级邻路最高道路类型 */
+  _adjRoadCell(cell) { return this._adjRoadCellOf(cell); }
+  /** 兼容旧名：模拟格级邻路最高道路类型 */
+  _adjRoadBonus(cell) { return this._adjRoadBonusMap(cell); }
+
+  // =====================================================================
+  // 地形生成
+  // =====================================================================
+  generateTerrain(seed) {
+    this.reset(seed);
+    const rng = mulberry32((seed ^ 0x9e3779b9) >>> 0);
+    // 连续高程场：丘陵 + 下切河谷 + 初始已购区可建台地（详见 terrain.js）
+    this.hgt.set(generateHeight(seed, rng));
+    fillTerrainTypes(this.hgt, this.terrain);
+    // 初始区中心 16×16 保证可建（地形类型层面再兜一次底；河与丘陵保留在初始区外围，同旧地图）
+    for (let y = 16; y < 32; y++) for (let x = 16; x < 32; x++) {
+      const i = y * GRID + x;
+      if (this.terrain[i] === 2) this.terrain[i] = 0;
+      if (this.hgt[i] < 0.05) this.hgt[i] = 0.3;
+    }
+  }
+
+  /** 某点的地表高度（世界单位，格坐标可带小数） */
+  groundHeightAt(x, y) {
+    return this.hgt && this.hgt.length ? heightAt(this.hgt, x, y) : 0;
+  }
+
+  /** 某格的地表高度 */
+  groundHeight(cell) {
+    return this.hgt ? this.hgt[cell] || 0 : 0;
+  }
+
+  // =====================================================================
+  // 地形编辑（抬高 / 降低 / 整平）
+  //   - 作用在已购买地块内的模拟格上；按笔刷半径做平滑衰减的连续高度改动
+  //   - 改动后同步 terrain 类型（水位线以下 → 水域；显著抬高 → 丘陵）
+  //   - 被地形变化“压到”的建筑/设施/道路会拆除（建筑：地基被淹或坡度被破坏；设施：地面被淹）
+  //   - 保持 hgt 的三位小数精度（与 generateHeight 一致），并返回受影响的范围供渲染刷新
+  // =====================================================================
+  /** 地形高度夹取范围：允许下挖出水面以下（-3.5），最高 22 */
+  static TERRAIN_MIN() { return -3.5; }
+  static TERRAIN_MAX() { return 22; }
+  /** 地面被抬/挖超过这个高度，格子上的道路/设施/建筑会被拆掉 */
+  static TERRAIN_SLOPE_TOL() { return 0.28; }
+
+  /**
+   * 把 (cx, cy) 周围 radius 格内的地形按「中心强、边缘平滑衰减」的权重施加高度变化。
+   *   delta > 0 抬高；delta < 0 下挖（低于 -0.05 变成水域）；mode='flat' 时把范围内压向 target 高度
+   * 破坏规则（与天际线一致）：格子的地面被抬/挖动超过 SLOPE_TOL 时，该格上的道路 / 设施 / 建筑拆除；
+   *   变成水域的格子：清掉该格分区、建筑、设施、道路（建筑也会因被淹拆除）。
+   * 返回 { ok, changed, cleared:{bld,fac,road}, radius }。
+   */
+  terrainEdit(cx, cy, radius, delta = 0, mode = 'raise', target = 0.4) {
+    if (!this.inb(cx, cy)) return { ok: false, reason: '超出地图' };
+    const rad = Math.max(0.5, Math.min(12, radius));
+    const x0 = Math.max(0, Math.floor(cx - rad - 0.5)), x1 = Math.min(GRID - 1, Math.ceil(cx + rad + 0.5));
+    const y0 = Math.max(0, Math.floor(cy - rad - 0.5)), y1 = Math.min(GRID - 1, Math.ceil(cy + rad + 0.5));
+    const minH = City.TERRAIN_MIN(), maxH = City.TERRAIN_MAX();
+    let changed = 0;
+    const cleared = { bld: 0, fac: 0, road: 0 };
+    const seenBld = this._terrSeen || (this._terrSeen = new Set());
+    seenBld.clear();
+    const seenFac = this._terrSeenFac || (this._terrSeenFac = new Set());
+    seenFac.clear();
+    for (let y = y0; y <= y1; y++) {
+      for (let x = x0; x <= x1; x++) {
+        const d = Math.hypot(x - cx, y - cy);
+        if (d > rad) continue;
+        const i = y * GRID + x;
+        if (!this._mapOwned(i)) continue; // 未购买地块不改
+        // 平滑衰减权重：中心 1 → 边缘 0
+        const t = 1 - d / rad;
+        const w = t <= 0 ? 0 : t * t * (3 - 2 * t);
+        const before = this.hgt[i];
+        let h;
+        if (mode === 'flat') h = before + (target - before) * w * 0.86;
+        else h = before + delta * w;
+        h = Math.max(minH, Math.min(maxH, Math.round(h * 1000) / 1000));
+        if (Math.abs(h - before) < 1e-4) continue;
+        this.hgt[i] = h;
+        changed++;
+        const dh = Math.abs(h - before);
+        const nt = terrainTypeOf(h);
+        const wasWater = this.terrain[i] === 2;
+        this.terrain[i] = nt;
+        const nowWater = nt === 2;
+        // 破坏：变成水域（清分区）或地面被明显改动（拆建筑/设施/道路，保留分区）
+        if (nowWater || dh > City.TERRAIN_SLOPE_TOL) {
+          this._clearTerrainCell(i, cleared, seenBld, seenFac, nowWater);
+        }
+      }
+    }
+    if (seenFac.size > 0) this._pruneRemovedFacilities();
+    if (changed > 0) {
+      this.dirty.graph = true;
+      this.dirty.coverage = true;
+      this._hasFlow = false;
+    }
+    return { ok: true, changed, cleared, radius: rad };
+  }
+
+  /** 清掉某格上会被地形变化破坏的东西（建筑锚点 / 设施 / 道路；clearZone 时连分区一起清） */
+  _clearTerrainCell(i, cleared, seenBld, seenFac, clearZone = false) {
+    const mx = i % GRID, my = (i / GRID) | 0;
+    // 建筑（地块锚点按分区格，落在该模拟格的 2×2 分区格里）
+    for (let qy = 0; qy < 2; qy++) for (let qx = 0; qx < 2; qx++) {
+      const zi = (my * 2 + qy) * ZGRID + (mx * 2 + qx);
+      const root = this.lotRoot[zi] >= 0 ? this.lotRoot[zi] : (this.bldLvl[zi] > 0 ? zi : -1);
+      if (root >= 0 && this.bldLvl[root] > 0 && !seenBld.has(root)) {
+        seenBld.add(root);
+        this._destroyBuilding(root);
+        cleared.bld++;
+      }
+      if (clearZone) this.zone[zi] = 0;
+    }
+    // 设施
+    const fi = this.facIdx[i];
+    if (fi >= 0 && this.facilities[fi] && !seenFac.has(fi)) {
+      seenFac.add(fi);
+      const f = this.facilities[fi];
+      const def = FAC_DEF[f.type];
+      const sz = def ? def.size : 1;
+      for (let dy = 0; dy < sz; dy++) for (let dx = 0; dx < sz; dx++) {
+        const j = (f.y + dy) * GRID + (f.x + dx);
+        if (this.facType[j] === f.type) { this.facType[j] = 0; this.facIdx[j] = -1; }
+      }
+      f.removed = true;
+      cleared.fac++;
+    }
+    // 道路（含高架 / 红绿灯）
+    if (this.road[i]) {
+      this.road[i] = 0; this.roadElev[i] = 0; this.signal[i] = 0;
+      this.roadStroke[i] = 0;
+      cleared.road++;
+    }
+  }
+  /** 清掉被地形淹没的设施列表（terrainEdit 之后由调用方/自己收尾） */
+  _pruneRemovedFacilities() {
+    let k = 0;
+    for (let i = 0; i < this.facilities.length; i++) {
+      if (this.facilities[i] && this.facilities[i].removed) continue;
+      if (k !== i) this.facilities[k] = this.facilities[i];
+      k++;
+    }
+    this.facilities.length = k;
+    for (let i = 0; i < this.facilities.length; i++) this.facilities[i].idx = i;
+  }
+
+  // =====================================================================
+  // 建造类操作
+  // =====================================================================
+  buildFacility(type, x, y) {
+    const def = FAC_DEF[type];
+    if (!def) return { ok: false, reason: '未知设施' };
+    const s = def.size;
+    if (!this.inb(x, y) || x + s > GRID || y + s > GRID) return { ok: false, reason: '超出地图' };
+    // 设施可以压在「分区 / 已建成的房子」上：建造时自动把该范围内的分区清掉、建筑拆掉
+    // （像天际线里在住宅区中间塞一座消防站：先占地、推楼，再落设施）
+    let cleared = 0; // 被清掉的分区格数
+    for (let dy = 0; dy < s; dy++) {
+      for (let dx = 0; dx < s; dx++) {
+        const i = (y + dy) * GRID + (x + dx);
+        if (!this._mapOwned(i)) return { ok: false, reason: '该地块尚未购买（需先购买地块）' };
+        if (this.terrain[i] === 2) return { ok: false, reason: '水域不可建造' };
+        if (this.road[i] !== 0) return { ok: false, reason: '设施不能压在道路上' };
+        if (this.facType[i] !== 0) return { ok: false, reason: '已有设施' };
+      }
+    }
+    if (def.needWater) {
+      let nearWater = false;
+      for (let dy = -1; dy <= s && !nearWater; dy++) for (let dx = -1; dx <= s && !nearWater; dx++) {
+        const nx = x + dx, ny = y + dy;
+        if (nx < 0 || ny < 0 || nx >= GRID || ny >= GRID) continue;
+        if (this.terrain[ny * GRID + nx] === 2) nearWater = true;
+      }
+      if (!nearWater) return { ok: false, reason: '必须紧邻水域（河岸 1 格内）' };
+    }
+    if (this.money < def.cost && !this.freeMode) return { ok: false, reason: '资金不足' };
+    const idx = this.facilities.length;
+    for (let dy = 0; dy < s; dy++) {
+      for (let dx = 0; dx < s; dx++) {
+        const i = (y + dy) * GRID + (x + dx);
+        this.facType[i] = type;
+        this.facIdx[i] = idx;
+      }
+    }
+    this.facilities.push({ type, x, y, idx, s });
+    this.facCount[type]++;
+    this.money -= def.cost;
+    this.dirty.coverage = true;
+    // 设施压到的分区 / 建筑清掉（按分区细格：同一栋楼只计一次；分区归零）
+    const counted = this._facDemo || (this._facDemo = new Set());
+    counted.clear();
+    let demolished = 0;
+    const zx0 = x * ZSUB, zy0 = y * ZSUB, zx1 = (x + s) * ZSUB, zy1 = (y + s) * ZSUB;
+    for (let zy = zy0; zy < zy1; zy++) for (let zx = zx0; zx < zx1; zx++) {
+      const zi = zy * ZGRID + zx;
+      const root = this.lotRoot[zi] >= 0 ? this.lotRoot[zi] : (this.bldLvl[zi] > 0 ? zi : -1);
+      if (root >= 0 && this.bldLvl[root] > 0 && !counted.has(root)) { counted.add(root); demolished++; }
+      if (this.zone[zi] !== 0) cleared++;
+      this.zone[zi] = 0;
+      this._removeLotAt(zi);
+    }
+    if (demolished > 0) this.dirty.coverage = true;
+    if (def.cov === 'rail' || def.cov === 'metro' || def.cov === 'air' || def.cov === 'sea') this.dirty.transit = true;
+    return { ok: true, cost: def.cost, cleared, demolished };
+  }
+
+  // =====================================================================
+  // 路网编辑
+  // =====================================================================
+  /**
+   * 修路 / 改路 / 拆路。
+   *   opts.elev = true → 高架桥：桥面抬高，可跨越水域（普通道路不能修在水上），造价与维护更高
+   * 高架与地面路共用同一套图（road[]）；roadElev[] 只记录“这一段是桥”。
+   */
+  setRoad(x, y, type, opts = {}) {
+    if (!this.inb(x, y)) return { ok: false, reason: '超出地图' };
+    const i = y * GRID + x;
+    // 高度级别：opts.elev 可以是 true/1..ELEV.levels（旧调用 true → 1 级）；0/false = 地面
+    const rawElev = opts.elev === true ? 1 : (opts.elev === false || opts.elev === undefined ? 0 : (opts.elev | 0));
+    const elev = type !== 0 ? Math.max(0, Math.min(ELEV.levels, rawElev)) : 0;
+    if (type !== 0 && !this._mapOwned(i)) return { ok: false, reason: '该地块尚未购买（需先购买地块）' };
+    if (type !== 0 && this.terrain[i] === 2 && !elev) {
+      return { ok: false, reason: '水域上不能修路（可用高架桥跨越）' };
+    }
+    const old = this.road[i];
+    const oldElev = this.roadElev[i] | 0;
+    if (old === type && oldElev === elev) return { ok: false, reason: '' };
+    if (this.roadStroke[i] && type === 0) this._dropStrokesAt(i);
+    if (type === 0) {
+      this.road[i] = 0;
+      this.roadElev[i] = 0;
+      this.signal[i] = 0;
+      this.money -= 40;
+      return { ok: true, cost: 40, action: 'remove' };
+    }
+    const def = ROAD_DEF[type];
+    if (this.facType[i] !== 0 && old === 0) return { ok: false, reason: '设施占用的地块不能修路' };
+    if (old === 0) {
+      const c0 = roadElevCost(type, elev);
+      if (this.money < c0 && !this.freeMode) return { ok: false, reason: '资金不足' };
+      // 道路占满整个模拟格：把该格 2×2 分区细格全部清掉并拆掉被压到的建筑
+      const zcells = mapToZoneCells(i, this._zcTmp || (this._zcTmp = [0, 0, 0, 0]));
+      for (const zi of zcells) { this.zone[zi] = 0; this._removeLotAt(zi); }
+      this.road[i] = type;
+      this.roadElev[i] = elev;
+      this.money -= c0;
+      return { ok: true, cost: c0, action: 'add' };
+    }
+    // 改等级 / 改高度级别（升/降几级都按差价结算）
+    const oldCost = roadElevCost(old, oldElev);
+    const newCost = roadElevCost(type, elev);
+    const diff = newCost - oldCost;
+    const cost = Math.round(Math.max(0, diff) * 0.85 + Math.max(0, -diff) * 0.12);
+    if (cost > this.money && !this.freeMode) return { ok: false, reason: '资金不足' };
+    this.road[i] = type;
+    this.roadElev[i] = elev;
+    this.money -= cost;
+    return { ok: true, cost, action: 'upgrade' };
+  }
+
+  /** 该格是否可装红绿灯（必须是路口：≥3 个方向有路） */
+  canSignalAt(x, y) {
+    if (!this.inb(x, y)) return { ok: false, reason: '超出地图' };
+    const i = y * GRID + x;
+    if (!this.road[i]) return { ok: false, reason: '只能装在道路路口上' };
+    if (this.signal[i]) return { ok: false, reason: '这里已经有红绿灯了' };
+    const m = this.roadMask[i];
+    const bits = (m & 1 ? 1 : 0) + (m & 2 ? 1 : 0) + (m & 4 ? 1 : 0) + (m & 8 ? 1 : 0);
+    if (bits < 3) return { ok: false, reason: '红绿灯只能装在路口（丁字/十字路口）' };
+    return { ok: true };
+  }
+
+  /** 在路口装红绿灯 */
+  setSignal(x, y, on = true) {
+    if (!this.inb(x, y)) return { ok: false, reason: '超出地图' };
+    const i = y * GRID + x;
+    if (on) {
+      const c = this.canSignalAt(x, y);
+      if (!c.ok) return c;
+      if (this.money < SIGNAL.cost && !this.freeMode) return { ok: false, reason: '资金不足' };
+      this.money -= SIGNAL.cost;
+      this.signal[i] = 1;
+      this.dirty.graph = true;
+      return { ok: true, cost: SIGNAL.cost };
+    }
+    if (!this.signal[i]) return { ok: false, reason: '这里没有红绿灯' };
+    this.signal[i] = 0;
+    this.dirty.graph = true;
+    return { ok: true, cost: 0 };
+  }
+
+  /** 某格作为城市连接口时的描述（供悬停面板/提示用）；不是连接口返回 null */
+  connectionAt(cell) {
+    const list = this.connections || [];
+    for (let k = 0; k < list.length; k++) if (list[k].cell === cell) return list[k];
+    return null;
+  }
+
+  /** 红绿灯数量 */
+  signalCount() {
+    let n = 0;
+    const L = this.ownedMapList;
+    for (let k = 0; k < L.length; k++) { const i = L[k]; if (this.signal[i]) n++; }
+    return n;
+  }
+
+  /** 取消覆盖某格的曲线笔画（该格改由普通路带渲染；同时清掉该笔画的其余格标记以便重绘） */
+  _dropStrokesAt(cell) {
+    const x = cell % GRID, y = (cell / GRID) | 0;
+    for (let k = this.roadStrokes.length - 1; k >= 0; k--) {
+      const st = this.roadStrokes[k];
+      const idx = st.cells.findIndex(([cx, cy]) => cx === x && cy === y);
+      if (idx < 0) continue;
+      // 只把「这一格」从曲线笔画里摘掉（该格由直路/新路渲染）；曲线其余部分保留、视觉上从路口穿过
+      st.cells.splice(idx, 1);
+      this.roadStroke[y * GRID + x] = 0;
+      if (st.cells.length === 0) this.roadStrokes.splice(k, 1);
+    }
+  }
+
+  /** 清除全部曲线笔画（清空/新游戏/读档时用） */
+  clearStrokes() { this.roadStrokes.length = 0; this.roadStroke.fill(0); }
+
+  /** 登记一条铺路笔画：pts 为密集采样点（格坐标），cells 为栅格化后的格子（模拟层用） */
+  addStroke(type, pts, cells) {
+    if (!cells || cells.length === 0) return;
+    const st = { t: type, p: pts.map((q) => [Math.round(q.x * 1000) / 1000, Math.round(q.y * 1000) / 1000]), cells: cells.map(([x, y]) => [x, y]) };
+    this.roadStrokes.push(st);
+    for (const [x, y] of cells) this.roadStroke[y * GRID + x] = 1;
+  }
+
+  // =====================================================================
+  // 地块（大格子）购买：256 块 16×16 模拟格的地块，初始拥有 3×3（48×48），可买到 256×256
+  // =====================================================================
+  /** 某地块是否可购买：未拥有 + 与已拥有地块 4 邻接（需连成一片，不能跳买） */
+  parcelBlockReason(pi) {
+    if (pi < 0 || pi >= PARCEL_COUNT) return '无效地块';
+    if (this.owned[pi]) return '已拥有该地块';
+    const px = pi % PARCEL_GRID, py = (pi / PARCEL_GRID) | 0;
+    let adj = false;
+    if (px > 0 && this.owned[pi - 1]) adj = true;
+    if (px < PARCEL_GRID - 1 && this.owned[pi + 1]) adj = true;
+    if (py > 0 && this.owned[pi - PARCEL_GRID]) adj = true;
+    if (py < PARCEL_GRID - 1 && this.owned[pi + PARCEL_GRID]) adj = true;
+    if (!adj) return '只能购买与已拥有地块相邻的地块（需连成一片）';
+    return null;
+  }
+  /** 地块价格：按离初始 3×3 中心的环数递增（第 1 圈 = 紧贴初始区的 16 块） */
+  parcelPrice(pi) {
+    const px = pi % PARCEL_GRID, py = (pi / PARCEL_GRID) | 0;
+    const cx = (HOME_PARCELS - 1) / 2, cy = (HOME_PARCELS - 1) / 2; // 初始区中心 (1,1)
+    const ring = Math.max(Math.abs(px - cx), Math.abs(py - cy)) - (HOME_PARCELS - 1) / 2;
+    return parcelPriceForRing(Math.max(1, Math.round(ring)));
+  }
+  /** 购买地块：扣款 → 标记拥有 → 刷新范围 → 更新覆盖/路网（新地块上还没有路，图不变但覆盖/边界需重算） */
+  buyParcel(pi, opts = {}) {
+    const why = this.parcelBlockReason(pi);
+    if (why) return { ok: false, reason: why };
+    const cost = this.parcelPrice(pi);
+    if (!opts.free && this.money < cost && !this.freeMode) return { ok: false, reason: '资金不足', cost };
+    this.money -= cost;
+    this.owned[pi] = 1;
+    this.parcelsOwned++;
+    this._refreshOwnedExtents();
+    const r = parcelRect(pi);
+    this.dirty.graph = true;
+    this.dirty.coverage = true;
+    return { ok: true, cost, parcel: pi, x0: r.x0, y0: r.y0, size: r.size, owned: this.parcelsOwned };
+  }
+  /** 购买地块（按模拟格坐标换算） */
+  buyParcelAt(x, y, opts = {}) {
+    if (!this.inb(x, y)) return { ok: false, reason: '超出世界范围' };
+    return this.buyParcel(parcelOfMap(x, y), opts);
+  }
+  /** 已购买地块的总面积（模拟格数）与轮廓（供 UI / 小地图） */
+  landInfo() {
+    const list = [];
+    for (let pi = 0; pi < PARCEL_COUNT; pi++) if (this.owned[pi]) { const r = parcelRect(pi); list.push({ pi, ...r, price: this.parcelPrice(pi) }); }
+    return { owned: this.parcelsOwned, total: PARCEL_COUNT, cells: this.parcelsOwned * PARCEL * PARCEL, parcels: list };
+  }
+  /** 已拥有地块的包围盒（模拟格，含端点）——渲染/相机聚焦用 */
+  ownedBounds() {
+    let x0 = GRID, y0 = GRID, x1 = -1, y1 = -1;
+    for (let pi = 0; pi < PARCEL_COUNT; pi++) {
+      if (!this.owned[pi]) continue;
+      const r = parcelRect(pi);
+      if (r.x0 < x0) x0 = r.x0;
+      if (r.y0 < y0) y0 = r.y0;
+      if (r.x0 + r.size - 1 > x1) x1 = r.x0 + r.size - 1;
+      if (r.y0 + r.size - 1 > y1) y1 = r.y0 + r.size - 1;
+    }
+    return { x0, y0, x1, y1 };
+  }
+
+  // =====================================================================
+  // 分区编辑（分区细格：96×96，每模拟格 2×2）
+  // =====================================================================
+  /** 该模拟格是否允许临街规划：有地面道路、非高架，且道路类型 zoning=true（高速不允许） */
+  _canZoneFront(mi) {
+    if (!this.road[mi]) return false;
+    if (this.roadElev && this.roadElev[mi]) return false; // 高架桥不产生临街面
+    const def = ROAD_DEF[this.road[mi]];
+    return !!(def && def.zoning);
+  }
+
+  /**
+   * 临街深度（分区格，0..ZONE_DEPTH）：0 = 正贴可建道路的第一排分区格。
+   * 沿四个方向找“最近的道路模拟格”：
+   *   - 是可建道路（zoning=true 且非高架）→ 计算该分区格到它的纵深；深度 ≥ 0 且 < ZONE_DEPTH 才允许规划
+   *   - 是高速/高架等不可建道路 → 该方向不提供可建临街（但继续向外看没有意义：被它挡住了）
+   * 返回四个方向中的最小纵深（无可用道路返回 255）。
+   */
+  _zoneDepth(zi) {
+    const zx = zi % ZGRID, zy = (zi / ZGRID) | 0;
+    const mx = (zx / ZSUB) | 0, my = (zy / ZSUB) | 0;
+    const qx = zx & 1, qy = zy & 1;
+    let best = 255;
+    const dirs = [[0, -1], [0, 1], [-1, 0], [1, 0]];
+    for (const [dx, dy] of dirs) {
+      for (let step = 1; step <= ZONE_DEPTH; step++) {
+        const nx = mx + dx * step, ny = my + dy * step;
+        if (nx < 0 || ny < 0 || nx >= GRID || ny >= GRID) break;
+        const ni = ny * GRID + nx;
+        if (!this.road[ni]) continue;
+        if (this._canZoneFront(ni)) {
+          const off = dx !== 0 ? (dx > 0 ? (1 - qx) : qx) : (dy > 0 ? (1 - qy) : qy);
+          const d = (step - 1) * ZSUB + off;
+          if (d < best) best = d;
+        }
+        break; // 最近的这格道路已经决定该方向（不可建道路会挡住后面的道路）
+      }
+    }
+    return best;
+  }
+
+  /** 模拟格 cell 的 4 个分区格中，允许规划的那几个（§按所在分区格深度判定） */
+  zoneCellsOfMap(mi) {
+    const out = [];
+    const z = mapToZoneCells(mi, this._zcTmp || (this._zcTmp = [0, 0, 0, 0]));
+    for (let q = 0; q < 4; q++) out.push(z[q]);
+    return out;
+  }
+
+  /** 分区格拒绝原因（null = 允许） */
+  zoneBlockReasonCell(zi, zone, opts = {}) {
+    if (this.zone[zi] === zone) return null;
+    if (zi < 0 || zi >= ZN) return '超出地图';
+    const zx = zi % ZGRID, zy = (zi / ZGRID) | 0;
+    const mi = zoneCellToMap(zi);
+    if (!this.inb(mi % GRID, (mi / GRID) | 0)) return '超出地图';
+    if (this.terrain[mi] === 2) return '水域不可规划';
+    if (this.road[mi] !== 0) return this.roadElev[mi] ? '高架桥下不能规划' : '道路上不能规划';
+    if (this.facType[mi] !== 0) return '设施占用的地块不能规划';
+    // 取消分区不要求临街/深度；预设蓝图等内部整片规划用 opts.force 跳过
+    if (zone !== 0 && !opts.force) {
+      const depth = this._zoneDepth(zi);
+      if (depth >= ZONE_DEPTH) {
+        const near = this._nearAnyRoad(mi);
+        if (near.onlyHighway) return '高速公路两侧不能规划分区（请用支路/干道）';
+        if (near.zoning) return `超过分区纵深（最多沿街向内 ${ZONE_DEPTH} 个分区格）`;
+        return '只能贴着道路两侧规划（需紧邻支路或干道）';
+      }
+    }
+    return null;
+  }
+
+  /** 附近道路情况（用于给出准确拒绝原因）：是否只临高速 / 是否有可建道路 */
+  _nearAnyRoad(mi) {
+    const x = mi % GRID, y = (mi / GRID) | 0;
+    let hi = false, zoning = false;
+    for (let dy = -ZONE_DEPTH; dy <= ZONE_DEPTH; dy++) {
+      for (let dx = -ZONE_DEPTH; dx <= ZONE_DEPTH; dx++) {
+        const nx = x + dx, ny = y + dy;
+        if (nx < 0 || ny < 0 || nx >= GRID || ny >= GRID) continue;
+        const ni = ny * GRID + nx;
+        if (!this.road[ni]) continue;
+        const def = ROAD_DEF[this.road[ni]];
+        if (def && def.zoning && !(this.roadElev && this.roadElev[ni])) zoning = true;
+        else if (def && !def.zoning) hi = true;
+      }
+    }
+    return { onlyHighway: hi && !zoning, zoning, hi };
+  }
+
+  /**
+   * 分区格规划/取消（新规则的核心写入接口）。
+   * 返回 { ok, cost, zone, reason, cell }。
+   */
+  setZoneCell(zx, zy, zone, opts = {}) {
+    if (zx < 0 || zy < 0 || zx >= ZGRID || zy >= ZGRID) return { ok: false, reason: '超出地图' };
+    const zi = zy * ZGRID + zx;
+    if (this.zone[zi] === zone) return { ok: false, reason: '' };
+    const reason = this.zoneBlockReasonCell(zi, zone, opts);
+    if (reason) return { ok: false, reason };
+    const cost = zone === 0 ? 0 : ZONE_COST;
+    if (this.money < cost && !this.freeMode) return { ok: false, reason: '资金不足' };
+    this.zone[zi] = zone;
+    this.money -= cost;
+    this._removeLotAt(zi); // 改变分区会拆除该分区格所属的已生长建筑
+    return { ok: true, cost, zone, cell: zi };
+  }
+
+  /**
+   * 模拟格级旧接口（兼容）：把一个模拟格内的 4 个分区格全部规划/取消。
+   *   - 返回 ok = 至少 1 个分区格成功；cleared = 清掉的分区格数；cells = 成功分区格索引
+   *   - 临街规则按每个分区格独立判定（贴路一侧 1~2 格成功，超出纵深/不临路的格被跳过）
+   *   - opts.force 供预设蓝图整片写入
+   */
+  setZone(x, y, zone, opts = {}) {
+    if (!this.inb(x, y)) return { ok: false, reason: '超出地图' };
+    const mi = y * GRID + x;
+    const zc = mapToZoneCells(mi, this._zcTmp || (this._zcTmp = [0, 0, 0, 0]));
+    const cells = [];
+    let reason = '';
+    let anyOk = false;
+    for (const zi of zc) {
+      const r = this.setZoneCell(zi % ZGRID, (zi / ZGRID) | 0, zone, opts);
+      if (r.ok) { anyOk = true; cells.push(zi); }
+      else if (r.reason && !reason) reason = r.reason;
+    }
+    if (!anyOk) return { ok: false, reason, cells: [], zone };
+    return { ok: true, cost: zone === 0 ? 0 : ZONE_COST * cells.length, zone, cells, partial: cells.length < 4, reason: '' };
+  }
+
+  zoneAtMap(mi) { // 模拟格内的分区（4 个分区格中的多数，用于渲染/视图兼容）
+    const zc = mapToZoneCells(mi, this._zcTmp || (this._zcTmp = [0, 0, 0, 0]));
+    const a = this.zone[zc[0]], b = this.zone[zc[1]], c = this.zone[zc[2]], d = this.zone[zc[3]];
+    if (a === b && b === c && c === d) return a;
+    // 多数表决（平局取较小非零）
+    const cnt = [0, 0, 0, 0];
+    cnt[a]++; cnt[b]++; cnt[c]++; cnt[d]++;
+    let best = 0, bn = 0;
+    for (let z = 1; z <= 3; z++) if (cnt[z] > bn) { bn = cnt[z]; best = z; }
+    return best;
+  }
+
+  /** 拆除指定格所属的设施（返回被拆设施的类型或 0） */
+  removeFacilityAt(cell) {
+    const idx = this.facIdx[cell];
+    if (idx < 0) return 0;
+    const f = this.facilities[idx];
+    if (!f) return 0;
+    const def = FAC_DEF[f.type];
+    for (let dy = 0; dy < def.size; dy++) for (let dx = 0; dx < def.size; dx++) {
+      const i = (f.y + dy) * GRID + f.x + dx;
+      if (this.facIdx[i] === idx) { this.facType[i] = 0; this.facIdx[i] = -1; }
+    }
+    f.dead = true;
+    this.facilities.splice(idx, 1);
+    for (let k = 0; k < this.facilities.length; k++) this.facilities[k].idx = k;
+    { const L = this.ownedMapList; for (let k = 0; k < L.length; k++) { const i = L[k]; if (this.facIdx[i] > idx) this.facIdx[i]--; } }
+    // 重建 facIdx 精确值（splice 后旧索引需要整体重映射）
+    this.facIdx.fill(-1);
+    for (let k = 0; k < this.facilities.length; k++) {
+      const ff = this.facilities[k];
+      const dd = FAC_DEF[ff.type];
+      ff.idx = k;
+      for (let dy = 0; dy < dd.size; dy++) for (let dx = 0; dx < dd.size; dx++) {
+        const i = (ff.y + dy) * GRID + ff.x + dx;
+        this.facType[i] = ff.type;
+        this.facIdx[i] = k;
+      }
+    }
+    this.facCount[def.id] = Math.max(0, this.facCount[def.id] - 1);
+    this.dirty.coverage = true;
+    if (def.cov === 'rail' || def.cov === 'metro' || def.cov === 'air' || def.cov === 'sea') this.dirty.transit = true;
+    this._rebuildCoverage();
+    return f.type;
+  }
+
+  // =====================================================================
+  // 公共交通：线路（公交 / 出租 / 货运）与轨道（地铁 / 铁路）
+  // =====================================================================
+
+  /** 公共设施占用的「站点」列表（按类别） */
+  transitStops(kind) {
+    const out = [];
+    for (const f of this.facilities) {
+      const d = FAC_DEF[f.type];
+      if (kind === 'metro' && d.cov === 'metro') out.push({ x: f.x + (d.size - 1) / 2, y: f.y + (d.size - 1) / 2, f });
+      else if (kind === 'rail' && d.cov === 'rail') out.push({ x: f.x + (d.size - 1) / 2, y: f.y + (d.size - 1) / 2, f });
+      else if (kind === 'air' && d.cov === 'air') out.push({ x: f.x + (d.size - 1) / 2, y: f.y + (d.size - 1) / 2, f });
+      else if (kind === 'sea' && d.cov === 'sea') out.push({ x: f.x + (d.size - 1) / 2, y: f.y + (d.size - 1) / 2, f });
+      else if (kind === 'bus' && d.cov === 'bus') out.push({ x: f.x + (d.size - 1) / 2, y: f.y + (d.size - 1) / 2, f });
+    }
+    return out;
+  }
+
+  /**
+   * 铺设一条线路（公交 / 出租 / 货运）：
+   *   cells 是一串相邻的格子（可复用 roadtools 的栅格化结果，只保留可通行格）
+   *   bus/taxi 只能走在道路上；freight 可走在道路或（若经过港口/机场设施）做货运接驳
+   * 返回 { ok, id, cells, cost, reason }
+   */
+  addLine(type, cells) {
+    const def = TRANSIT.lineTypes[type];
+    if (!def) return { ok: false, reason: '未知线路类型' };
+    const valid = [];
+    for (const [x, y] of cells) {
+      if (!this.inb(x, y)) continue;
+      const i = y * GRID + x;
+      if (!this.road[i] && !(type === 'freight' && this.facType[i])) continue;
+      if (valid.length && valid[valid.length - 1][0] === x && valid[valid.length - 1][1] === y) continue;
+      valid.push([x, y]);
+    }
+    if (valid.length < 2) return { ok: false, reason: '线路至少需要 2 格连续的可用道路' };
+    const cost = Math.round(def.cost * valid.length);
+    if (this.money < cost && !this.freeMode) return { ok: false, reason: '资金不足' };
+    this.money -= cost;
+    const line = { id: this.lines.length ? Math.max(...this.lines.map((l) => l.id)) + 1 : 1, type, cells: valid, len: valid.length, ridersToday: 0 };
+    this.lines.push(line);
+    const kind = type === 'bus' ? 1 : type === 'taxi' ? 2 : 3;
+    for (const [x, y] of valid) this.lineKind[y * GRID + x] = kind;
+    this.dirty.transit = true;
+    return { ok: true, id: line.id, cells: valid.length, cost };
+  }
+
+  /** 拆除线路 */
+  removeLine(id) {
+    const k = this.lines.findIndex((l) => l.id === id);
+    if (k < 0) return false;
+    this.lines.splice(k, 1);
+    this.lineKind.fill(0);
+    for (const l of this.lines) {
+      const kind = l.type === 'bus' ? 1 : l.type === 'taxi' ? 2 : 3;
+      for (const [x, y] of l.cells) this.lineKind[y * GRID + x] = kind;
+    }
+    this.dirty.transit = true;
+    return true;
+  }
+
+  /**
+   * 铺设轨道（地铁 / 铁路）：直线栅格化后占格。
+   *   地铁：可从地下穿过建筑与分区（只要求非水域）；铁路：地面，不能压设施/道路（避免与道路抢格），只允许空地与规划带。
+   * 返回 { ok, cells, cost, reason }
+   */
+  addTrack(type, cells) {
+    const def = TRANSIT[type];
+    if (!def) return { ok: false, reason: '未知轨道类型' };
+    const valid = [];
+    for (const [x, y] of cells) {
+      if (!this.inb(x, y)) continue;
+      const i = y * GRID + x;
+      if (this.terrain[i] === 2) continue; // 水域不可铺轨
+      if (type === 'rail' && (this.facType[i] !== 0 || this.road[i] !== 0)) continue;
+      if (valid.length && valid[valid.length - 1][0] === x && valid[valid.length - 1][1] === y) continue;
+      valid.push([x, y]);
+    }
+    if (valid.length < 2) return { ok: false, reason: '轨道至少需要 2 格连续陆地' };
+    const cost = Math.round(def.cost * valid.length);
+    if (this.money < cost && !this.freeMode) return { ok: false, reason: '资金不足' };
+    this.money -= cost;
+    const tr = { id: this.tracks.length ? Math.max(...this.tracks.map((t) => t.id)) + 1 : 1, type, cells: valid, len: valid.length };
+    this.tracks.push(tr);
+    const tt = type === 'metro' ? 1 : 2;
+    for (const [x, y] of valid) this.trackType[y * GRID + x] = tt;
+    this.dirty.transit = true;
+    return { ok: true, cells: valid.length, cost };
+  }
+
+  removeTrack(id) {
+    const k = this.tracks.findIndex((t) => t.id === id);
+    if (k < 0) return false;
+    this.tracks.splice(k, 1);
+    this.trackType.fill(0);
+    for (const t of this.tracks) {
+      const tt = t.type === 'metro' ? 1 : 2;
+      for (const [x, y] of t.cells) this.trackType[y * GRID + x] = tt;
+    }
+    this.dirty.transit = true;
+    return true;
+  }
+
+  /** 拆除某格的线路/轨道（供“拆除”工具调用）：返回是否拆到了东西 */
+  removeLineAt(x, y) {
+    let hit = false;
+    for (let k = this.lines.length - 1; k >= 0; k--) {
+      const l = this.lines[k];
+      if (l.cells.some(([cx, cy]) => cx === x && cy === y)) { this.removeLine(l.id); hit = true; }
+    }
+    for (let k = this.tracks.length - 1; k >= 0; k--) {
+      const t = this.tracks[k];
+      if (t.cells.some(([cx, cy]) => cx === x && cy === y)) { this.removeTrack(t.id); hit = true; }
+    }
+    return hit;
+  }
+
+  /** 按类别汇总交通设施的覆盖总量（0..1 的“出行选择权重”） */
+  _transitCoverage() {
+    const tr = this.transit;
+    let bus = 0, metro = 0, rail = 0, air = 0, sea = 0;
+    const L = this.ownedMapList;
+    for (let k = 0; k < L.length; k++) {
+      const i = L[k];
+      if (!this._mapHasZone(i) && this._anchorInMap(i) < 0) continue;
+      bus += this.cov.bus[i]; metro += this.cov.metro[i]; rail += this.cov.rail[i];
+      air += this.cov.air[i]; sea += this.cov.sea[i];
+    }
+    tr.busCover = bus; tr.metroCover = metro; tr.railCover = rail; tr.airCover = air; tr.seaCover = sea;
+  }
+
+  /**
+   * 每日交通选择：按公交/出租/地铁/铁路/航空/水运覆盖，把一部分通勤与货运从“小汽车”转到公共交通，
+   * 并据此减少道路交通量（让线路建设真的能缓解拥堵）。
+   * 返回总“公共交通分担率”（0..1），写进 this.transit.transitShare。
+   */
+  _applyTransit() {
+    if (this.dirty.transit) { this._rebuildTransitCache(); this.dirty.transit = false; }
+    const tr = this.transitInfo;
+    const cov = this.cov;
+    const T = TRANSIT;
+    let busShare = 0, taxiShare = 0, metroShare = 0, railShare = 0, airShare = 0, seaShare = 0;
+    let popSum = 0;
+    const L = this.ownedMapList;
+    for (let k = 0; k < L.length; k++) {
+      const i = L[k];
+      const a = this._anchorInMap(i);
+      if (a < 0 || this.zone[a] !== Z_R) continue;
+      const w = this.dwellers[a];
+      if (w <= 0.01) continue;
+      popSum += w;
+      busShare += w * Math.min(1, cov.bus[i]);
+      taxiShare += w * Math.min(1, cov.metro[i] * 0.6 + cov.rail[i] * 0.4);
+      metroShare += w * Math.min(1, cov.metro[i]);
+      railShare += w * Math.min(1, cov.rail[i]);
+      airShare += w * Math.min(1, cov.air[i] * 0.5);
+    }
+    const norm = (v) => (popSum > 0 ? v / popSum : 0);
+    tr.busCover = norm(busShare);
+    tr.metroCover = norm(metroShare);
+    tr.railCover = norm(railShare);
+    tr.airCover = norm(airShare);
+    tr.seaCover = norm(seaShare);
+
+    // 分担率：各方式按覆盖强度加权（公交最基础、轨道更快更受欢迎、机场/港口带来额外客货流）
+    const rates = this._transitRates || (this._transitRates = { bus: 0, taxi: 0, metro: 0, rail: 0, air: 0, sea: 0 });
+    rates.bus = Math.min(0.6, busShare / Math.max(1, popSum) * 0.85) * (this.lineHas('bus') ? 1 : 0.35);
+    rates.metro = Math.min(0.55, metroShare / Math.max(1, popSum) * 0.8) * (this.tracks.some((t) => t.type === 'metro') ? 1 : 0);
+    rates.rail = Math.min(0.45, railShare / Math.max(1, popSum) * 0.7) * (this.tracks.some((t) => t.type === 'rail') ? 1 : 0);
+    rates.air = Math.min(0.3, airShare / Math.max(1, popSum) * 0.6);
+    // 总分担率（不会超过 0.7，保证小汽车仍是主体）
+    const total = Math.min(0.7, rates.bus + rates.metro + rates.rail + rates.air);
+    tr.transitShare = total;
+    tr.busRiders = Math.round(popSum * 0.55 * rates.bus);
+    tr.metroRiders = Math.round(popSum * 0.55 * rates.metro);
+    tr.railRiders = Math.round(popSum * 0.55 * rates.rail);
+    const taxiCover = 0; // 出租车由线路（city.lines, type=taxi）驱动，下面按线路载客另计
+    tr.taxiRiders = Math.round(popSum * 0.55 * Math.min(0.12, busShare / Math.max(1, popSum) * 0.1));
+    this._transitShare = total;
+
+    // 线路载客统计（公交/出租/货运线路的运量）
+    let busRiders = 0, taxiRiders = 0, freightHaul = 0;
+    if (this.lines.length) {
+      for (const l of this.lines) {
+        let load = 0;
+        for (const [x, y] of l.cells) {
+          const a = this._anchorInMap(y * GRID + x);
+          if (a < 0) continue;
+          const near = this._mapHasZone(y * GRID + x) ? 1 : 0.3;
+          load += (this.dwellers[a] + this.jobsC[a] + this.jobsI[a] * 0.5) * near;
+        }
+        const ld = TRANSIT.lineTypes[l.type];
+        if (!ld) continue;
+        if (l.type === 'bus') { l.ridersToday = Math.min(ld.cap, load * 0.35); busRiders += l.ridersToday; }
+        else if (l.type === 'taxi') { l.ridersToday = Math.min(ld.cap, load * 0.12); taxiRiders += l.ridersToday; }
+        else { l.ridersToday = Math.min(ld.cap, load * 0.25); freightHaul += l.ridersToday; }
+      }
+    }
+    tr.busRiders += Math.round(busRiders);
+    tr.taxiRiders += Math.round(taxiRiders);
+    tr.freightHaul = Math.round(freightHaul);
+
+    // 机场/港口的航班与货轮班次（供车辆渲染与统计）
+    const airCount = this.transitStops('air').length;
+    const seaCount = this.transitStops('sea').length;
+    tr.airTrips = airCount > 0 ? Math.round(airCount * 12 + this.tot.pop * 0.01 * Math.min(1, tr.airCover)) : 0;
+    tr.shipTrips = seaCount > 0 ? Math.round(seaCount * 8 + this.tot.jobsI * 0.05) : 0;
+
+    // 航空/港口带来的外部岗位与货物外运加成
+    const hubJob = Math.min(0.25, tr.airCover * 0.18 + tr.seaCover * 0.1);
+    this.tot.hubBonus = { jobs: hubJob, goods: Math.min(0.3, tr.seaCover * 0.22 + (seaCount > 0 ? 0.05 : 0)) };
+
+    // 水上航线（货轮/轮船）：沿河道连通分量，在港口之间选择航路
+    this._buildSeaRoutes();
+  }
+
+  /** 水运航线：港口 → 沿河道的最短路径（仅水域格），供渲染层让货轮/轮船沿河跑 */
+  _buildSeaRoutes() {
+    const ports = this.transitStops('sea');
+    const routes = this._seaRoutes || (this._seaRoutes = []);
+    routes.length = 0;
+    if (ports.length === 0) return;
+    // 找每个港口最近的可航行水域格
+    const anchorOf = (p) => {
+      const px = Math.round(p.x), py = Math.round(p.y);
+      let best = -1, bd = 1e9;
+      for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) {
+        const x = px + dx, y = py + dy;
+        if (x < 0 || y < 0 || x >= GRID || y >= GRID) continue;
+        const i = y * GRID + x;
+        if (this.terrain[i] !== 2) continue;
+        const d = dx * dx + dy * dy;
+        if (d < bd) { bd = d; best = i; }
+      }
+      return best;
+    };
+    const anchors = ports.map(anchorOf).filter((a) => a >= 0);
+    if (anchors.length === 0) return;
+    // 多港口：按顺序两两连成环；单港口：从港口出发沿河往返（到河道两端）
+    const pairs = [];
+    if (anchors.length >= 2) { for (let k = 0; k < anchors.length; k++) pairs.push([anchors[k], anchors[(k + 1) % anchors.length]]); }
+    else pairs.push([anchors[0], anchors[0]]);
+    const prev = new Int32Array(N).fill(-1);
+    const q = new Int32Array(N);
+    for (const [a, b] of pairs) {
+      let path = [];
+      if (a === b) {
+        // 单港口：沿河走到最远的水域端点再回来
+        const seen = new Uint8Array(N);
+        let cur = a, best = a, bestD = 0, dist = 0;
+        const st = [a]; seen[a] = 1; const dq = [a]; const dd = [0];
+        for (let h = 0; h < dq.length; h++) {
+          const u = dq[h], du = dd[h];
+          if (du > bestD) { bestD = du; best = u; }
+          const x = u % GRID, y = (u / GRID) | 0;
+          for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+            const nx = x + dx, ny = y + dy;
+            if (nx < 0 || ny < 0 || nx >= GRID || ny >= GRID) continue;
+            const v = ny * GRID + nx;
+            if (v === 0) continue;
+            if (this.terrain[v] === 2 && !seen[v]) { seen[v] = 1; dq.push(v); dd.push(du + 1); }
+          }
+        }
+        // BFS 从 a 到 best 的路径
+        const par = new Int32Array(N).fill(-1); const vis = new Uint8Array(N); const qq = [a]; vis[a] = 1;
+        for (let h = 0; h < qq.length; h++) { const u = qq[h]; if (u === best) break; const x = u % GRID, y = (u / GRID) | 0; for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) { const nx = x + dx, ny = y + dy; if (nx < 0 || ny < 0 || nx >= GRID || ny >= GRID) continue; const v = ny * GRID + nx; if (this.terrain[v] === 2 && !vis[v]) { vis[v] = 1; par[v] = u; qq.push(v); } } }
+        let cur2 = best; const rev = []; let g = 0; while (cur2 >= 0 && g++ < 200) { rev.push(cur2); if (cur2 === a) break; cur2 = par[cur2]; }
+        path = rev.reverse();
+        path = path.concat(path.slice(0, -1).reverse());
+      } else {
+        // BFS a → b
+        const par = new Int32Array(N).fill(-1); const vis = new Uint8Array(N); const qq = [a]; vis[a] = 1; let ok = false;
+        for (let h = 0; h < qq.length; h++) { const u = qq[h]; if (u === b) { ok = true; break; } const x = u % GRID, y = (u / GRID) | 0; for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) { const nx = x + dx, ny = y + dy; if (nx < 0 || ny < 0 || nx >= GRID || ny >= GRID) continue; const v = ny * GRID + nx; if (this.terrain[v] === 2 && !vis[v]) { vis[v] = 1; par[v] = u; qq.push(v); } } }
+        if (!ok) continue;
+        let cur2 = b; const rev = []; let g = 0; while (cur2 >= 0 && g++ < 200) { rev.push(cur2); if (cur2 === a) break; cur2 = par[cur2]; }
+        path = rev.reverse();
+      }
+      if (path.length >= 2) routes.push({ a, b, path });
+    }
+  }
+
+  lineHas(type) { return this.lines.some((l) => l.type === type); }
+
+  /** 重建轨道/线路缓存（时间表用的站序、连接关系） */
+  _rebuildTransitCache() {
+    // 线路缓存：简单处理，station 列表 = 线路端点 + 中间设施
+    for (const l of this.lines) {
+      l.stops = [];
+      l.stops.push(l.cells[0]);
+      if (l.cells.length > 2) l.stops.push(l.cells[Math.floor(l.cells.length / 2)]);
+      l.stops.push(l.cells[l.cells.length - 1]);
+    }
+  }
+
+  /** 交通对道路流量的减免：公共交通分担后，除货运外的小汽车流量乘以 (1 - share) */
+  _transitRelief() {
+    return Math.max(0.3, 1 - (this._transitShare || 0));
+  }
+
+  setTax(zone, pct) {
+    const v = clamp(Math.round(pct), 3, 20);
+    if (zone === 'R' || zone === 'C' || zone === 'I') this.tax[zone] = v;
+  }
+
+  // =====================================================================
+  // 地块（lot）管理 —— 全部基于分区细格（96×96，每格 4 世界单位）
+  //   地块 = 分区格坐标矩形 [x0, x0+w) × [y0, y0+h)，锚点在“贴路一排”的沿街中点
+  //   校验规则：① 贴路整段必须是允许临街的地面道路（支路/干道），且沿街宽 a ≤ 道路 maxFrontage
+  //            ② 矩形内每格必须同为该分区类型、无道路/设施/水域
+  //            ③ 不能与既有地块重叠（升级 absorb=true 时允许吸收等级更低的整块地块）
+  //            ④ 进深 d ≤ ZONE_DEPTH（所在分区格必须是“临街可建”分区）
+  // =====================================================================
+
+  /** 模拟格是否为“可临街建造”的道路：地面、非高架、道路类型 zoning=true（支路/干道） */
+  _isBuildRoad(mi) {
+    if (!this.road[mi]) return false;
+    if (this.roadElev && this.roadElev[mi]) return false;
+    const def = ROAD_DEF[this.road[mi]];
+    return !!(def && def.zoning);
+  }
+
+  /** 2×2 邻域聚合（把模拟格场放大到分区格：取 4 个模拟格中的最大值） */
+  _zField(src, zi) {
+    const zx = zi % ZGRID, zy = (zi / ZGRID) | 0;
+    const mx = (zx / ZSUB) | 0, my = (zy / ZSUB) | 0;
+    let v = src[my * GRID + mx];
+    if (zx > 0 && (zx % ZSUB) === 0) v = Math.max(v, src[my * GRID + mx - 1]);
+    if (zx < ZGRID - 1 && (zx % ZSUB) === ZSUB - 1) v = Math.max(v, src[my * GRID + mx + 1]);
+    if (zy > 0 && (zy % ZSUB) === 0) v = Math.max(v, src[(my - 1) * GRID + mx]);
+    if (zy < ZGRID - 1 && (zy % ZSUB) === ZSUB - 1) v = Math.max(v, src[(my + 1) * GRID + mx]);
+    return v;
+  }
+
+  /** 分区格 ci 是否紧邻一条可临街道路（允许临街的地块排） */
+  _zoneCellOnStreet(zi) {
+    const zx = zi % ZGRID, zy = (zi / ZGRID) | 0;
+    if (zx < 0 || zy < 0 || zx >= ZGRID || zy >= ZGRID) return false;
+    const mx = (zx / ZSUB) | 0, my = (zy / ZSUB) | 0;
+    const qx = zx & 1, qy = zy & 1;
+    if (qy === 0 && my > 0 && this._isBuildRoad((my - 1) * GRID + mx)) return true;
+    if (qy === 1 && my < GRID - 1 && this._isBuildRoad((my + 1) * GRID + mx)) return true;
+    if (qx === 0 && mx > 0 && this._isBuildRoad(my * GRID + mx - 1)) return true;
+    if (qx === 1 && mx < GRID - 1 && this._isBuildRoad(my * GRID + mx + 1)) return true;
+    return false;
+  }
+
+  /** 相邻模拟格中等级最高的可建道路类型（供 _adjRoadBonus 的细格版本使用） */
+  _roadTypesAdjMap(mi) {
+    const x = mi % GRID, y = (mi / GRID) | 0;
+    let best = 0;
+    const chk = (j) => { if (this.road[j]) { const r = roadRank(this.road[j]); if (r > best) best = r; } };
+    if (x > 0) chk(mi - 1);
+    if (x < GRID - 1) chk(mi + 1);
+    if (y > 0) chk(mi - GRID);
+    if (y < GRID - 1) chk(mi + GRID);
+    return best;
+  }
+
+  /** 分区格 4 邻域中“可建道路”的模拟格最高等级（0 = 不临可建道路） */
+  _adjRoadBonusCell(zi) {
+    const zx = zi % ZGRID, zy = (zi / ZGRID) | 0;
+    const mx = (zx / ZSUB) | 0, my = (zy / ZSUB) | 0;
+    const qx = zx & 1, qy = zy & 1;
+    let best = 0;
+    const chk = (mi) => {
+      if (!this._isBuildRoad(mi)) return;
+      const r = roadRank(this.road[mi]);
+      if (r > best) best = r;
+    };
+    if (qy === 0 && my > 0) chk((my - 1) * GRID + mx);
+    if (qy === 1 && my < GRID - 1) chk((my + 1) * GRID + mx);
+    if (qx === 0 && mx > 0) chk(my * GRID + mx - 1);
+    if (qx === 1 && mx < GRID - 1) chk(my * GRID + mx + 1);
+    return best;
+  }
+
+  /** 分区格紧邻的“最好道路”模拟格索引（优先可建道路；-1 = 不临路） */
+  _adjRoadCellOf(zi) {
+    const zx = zi % ZGRID, zy = (zi / ZGRID) | 0;
+    const mx = (zx / ZSUB) | 0, my = (zy / ZSUB) | 0;
+    const qx = zx & 1, qy = zy & 1;
+    let best = -1, bestZ = -1, bestR = 0;
+    const chk = (mi) => {
+      if (!this.road[mi]) return;
+      const r = roadRank(this.road[mi]);
+      const z = this._isBuildRoad(mi) ? 2 : 1; // 可建道路优先
+      if (z > bestZ || (z === bestZ && r > bestR)) { bestZ = z; bestR = r; best = mi; }
+    };
+    if (qy === 0 && my > 0) chk((my - 1) * GRID + mx);
+    if (qy === 1 && my < GRID - 1) chk((my + 1) * GRID + mx);
+    if (qx === 0 && mx > 0) chk(my * GRID + mx - 1);
+    if (qx === 1 && mx < GRID - 1) chk(my * GRID + mx + 1);
+    return best;
+  }
+
+  /** 分区格的临街朝向（'N'/'S'/'W'/'E'；不临路返回 ''），优先可建道路 */
+  _frontSideOfCell(zi) {
+    const zx = zi % ZGRID, zy = (zi / ZGRID) | 0;
+    const mx = (zx / ZSUB) | 0, my = (zy / ZSUB) | 0;
+    const qx = zx & 1, qy = zy & 1;
+    const cand = [];
+    if (qy === 0 && my > 0) cand.push(['N', (my - 1) * GRID + mx]);
+    if (qy === 1 && my < GRID - 1) cand.push(['S', (my + 1) * GRID + mx]);
+    if (qx === 0 && mx > 0) cand.push(['W', my * GRID + mx - 1]);
+    if (qx === 1 && mx < GRID - 1) cand.push(['E', my * GRID + mx + 1]);
+    // 可建道路优先
+    for (const [s, mi] of cand) if (this._isBuildRoad(mi)) return s;
+    for (const [s, mi] of cand) if (this.road[mi]) return s;
+    return '';
+  }
+
+  /**
+   * 检查一个“地块矩形 + 贴路朝向”是否合法（分区格坐标）。
+   *   x0,y0,w,h：分区格矩形（w = 沿街宽 a 或进深 d，取决于朝向）
+   *   side：'N' 路在北（y0-1 那排模拟格）/'S' 路在南 / 'W' 路在西 / 'E' 路在东
+   *   fresh=true：矩形内除锚点外必须为空地（可吸收低等级地块时按 absorb 处理）
+   *   absorb=true：允许吸收同分区、等级更低的整块地块
+   * 返回 plan 或 null
+   */
+  _lotCheck(anchor, lv, x0, y0, w, h, side, z, fresh, absorb) {
+    const alongX = side === 'N' || side === 'S';
+    const a = alongX ? w : h, d = alongX ? h : w;
+    if (x0 < 0 || y0 < 0 || x0 + w > ZGRID || y0 + h > ZGRID) return null;
+    if (a < 1 || d < 1) return null;
+    // 进深不能超过可规划带深度
+    if (d > ZONE_DEPTH) return null;
+    // 沿街侧整段必须紧邻可建道路的分区格（分区格级相邻；道路占满 2 行/列分区格）
+    if (side === 'N') {
+      if (y0 - 1 < 0) return null;
+      const row = ((y0 - 1) / ZSUB) | 0;
+      for (let xx = x0; xx < x0 + w; xx++) if (!this._isBuildRoad(row * GRID + ((xx / ZSUB) | 0))) return null;
+    } else if (side === 'S') {
+      if (y0 + h >= ZGRID) return null;
+      const row = ((y0 + h) / ZSUB) | 0;
+      for (let xx = x0; xx < x0 + w; xx++) if (!this._isBuildRoad(row * GRID + ((xx / ZSUB) | 0))) return null;
+    } else if (side === 'W') {
+      if (x0 - 1 < 0) return null;
+      const col = ((x0 - 1) / ZSUB) | 0;
+      for (let yy = y0; yy < y0 + h; yy++) if (!this._isBuildRoad(((yy / ZSUB) | 0) * GRID + col)) return null;
+    } else {
+      if (x0 + w >= ZGRID) return null;
+      const col = ((x0 + w) / ZSUB) | 0;
+      for (let yy = y0; yy < y0 + h; yy++) if (!this._isBuildRoad(((yy / ZSUB) | 0) * GRID + col)) return null;
+    }
+    // 道路宽度上限：允许临街的最大地块沿街宽度 a（分区格）≤ 道路 maxFrontage（车道数 × 2）
+    for (let t = 0; t < (alongX ? w : h); t++) {
+      let mi;
+      if (side === 'N') mi = (((y0 - 1) / ZSUB) | 0) * GRID + (((x0 + t) / ZSUB) | 0);
+      else if (side === 'S') mi = (((y0 + h) / ZSUB) | 0) * GRID + (((x0 + t) / ZSUB) | 0);
+      else if (side === 'W') mi = (((y0 + t) / ZSUB) | 0) * GRID + (((x0 - 1) / ZSUB) | 0);
+      else mi = (((y0 + t) / ZSUB) | 0) * GRID + (((x0 + w) / ZSUB) | 0);
+      const def = ROAD_DEF[this.road[mi]];
+      if (!def || !def.zoning) return null;
+      // 沿街宽按整段道路里最窄的车道许可判定（a 是总宽，单位分区格）
+      if (a > def.maxFrontage) return null;
+    }
+    // 矩形内逐格校验
+    const cells = [];
+    const absorbed = new Set();
+    for (let yy = y0; yy < y0 + h; yy++) {
+      for (let xx = x0; xx < x0 + w; xx++) {
+        const c = yy * ZGRID + xx;
+        const mi = ((yy / ZSUB) | 0) * GRID + ((xx / ZSUB) | 0);
+        if (this.terrain[mi] === 2 || this.road[mi] || this.facType[mi]) return null;
+        if (this.zone[c] !== z) return null;
+        if (c === anchor) { cells.push(c); continue; }
+        if (this.bldLvl[c] > 0) return null;
+        const r = this.lotRoot[c];
+        if (r >= 0 && r !== anchor) {
+          if (!absorb) return null;
+          const rl = this.bldLvl[r];
+          if (rl === 0 || rl >= lv || this.zone[r] !== z) return null;
+          if (absorbed.has(r)) { cells.push(c); continue; }
+          const rcells = this._lotCellsOf(r);
+          for (const rc of rcells) {
+            const rx = rc % ZGRID, ry = (rc / ZGRID) | 0;
+            if (rx < x0 || rx >= x0 + w || ry < y0 || ry >= y0 + h) return null;
+          }
+          absorbed.add(r);
+          cells.push(c);
+          continue;
+        }
+        if (r >= 0 && r !== anchor) return null;
+        cells.push(c);
+      }
+    }
+    if (cells.length !== w * h) return null;
+    return { cells, x0, y0, a, d, w, h, alongX, side, z, lv, absorbed: [...absorbed], anchor };
+  }
+
+  /**
+   * 为一个锚点 + 等级寻找合法地块：遍历该等级允许的形状（LOT_SHAPES）与 4 个朝向。
+   *   fresh=true（新建筑）：锚点必须是“贴路一排”中的格（建筑临街生长）
+   *   fresh=false（升级/校验）：锚点可以是矩形中的任意格
+   *   absorb=true（升级）：允许吸收同分区、等级更低的整块地块
+   *   prefer：形状下标，用于稳定选择
+   */
+  _lotPlan(anchor, lv, fresh = true, absorb = false, prefer = -1) {
+    const z = this.zone[anchor];
+    if (z === 0) return null;
+    const shapes = LOT_SHAPES[z === Z_R ? 'R' : z === Z_C ? 'C' : 'I'][Math.min(lv, MAX_LV) - 1] || [];
+    if (!shapes.length) return null;
+    const n = shapes.length;
+    const order = [];
+    if (prefer >= 0 && prefer < n) order.push(prefer);
+    for (let k = 0; k < n; k++) if (k !== prefer) order.push(k);
+    const ax = anchor % ZGRID, ay = (anchor / ZGRID) | 0;
+    const sides = fresh ? [this._frontSideOfCell(anchor), 'N', 'S', 'W', 'E'].filter((s, i, arr) => s && arr.indexOf(s) === i) : ['N', 'S', 'W', 'E'];
+    for (const side of sides) {
+      const alongX = side === 'N' || side === 'S';
+      for (const k of order) {
+        const sh = shapes[k];
+        const a = sh.a, d = sh.d;
+        const w = alongX ? a : d, h = alongX ? d : a;
+        // 候选偏移：fresh 时锚点必须落在地块“贴路一排”上；否则允许锚点在矩形内任意位置
+        const alongN = fresh ? 1 : a, acrossN = fresh ? 1 : d;
+        for (let ai = 0; ai < alongN; ai++) {
+          for (let di = 0; di < acrossN; di++) {
+            let x0, y0;
+            if (side === 'N') { x0 = ax - ai; y0 = ay - di; }
+            else if (side === 'S') { x0 = ax - ai; y0 = ay - (d - 1) + di; }
+            else if (side === 'W') { y0 = ay - ai; x0 = ax - di; }
+            else { y0 = ay - ai; x0 = ax - (d - 1) + di; }
+            const p = this._lotCheck(anchor, lv, x0, y0, w, h, side, z, fresh, absorb);
+            if (p) { p.shape = k; return p; }
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  /** 该等级所有允许形状里最大的分区格数（快速判断用） */
+  _maxAreaFor(lv) {
+    const tiers = [1, 2, 3, 4, 5];
+    return 64;
+  }
+
+  /** 列出属于某锚点的地块格（按锚点记录的矩形扫描；lotSpan/lotDepth 存矩形 w/h） */
+  _lotCellsOf(anchor) {
+    const w = this.lotSpan[anchor], h = this.lotDepth[anchor];
+    const out = [];
+    if (!w || !h) return out;
+    const x0 = this.lotX0[anchor], y0 = this.lotY0[anchor];
+    for (let yy = y0; yy < y0 + h; yy++) for (let xx = x0; xx < x0 + w; xx++) {
+      const c = yy * ZGRID + xx;
+      if (this.lotRoot[c] === anchor) out.push(c);
+    }
+    return out;
+  }
+
+  _clearLotAnchor(anchor) {
+    const w = this.lotSpan[anchor], h = this.lotDepth[anchor];
+    if (w && h) {
+      const x0 = this.lotX0[anchor], y0 = this.lotY0[anchor];
+      for (let yy = y0; yy < y0 + h; yy++) for (let xx = x0; xx < x0 + w; xx++) {
+        const c = yy * ZGRID + xx;
+        if (this.lotRoot[c] === anchor) this.lotRoot[c] = -1;
+      }
+    }
+    this.lotSpan[anchor] = 0;
+    this.lotDepth[anchor] = 0;
+    this.lotX0[anchor] = 0;
+    this.lotY0[anchor] = 0;
+    this.lotSide[anchor] = 0;
+  }
+
+  /** 地块的沿街宽 a / 进深 d（由矩形 w×h 与朝向推导） */
+  _adOf(anchor) {
+    const w = this.lotSpan[anchor], h = this.lotDepth[anchor];
+    const side = this.lotSide[anchor];
+    if (!w || !h) return null;
+    const alongX = side === 78 || side === 83;
+    return alongX ? { a: w, d: h } : { a: h, d: w };
+  }
+
+  /** 规范锚点：位于地块“贴路一排”的沿街中点（分区格索引） */
+  _canonAnchor(plan) {
+    const { x0, y0, a, d, w, h, side } = plan;
+    if (side === 'N') return y0 * ZGRID + x0 + Math.floor((a - 1) / 2);
+    if (side === 'S') return (y0 + h - 1) * ZGRID + x0 + Math.floor((a - 1) / 2);
+    if (side === 'W') return (y0 + Math.floor((a - 1) / 2)) * ZGRID + x0;
+    return (y0 + Math.floor((a - 1) / 2)) * ZGRID + (x0 + w - 1);
+  }
+
+  _applyLot(anchor, plan) {
+    this._clearLotAnchor(anchor);
+    if (plan.absorbed) for (const a of plan.absorbed) this._clearLotAnchor(a);
+    for (const c of plan.cells) {
+      this.lotRoot[c] = anchor;
+      this.lotUnit[c] = 1;
+    }
+    // lotSpan / lotDepth 存“矩形宽 w × 高 h”（分区格）；沿街宽 a / 进深 d 由 _adOf 推导
+    this.lotSpan[anchor] = plan.w;
+    this.lotDepth[anchor] = plan.h;
+    this.lotX0[anchor] = plan.x0;
+    this.lotY0[anchor] = plan.y0;
+    this.lotSide[anchor] = plan.side.charCodeAt(0);
+  }
+
+  _rebuildLot(anchor) {
+    const lv = this.bldLvl[anchor];
+    this._clearLotAnchor(anchor);
+    if (lv === 0) return 0;
+    const plan = this._lotPlan(anchor, lv, false, false, this._shapeOf(anchor));
+    if (!plan) return 0;
+    this._applyLot(anchor, plan);
+    return plan.cells.length;
+  }
+
+  /** 读取地块形状：沿街宽 a / 进深 d（分区格） */
+  _shapeOf(anchor) { return this._adOf(anchor); }
+
+  /** 该分区格当前最多可支撑的等级（按周围同分区空地数量估算，用于生长节奏） */
+  _maxSpanFor(cell, z) {
+    if (this.bldLvl[cell] > 0) return 1;
+    const r = this.lotRoot[cell];
+    if (r >= 0 && r !== cell) return 1;
+    const x = cell % ZGRID, y = (cell / ZGRID) | 0;
+    let same = 0;
+    for (let dy = -4; dy <= 4; dy++) {
+      const yy = y + dy;
+      if (yy < 0 || yy >= ZGRID) continue;
+      for (let dx = -4; dx <= 4; dx++) {
+        const xx = x + dx;
+        if (xx < 0 || xx >= ZGRID) continue;
+        const c = yy * ZGRID + xx;
+        if (this.zone[c] === z && this.bldLvl[c] === 0) same++;
+      }
+    }
+    if (same >= 48) return 5;
+    if (same >= 32) return 4;
+    if (same >= 18) return 3;
+    if (same >= 8) return 2;
+    return 1;
+  }
+
+  /** 该分区格是否在可建道路的“临街面”上（贴路第一排） */
+  _sideBlocked(cell) {
+    return this._zoneCellOnStreet(cell) ? this._frontSideOfCell(cell) : '';
+  }
+
+  /** 兼容旧调用：用当前等级返回计划 */
+  _lotRegion(anchor, span) {
+    const plan = this._lotPlan(anchor, span, false);
+    if (!plan) return null;
+    return { cells: plan.cells, ok: true, plan };
+  }
+
+  _destroyBuilding(anchor) {
+    if (this.bldLvl[anchor] === 0 && this.lotRoot[anchor] !== anchor) return;
+    if (this.zone[anchor] === Z_I) this.dirty.coverage = true;
+    this._clearLotAnchor(anchor);
+    this.bldLvl[anchor] = 0;
+    this.bldAge[anchor] = 0;
+    this.bldPenalty[anchor] = 0;
+    this.bldStyle[anchor] = 0;
+    this.dwellers[anchor] = 0;
+    this.workers[anchor] = 0;
+    this.commuters[anchor] = 0;
+    this.transit[anchor] = 0;
+    this.jobsC[anchor] = 0;
+    this.jobsI[anchor] = 0;
+    this.jobCapR[anchor] = 0;
+    this.jobCapC[anchor] = 0;
+    this.jobCapI[anchor] = 0;
+    this.reachCap[anchor] = 0;
+    this._bldN = Math.max(0, (this._bldN || 0) - 1);
+  }
+
+  _removeLotAt(cell) {
+    const r = this.lotRoot[cell];
+    if (r >= 0 && this.bldLvl[r] > 0) this._destroyBuilding(r);
+    else if (this.bldLvl[cell] > 0) this._destroyBuilding(cell);
+  }
+
+  // =====================================================================
+  // 路网图构建 + 连通分量 + 边界最短路
+  // =====================================================================
+  /**
+   * 根据 road[] 计算路臂掩码（自相似 + 显式连接）：
+   *   - 自相似：每格优先连通所有相邻的道路格（保证连通、不断裂）
+   *   - roadLink[] 记录的显式优先（1=优先横 2=优先竖，0=自动）
+   *   - 棋盘格歧义：若 N 与 E 同时有路但 N2/E2 无路 → 只能连其中一个（默认 N，显式优先级可改）
+   * 掩码位：1=N 2=E 4=S 8=W（N 同时也是“连接到 x 方向”的标记，因此 x 向连通性天然连通）
+   */
+  _rebuildRoadMasks() {
+    const road = this.road, mask = this.roadMask, link = this.roadLink;
+    mask.fill(0);
+    const owns = this._ownedMapMask || (this._ownedMapMask = new Uint8Array(N));
+    // 已拥有标记（按模拟格）：只有已购买地块上的道路参与路网
+    owns.fill(0);
+    for (let pi = 0; pi < PARCEL_COUNT; pi++) {
+      if (!this.owned[pi]) continue;
+      const x0 = (pi % PARCEL_GRID) * PARCEL, y0 = ((pi / PARCEL_GRID) | 0) * PARCEL;
+      for (let y = y0; y < y0 + PARCEL; y++) { const row = y * GRID; for (let x = x0; x < x0 + PARCEL; x++) owns[row + x] = 1; }
+    }
+    const has = (i) => owns[i] && road[i];
+    for (let y = 0; y < GRID; y++) {
+      for (let x = 0; x < GRID; x++) {
+        const i = y * GRID + x;
+        if (!has(i)) continue;
+        const hasN = y > 0 && has(i - GRID) ? 1 : 0;
+        const hasE = x < GRID - 1 && has(i + 1) ? 1 : 0;
+        const hasS = y < GRID - 1 && has(i + GRID) ? 1 : 0;
+        const hasW = x > 0 && has(i - 1) ? 1 : 0;
+        if (hasN) { mask[i] |= 1; mask[i - GRID] |= 4; }
+        if (hasE) { mask[i] |= 2; mask[i + 1] |= 8; }
+        if (hasS) { mask[i] |= 4; mask[i + GRID] |= 1; }
+        if (hasW) { mask[i] |= 8; mask[i - 1] |= 2; }
+        // 棋盘歧义：N 与 E 都相连但各自没有延伸 → 选优先级（0 默认 N）
+        if (link && (hasN && hasE && !hasS && !hasW)) {
+          const n2 = y > 1 && has(i - 2 * GRID);
+          const e2 = x < GRID - 2 && has(i + 2);
+          if (!n2 && !e2 && link[i] === 2) {
+            mask[i] &= ~1;
+            mask[i - GRID] &= ~4;
+            mask[i] |= 2;
+            mask[i + 1] |= 8;
+          }
+        }
+      }
+    }
+    // 路口等级一致化：干道/高速 与 支路 相交时，交叉格按较高等级算（路口属于主干一侧）
+    // 这样干道穿过支路十字口时不会断开、不会变窄，路网容量也按主路计。
+    for (let y = 1; y < GRID - 1; y++) {
+      for (let x = 1; x < GRID - 1; x++) {
+        const i = y * GRID + x;
+        const m = mask[i];
+        if (!m || !owns[i]) continue;
+        const bits = (m & 1 ? 1 : 0) + (m & 2 ? 1 : 0) + (m & 4 ? 1 : 0) + (m & 8 ? 1 : 0);
+        if (bits < 3) continue;
+        let mx = road[i], mxR = roadRank(road[i]);
+        const up = (j) => { const t = road[j]; if (t) { const r = roadRank(t); if (r > mxR) { mxR = r; mx = t; } } };
+        if (m & 1) up(i - GRID);
+        if (m & 2) up(i + 1);
+        if (m & 4) up(i + GRID);
+        if (m & 8) up(i - 1);
+        if (mx !== road[i]) road[i] = mx;
+      }
+    }
+    // 渲染用“显示等级”：路口按相连道路里最高等级显示（干道穿过支路十字口时不断开、不变窄）
+    const disp = this.roadDisp;
+    for (let k = 0; k < this.ownedMapList.length; k++) {
+      const i = this.ownedMapList[k];
+      const m = mask[i];
+      if (!m || !owns[i]) { disp[i] = 0; if (!m) this.roadRender[i] = 0; continue; }
+      let d = road[i], dR = roadRank(d);
+      const up2 = (j) => { const t = road[j]; if (t) { const r = roadRank(t); if (r > dR) { dR = r; d = t; } } };
+      if (m & 1) up2(i - GRID);
+      if (m & 2) up2(i + 1);
+      if (m & 4) up2(i + GRID);
+      if (m & 8) up2(i - 1);
+      disp[i] = d;
+      this.roadRender[i] = m === 2 || m === 8 ? 1 : m === 1 || m === 4 ? 2 : m === 15 ? 4 : 3;
+    }
+  }
+
+  /**
+   * 城市出入口（连接口）判定：某道路格是否位于“已购范围边界 + 有道路通到该边界之外”？
+   *   - 四侧：N（y=0 或上方邻格不属于已拥有范围）、S（y=已购范围下边界）、E（右边界）、W（左边界）
+   *   - 只有道路格（road[i]≠0）且方向上有连接（道路延伸方向指向边界）才算一个可用连接口。
+   * 返回该连接口所在侧的小写字母索引（0=N,1=S,2=E,3=W；-1=不是连接口）—— 供 _rebuildGraph 使用。
+   */
+  _connSides(i, owns) {
+    const x = i % GRID, y = (i / GRID) | 0;
+    let sides = 0;
+    if (y === 0 || !owns[i - GRID]) sides |= 1;         // N
+    if (y === GRID - 1 || !owns[i + GRID]) sides |= 2;  // S
+    if (x === GRID - 1 || !owns[i + 1]) sides |= 4;     // E
+    if (x === 0 || !owns[i - 1]) sides |= 8;            // W
+    return sides;
+  }
+
+  /**
+   * 重新计算连接口：遍历已拥有道路，凡位于“已购边界”且道路包含“指向边界外侧的驶出方向”的格 = 城市出入口。
+   * 规则与天际线一致：道路修到已购边界（边界上的道路格）即形成城市出入口；
+   *   方向优先级 N（上边界）→ S（下边界）→ E（右边界）→ W（左边界）。
+   * 返回数组元素：{ cell, x, y, side, dirx, dirz }（dirx/dirz = 朝城市外的单位方向）
+   */
+  _rebuildConnections() {
+    const owns = this._ownedMapMask || (this._ownedMapMask = new Uint8Array(N));
+    const road = this.road, mask = this.roadMask;
+    const conn = [];
+    const maskArr = this._connMask;
+    const ML = this.ownedMapList || [];
+    for (let k = 0; k < ML.length; k++) maskArr[ML[k]] = 0;
+    for (let k = 0; k < ML.length; k++) {
+      const i = ML[k];
+      if (!road[i] || !owns[i]) continue;
+      const x = i % GRID, y = (i / GRID) | 0;
+      const sides = this._connSides(i, owns);
+      if (!sides) continue; // 不是已购范围边界上的道路 → 不是出入口
+      // 道路延伸到边界（边界上的道路格）即形成连接口；一个格同属两侧时按 N→S→E→W 取首个方向
+      maskArr[i] = 1;
+      let side = '', dirx = 0, dirz = 0;
+      if (sides & 1) { side = 'N'; dirz = -1; }
+      else if (sides & 2) { side = 'S'; dirz = 1; }
+      else if (sides & 4) { side = 'E'; dirx = 1; }
+      else { side = 'W'; dirx = -1; }
+      conn.push({ cell: i, x, y, side, dirx, dirz, sides });
+    }
+    this.connections = conn;
+    this._connList = conn;
+    // 连接口变化事件（新接入/断开时给玩家提示，像天际线里接到外部城市）
+    {
+      const SIDE_TXT = { N: '北', S: '南', E: '东', W: '西' };
+      if (this._connInited) {
+        const prevN = this._lastConnCount || 0;
+        if (conn.length > prevN) {
+          const added = [];
+          const prevCells = this._connPrevCells || new Set();
+          for (const cn of conn) if (!prevCells.has(cn.cell)) added.push(`${SIDE_TXT[cn.side] || ''}侧(${cn.x},${cn.y})`);
+          this.events.push({ type: 'connection', title: '新的城市连接口已建立', text: `与新的外部城市接通：${added.join('、') || '边界道路'} · 外来人口与车流可从连接口进出（共 ${conn.length} 个连接口）`, day: Math.floor(this.day) });
+        } else if (conn.length < prevN) {
+          this.events.push({ type: 'connection', title: '城市连接口减少', text: `当前剩 ${conn.length} 个连接口${conn.length === 0 ? '：城市与外界隔绝，将没有外来人口/车流' : ''}`, day: Math.floor(this.day) });
+        }
+      }
+      this._connPrevCells = new Set(conn.map((q) => q.cell));
+      this._lastConnCount = conn.length;
+      this._connInited = true;
+    }
+    let cs = conn.length * 977;
+    for (let k = 0; k < conn.length; k++) cs = (cs * 31 + conn[k].cell * 7 + conn[k].dirx * 131 + conn[k].dirz * 17) | 0;
+    this._connSig = cs;
+  }
+
+  /** 当前连接口数量（供 UI / 测试） */
+  connectionCount() { return this.connections ? this.connections.length : 0; }
+  /** 某格是否是连接口 */
+  isConnection(cell) { return !!(this._connMask && this._connMask[cell]); }
+
+  /** 该模拟格是否位于“已拥有范围”的边缘（外侧 4 邻中有一个不属于已拥有范围，或贴着世界边缘） */
+  _edgeCell(i, owns) {
+    const x = i % GRID, y = (i / GRID) | 0;
+    if (x === 0 || y === 0 || x === GRID - 1 || y === GRID - 1) return true;
+    if (!owns[i - 1] || !owns[i + 1] || !owns[i - GRID] || !owns[i + GRID]) return true;
+    return false;
+  }
+
+  _rebuildGraph() {
+    this.dirty.graph = false;
+    this._rebuildRoadMasks();
+    const owns = this._ownedMapMask;
+    const road = this.road, mask = this.roadMask;
+    const ML = this.ownedMapList;
+    let cells = 0;
+    for (let k = 0; k < ML.length; k++) if (road[ML[k]]) cells++;
+    let ec = 0;
+    const deg = new Uint8Array(N);
+    for (let k = 0; k < ML.length; k++) {
+      const i = ML[k];
+      const x = i % GRID, y = (i / GRID) | 0;
+      if (!mask[i]) continue;
+      if ((mask[i] & 2) && x < GRID - 1) { ec++; deg[i]++; deg[i + 1]++; }
+      if ((mask[i] & 4) && y < GRID - 1) { ec++; deg[i]++; deg[i + GRID]++; }
+    }
+    const eA = new Int32Array(ec);
+    const eB = new Int32Array(ec);
+    const eTime = new Float32Array(ec);
+    const eCap = new Float32Array(ec);
+    const eType = new Uint8Array(ec);
+    let k = 0;
+    for (let q = 0; q < ML.length; q++) {
+      {
+        const i = ML[q];
+        const m = mask[i];
+        if (!m) continue;
+        const ra = road[i];
+        if (m & 2) {
+          const j = i + 1, rb = road[j];
+          eA[k] = i; eB[k] = j;
+          eTime[k] = Math.min(ROAD_DEF[ra].time, ROAD_DEF[rb].time) + (this.signal[i] || this.signal[j] ? SIGNAL.waitMin : 0);
+          eCap[k] = Math.min(ROAD_DEF[ra].cap, ROAD_DEF[rb].cap) * (this.signal[i] || this.signal[j] ? SIGNAL.capMul : 1);
+          eType[k] = Math.min(ra, rb);
+          k++;
+        }
+        if (m & 4) {
+          const j = i + GRID, rb = road[j];
+          eA[k] = i; eB[k] = j;
+          eTime[k] = Math.min(ROAD_DEF[ra].time, ROAD_DEF[rb].time) + (this.signal[i] || this.signal[j] ? SIGNAL.waitMin : 0);
+          eCap[k] = Math.min(ROAD_DEF[ra].cap, ROAD_DEF[rb].cap) * (this.signal[i] || this.signal[j] ? SIGNAL.capMul : 1);
+          eType[k] = Math.min(ra, rb);
+          k++;
+        }
+      }
+    }
+    const off = new Int32Array(N + 1);
+    for (let i = 0; i < N; i++) off[i + 1] = off[i] + deg[i];
+    const adjE = new Int32Array(2 * ec);
+    const adjN = new Int32Array(2 * ec);
+    const cur = new Int32Array(N);
+    for (let e = 0; e < ec; e++) {
+      const a = eA[e], b = eB[e];
+      adjE[off[a] + cur[a]] = e; adjN[off[a] + cur[a]] = b; cur[a]++;
+      adjE[off[b] + cur[b]] = e; adjN[off[b] + cur[b]] = a; cur[b]++;
+    }
+    this.edge = { eA, eB, eTime, eCap, eType, eCount: ec, off, adjE, adjN, deg };
+    this.network.cells = cells;
+    this.network.edges = ec;
+    this.network.length = cells;
+
+    // 外部连接口（城市出入口）：必须在“已购边界”且有道路通到边界；没有连接就没有人/车进出
+    this._rebuildConnections();
+    const connMask = this._connMask;
+
+    // 连通分量（BFS）：border = 该分量是否包含至少一个外部连接口（能对外通勤/进出）
+    const comp = this._comp;
+    comp.fill(-1);
+    const q = this._queue;
+    let nc = 0;
+    const compList = [];
+    for (let kk = 0; kk < ML.length; kk++) {
+      const i = ML[kk];
+      if (!road[i] || comp[i] !== -1) continue;
+      let qh = 0, qt = 0;
+      q[qt++] = i; comp[i] = nc;
+      let size = 0, border = false;
+      while (qh < qt) {
+        const u = q[qh++];
+        size++;
+        if (connMask[u]) border = true; // 该分量有连接到外部，才可对外
+        for (let p = off[u]; p < off[u + 1]; p++) {
+          const v = adjN[p];
+          if (comp[v] === -1) { comp[v] = nc; q[qt++] = v; }
+        }
+      }
+      compList.push({ id: nc, size, border });
+      nc++;
+    }
+    this.network.comps = nc;
+    this.network.compList = compList;
+
+    // 连接口多源 Dijkstra：每个道路格到最近“外部连接口”的自由流时间 + 下一跳
+    //   （只有连接口为 0 源；没有连接时所有 distB = Infinity → 无外部通勤车流/岗位）
+    const distB = this._distBorder;
+    const nextE = this._nextEdge;
+    distB.fill(Infinity);
+    nextE.fill(-1);
+    const heap = this._heap;
+    heap.clear();
+    for (let kk = 0; kk < ML.length; kk++) {
+      const i = ML[kk];
+      if (!road[i] || !owns[i]) continue;
+      if (connMask[i]) {
+        distB[i] = 0;
+        heap.push(0, i);
+      }
+    }
+    while (heap.n > 0) {
+      const u = heap.pop();
+      const key = heap.lastKey;
+      if (key > distB[u]) continue;
+      for (let p = off[u]; p < off[u + 1]; p++) {
+        const v = adjN[p];
+        const e = adjE[p];
+        const nd = key + eTime[e];
+        if (nd < distB[v]) {
+          distB[v] = nd;
+          nextE[v] = e;
+          heap.push(nd, v);
+        }
+      }
+    }
+    if (this._edgeFlow.length !== ec) {
+      this._edgeFlow = new Float32Array(ec);
+      this._hasFlow = false;
+    }
+    // 车道有向图（车辆寻路用）：与路网图同步重建；路网/设施变化会改变签名，车辆系统据此刷新候选池
+    buildLaneGraph(this);
+    let ms = (ec * 131 + this.network.cells * 7) | 0;
+    for (let k = 0; k < ML.length; k++) { const i = ML[k]; if (road[i]) ms = (ms * 31 + i + road[i] * 17 + (this.roadElev ? this.roadElev[i] * 131 : 0)) | 0; }
+    for (let k = 0; k < this.facilities.length; k++) { const f = this.facilities[k]; ms = (ms * 31 + f.type * 131 + f.x * 17 + f.y) | 0; }
+    this._roadMetaSigVal = ms;
+  }
+
+  // =====================================================================
+  // 覆盖场（服务 / 污染）
+  // =====================================================================
+  /** 申请下一 tick 重建覆盖场（修路/拆路/区域变化后调用） */
+  markCoverageDirty() { this.dirty.coverage = true; }
+
+  _rebuildCoverage() {
+    this.dirty.coverage = false;
+    for (const k of COV_KEYS) this.cov[k].fill(0);
+    const pol = this.pollution;
+    pol.fill(0);
+    for (const f of this.facilities) {
+      const def = FAC_DEF[f.type];
+      if (!def.pollution) continue;
+      const cx = f.x + (def.size - 1) / 2;
+      const cy = f.y + (def.size - 1) / 2;
+      const rad = def.pollutionRadius || (def.key === 'POWER' ? 13 : 6.5);
+      const x0 = Math.max(0, Math.floor(cx - rad)), x1 = Math.min(GRID - 1, Math.ceil(cx + rad));
+      const y0 = Math.max(0, Math.floor(cy - rad)), y1 = Math.min(GRID - 1, Math.ceil(cy + rad));
+      for (let y = y0; y <= y1; y++) {
+        for (let x = x0; x <= x1; x++) {
+          const d = Math.hypot(x - cx, y - cy);
+          if (d >= rad) continue;
+          const v = def.pollution * Math.pow(1 - d / rad, 1.7);
+          const i = y * GRID + x;
+          if (v > pol[i]) pol[i] = v;
+        }
+      }
+    }
+    { const L = this.ownedMapList; for (let k = 0; k < L.length; k++) {
+      const i = L[k];
+      const a = this._anchorInMap(i);
+      if (a >= 0 && this.zone[a] === Z_I) pol[i] = Math.min(100, pol[i] + 5 + 3.5 * this.bldLvl[a]);
+    } }
+
+    // 服务覆盖：从每个设施做多源 BFS，覆盖强度随曼哈顿距离衰减
+    const distTmp = this._covDist || (this._covDist = new Int16Array(N));
+    for (const f of this.facilities) {
+      const def = FAC_DEF[f.type];
+      if (!def.cov || def.cov === 'power' || def.cov === 'water') continue;
+      const field = this.cov[def.cov];
+      const rad = def.radius;
+      const s = def.size;
+      distTmp.fill(-1);
+      const bfsQ = [];
+      for (let dy = 0; dy < s; dy++) for (let dx = 0; dx < s; dx++) {
+        const u = (f.y + dy) * GRID + (f.x + dx);
+        distTmp[u] = 0;
+        bfsQ.push(u);
+      }
+      let qh = 0;
+      const additive = def.cov === 'park' || def.cov === 'leisure' || def.cov === 'edu' || def.cov === 'clean'
+        || def.cov === 'bus' || def.cov === 'metro' || def.cov === 'rail' || def.cov === 'air' || def.cov === 'sea';
+      const capVal = additive ? (def.cov === 'park' ? 1 : 0.8) : 1;
+      while (qh < bfsQ.length) {
+        const u = bfsQ[qh++];
+        const du = distTmp[u];
+        const val = Math.max(0, 1 - Math.pow(du / (rad + 0.5), 1.6));
+        if (additive) {
+          // 同类别多个设施可叠加：公园满覆盖 1.0、休闲/高教/环保满覆盖 0.8，总量封顶 1
+          const add = val * capVal;
+          if (add > 0) field[u] = Math.min(1, field[u] + add * 0.75);
+        } else if (val > field[u]) field[u] = val;
+        if (du >= rad) continue;
+        const ux = u % GRID, uy = (u / GRID) | 0;
+        if (ux > 0) { const v = u - 1; if (distTmp[v] < 0) { distTmp[v] = du + 1; bfsQ.push(v); } }
+        if (ux < GRID - 1) { const v = u + 1; if (distTmp[v] < 0) { distTmp[v] = du + 1; bfsQ.push(v); } }
+        if (uy > 0) { const v = u - GRID; if (distTmp[v] < 0) { distTmp[v] = du + 1; bfsQ.push(v); } }
+        if (uy < GRID - 1) { const v = u + GRID; if (distTmp[v] < 0) { distTmp[v] = du + 1; bfsQ.push(v); } }
+      }
+    }
+    // 电 / 水：按半径给 1（容量不足由效率系数处理）
+    for (const f of this.facilities) {
+      const def = FAC_DEF[f.type];
+      if (def.cov !== 'power' && def.cov !== 'water') continue;
+      const field = this.cov[def.cov];
+      const rad = def.radius;
+      const cx = f.x + (def.size - 1) / 2;
+      const cy = f.y + (def.size - 1) / 2;
+      for (let y = Math.max(0, Math.floor(cy - rad)); y <= Math.min(GRID - 1, Math.ceil(cy + rad)); y++) {
+        for (let x = Math.max(0, Math.floor(cx - rad)); x <= Math.min(GRID - 1, Math.ceil(cx + rad)); x++) {
+          if (Math.hypot(x - cx, y - cy) <= rad + 0.2) field[y * GRID + x] = 1;
+        }
+      }
+    }
+
+    // 设施噪声源：电厂/污水厂最吵、垃圾厂居中、其他设施轻微
+    const nf = this.noiseFac;
+    nf.fill(0);
+    for (const f of this.facilities) {
+      const def = FAC_DEF[f.type];
+      const lvl = def.key === 'POWER' ? 0.8 : def.key === 'AIRPORT' ? 0.5 : def.key === 'TREATMENT' ? 0.55 : def.key === 'TRASH' ? 0.45
+        : def.key === 'PORT' ? 0.35 : def.key === 'TRAIN_STATION' ? 0.3 : def.key === 'METRO_STATION' ? 0.2
+        : def.key === 'BUS_DEPOT' ? 0.25 : (def.key === 'CLEANPOWER' || def.key === 'WATER' || def.key === 'RECYCLE') ? 0.18 : 0.12;
+      const rad = def.key === 'POWER' ? 9 : def.key === 'AIRPORT' ? 11 : def.key === 'PORT' ? 7 : 5.5;
+      const cx = f.x + (def.size - 1) / 2;
+      const cy = f.y + (def.size - 1) / 2;
+      for (let y = Math.max(0, Math.floor(cy - rad)); y <= Math.min(GRID - 1, Math.ceil(cy + rad)); y++) {
+        for (let x = Math.max(0, Math.floor(cx - rad)); x <= Math.min(GRID - 1, Math.ceil(cx + rad)); x++) {
+          const d = Math.hypot(x - cx, y - cy);
+          if (d >= rad) continue;
+          const v = lvl * Math.pow(1 - d / rad, 1.5);
+          const i = y * GRID + x;
+          if (v > nf[i]) nf[i] = v;
+        }
+      }
+    }
+  }
+
+  /** 3x3 取最大（避免格点对齐锯齿） */
+  _covAt(field, i) {
+    const x = i % GRID;
+    const y = (i / GRID) | 0;
+    let m = field[i];
+    if (x > 0) m = Math.max(m, field[i - 1]);
+    if (x < GRID - 1) m = Math.max(m, field[i + 1]);
+    if (y > 0) m = Math.max(m, field[i - GRID]);
+    if (y < GRID - 1) m = Math.max(m, field[i + GRID]);
+    if (x > 0 && y > 0) m = Math.max(m, field[i - GRID - 1]);
+    if (x < GRID - 1 && y > 0) m = Math.max(m, field[i - GRID + 1]);
+    if (x > 0 && y < GRID - 1) m = Math.max(m, field[i + GRID - 1]);
+    if (x < GRID - 1 && y < GRID - 1) m = Math.max(m, field[i + GRID + 1]);
+    return m;
+  }
+
+  // =====================================================================
+  // 派生场：可达性 / 噪声 / 服务 / 地价
+  // =====================================================================
+  _deriveAccess() {
+    const road = this.road;
+    const access = this.access;
+    const tf = this.trafficFactor;
+    const noise = this.noise;
+    const con = this.congestion;
+    const nf = this.noiseFac;
+    const distB = this._distBorder;
+    const deg = this.edge.deg;
+    // 噪声“源格”：设施噪声 + 工业建筑（先扫一遍，避免每格判断邻居时重复查 bldLvl）
+    const src = this._noiseSrc || (this._noiseSrc = new Float32Array(N));
+    src.set(nf);
+    const ML = this.ownedMapList;
+    for (let k = 0; k < ML.length; k++) {
+      const i = ML[k];
+      const a = this._anchorInMap(i);
+      if (a >= 0 && this.zone[a] === Z_I) {
+        const v = 0.16 + 0.07 * this.bldLvl[a];
+        if (v > src[i]) src[i] = v;
+      }
+    }
+    for (let k = 0; k < ML.length; k++) {
+      const i = ML[k];
+      const x = i % GRID;
+      const y = (i / GRID) | 0;
+      if (this.terrain[i] === 2) { access[i] = 0; tf[i] = 0; noise[i] = 0; continue; }
+      let nDeg = 0, best = 0;
+      let n = 0;
+      // 道路噪声权重按等级序：小巷/步行街安静、干道较吵、快速路/高速最吵
+      const noiseAdd = (id) => { const k = roadRank(id); return k >= 7 ? 0.32 : k >= 4 ? 0.16 : 0.04; };
+      const nchk = (j) => {
+        const r = road[j];
+        nDeg++;
+        const k = roadRank(r);
+        if (k > best) best = k;
+        n = Math.max(n, 0.05 + 0.25 * Math.min(1, con[j]) + noiseAdd(r));
+      };
+      if (x > 0 && road[i - 1]) nchk(i - 1);
+      if (x < GRID - 1 && road[i + 1]) nchk(i + 1);
+      if (y > 0 && road[i - GRID]) nchk(i - GRID);
+      if (y < GRID - 1 && road[i + GRID]) nchk(i + GRID);
+      // 周边 8 格噪声源按距离衰减叠加（设施 / 工业建筑）
+      let srcN = src[i];
+      if (x > 0) srcN = Math.max(srcN, src[i - 1] * 0.6);
+      if (x < GRID - 1) srcN = Math.max(srcN, src[i + 1] * 0.6);
+      if (y > 0) srcN = Math.max(srcN, src[i - GRID] * 0.6);
+      if (y < GRID - 1) srcN = Math.max(srcN, src[i + GRID] * 0.6);
+      if (x > 0 && y > 0) srcN = Math.max(srcN, src[i - GRID - 1] * 0.35);
+      if (x < GRID - 1 && y > 0) srcN = Math.max(srcN, src[i - GRID + 1] * 0.35);
+      if (x > 0 && y < GRID - 1) srcN = Math.max(srcN, src[i + GRID - 1] * 0.35);
+      if (x < GRID - 1 && y < GRID - 1) srcN = Math.max(srcN, src[i + GRID + 1] * 0.35);
+      if (road[i]) {
+        const r = road[i];
+        const rk = roadRank(r);
+        // 道路自身的可达性/通行因子/噪声：快速路与高速相同（0.72），干道与次干道较高，小巷/步行街低
+        let a = rk >= 6 ? 0.72 : rk >= 4 ? 0.74 : rk >= 3 ? 0.66 : 0.58;
+        if (deg[i] >= 3) a += 0.06;
+        access[i] = Math.min(1, a);
+        tf[i] = Math.min(1, a + 0.1);
+        const ownNoise = rk >= 7 ? 0.34 : rk >= 4 ? 0.18 : rk >= 3 ? 0.10 : 0.04;
+        const env = this._roadEnv ? this._roadEnv(r) : null; // 林荫大道/步行街的环境加成在后续 derive 里处理
+        void env;
+        noise[i] = Math.min(1, Math.max(0.06 + 0.25 * Math.min(1, con[i]) + ownNoise, srcN));
+        continue;
+      }
+      noise[i] = Math.min(1, Math.max(n, srcN));
+      if (nDeg === 0) {
+        access[i] = 0.04;
+        tf[i] = 0;
+        continue;
+      }
+      let a = best <= 2 ? 0.62 : 0.8;
+      if (nDeg >= 2) a += 0.08;
+      if (nDeg >= 3) a += 0.04;
+      if (best <= 2 && nDeg === 1) a -= 0.16; // 断头路尽端
+      access[i] = Math.min(1, a);
+      let tfc = access[i];
+      const adj = this._adjRoadCell(i);
+      if (adj >= 0) {
+        const d = distB[adj];
+        if (d < Infinity) tfc = Math.min(1, tfc + 0.1 * Math.max(0, 1 - d / 22));
+      }
+      tf[i] = Math.min(1, Math.max(0, tfc));
+    }
+  }
+
+  /** 某格相邻的“林荫大道 / 步行街”环境加成（0..1）：给地价与商业升级提供正反馈 */
+  _roadAmbience(i) {
+    const x = i % GRID, y = (i / GRID) | 0;
+    let av = 0, ped = 0;
+    const chk = (j) => {
+      const t = this.road[j];
+      if (!t) return;
+      const d = ROAD_DEF[t];
+      if (!d) return;
+      if (d.landmark) av = 1;
+      if (d.pedestrian) ped = 1;
+    };
+    if (x > 0) chk(i - 1);
+    if (x < GRID - 1) chk(i + 1);
+    if (y > 0) chk(i - GRID);
+    if (y < GRID - 1) chk(i + GRID);
+    return av + ped;
+  }
+
+  _deriveServiceAndValue() {
+    const cov = this.cov;
+    const util = this.util;
+    const service = this.service;
+    const lv = this.landValue;
+    const pol = this.pollution;
+    const pin = this.pollutionIn;
+    const access = this.access;
+    const noise = this.noise;
+    const zone = this.zone;
+    const ePower = util.power.eff, eWater = util.water.eff, eTrash = util.trash.eff, eHealth = util.health.eff,
+      ePolice = util.police.eff, eFire = util.fire.eff, eSchool = util.school.eff;
+    const cP = cov.park;
+    const cClean0 = cov.clean, cLeisure0 = cov.leisure, cEdu0 = cov.edu;
+    const ML = this.ownedMapList;
+    for (let k = 0; k < ML.length; k++) {
+      const i = ML[k];
+      const x = i % GRID;
+      const y = (i / GRID) | 0;
+      const cClean = this._covAt(cClean0, i);
+      const cLeisure = this._covAt(cLeisure0, i);
+      const cEdu = this._covAt(cEdu0, i);
+      let p = pol[i] * 0.36;
+      if (x > 0) p += pol[i - 1] * 0.1;
+      if (x < GRID - 1) p += pol[i + 1] * 0.1;
+      if (y > 0) p += pol[i - GRID] * 0.1;
+      if (y < GRID - 1) p += pol[i + GRID] * 0.1;
+      if (x > 0 && y > 0) p += pol[i - GRID - 1] * 0.06;
+      if (x < GRID - 1 && y > 0) p += pol[i - GRID + 1] * 0.06;
+      if (x > 0 && y < GRID - 1) p += pol[i + GRID - 1] * 0.06;
+      if (x < GRID - 1 && y < GRID - 1) p += pol[i + GRID + 1] * 0.06;
+      // 污水处理厂/环保覆盖：把吸入污染压低（生态修复）
+      const eco = 1 - 0.55 * cClean;
+      pin[i] = Math.min(1, Math.max(0, (p / 55) * eco));
+
+      const cPower = cov.power[i] * ePower;
+      const cWater = cov.water[i] * eWater;
+      const cTrash = this._covAt(cov.trash, i) * eTrash;
+      const cHealth = this._covAt(cov.health, i) * eHealth;
+      const cPolice = this._covAt(cov.police, i) * ePolice;
+      const cFire = this._covAt(cov.fire, i) * eFire;
+      const cSchool = this._covAt(cov.school, i) * eSchool;
+      const cPark = this._covAt(cP, i);
+      const z = this.zoneAtMap(i);
+      let s;
+      if (z === Z_R) {
+        s = 0.22 * cPower + 0.17 * cWater + 0.12 * cHealth + 0.09 * cSchool + 0.09 * Math.min(cPolice, cFire) + 0.07 * cTrash
+          + 0.09 * cPark + 0.07 * cLeisure + 0.05 * cEdu + 0.03 * cClean;
+      } else if (z === Z_C) {
+        s = 0.22 * cPower + 0.16 * cWater + 0.12 * cPolice + 0.1 * cFire + 0.09 * cTrash + 0.08 * cSchool + 0.03 * cHealth
+          + 0.05 * cPark + 0.09 * cLeisure + 0.04 * cEdu + 0.02 * cClean;
+      } else if (z === Z_I) {
+        s = 0.3 * cPower + 0.22 * cWater + 0.17 * cTrash + 0.09 * cFire + 0.09 * cPolice + 0.05 * cEdu + 0.08 * cClean;
+      } else {
+        s = 0.22 * cPower + 0.22 * cWater + 0.12 * cHealth + 0.08 * cSchool + 0.09 * cPolice + 0.09 * cFire + 0.04 * cTrash
+          + 0.05 * cPark + 0.05 * cLeisure + 0.02 * cEdu + 0.02 * cClean;
+      }
+      service[i] = Math.min(1, Math.max(0, s));
+      let v = 26 + 34 * s + 16 * access[i] + 14 * cPark + 10 * cLeisure + 8 * cEdu + 6 * cClean - 34 * pin[i] - 12 * Math.min(1, noise[i]);
+      // 林荫大道 / 步行街：沿线地价加成（林荫大道偏住宅，步行街偏商业）
+      const amb = this._roadAmbience(i);
+      if (amb > 0) {
+        v += (amb & 1 ? 8 : 0) + (amb & 2 ? 10 : 0);
+      }
+      if (z === Z_R && noise[i] > 0.3) v -= 20 * (noise[i] - 0.3);
+      if (z === Z_C) v += 6 * access[i];
+      lv[i] = Math.min(100, Math.max(1, v));
+    }
+    // 高教增强：高教覆盖的“总量”决定岗位效率加成（有 1 所大学覆盖片区时就有明显效果）
+    let eduMass = 0, lMass = 0;
+    for (let k = 0; k < ML.length; k++) {
+      const i = ML[k];
+      if (!this._mapHasZone(i) && this._anchorInMap(i) < 0) continue;
+      eduMass += this._covAt(this.cov.edu, i);
+      lMass += this._covAt(this.cov.leisure, i);
+    }
+    this.eduBoost = Math.min(0.12, eduMass / 60);
+    this.parkBoost = Math.min(1, lMass / 120);
+  }
+
+  // =====================================================================
+  // 交通分配
+  // =====================================================================
+  _bpr(e, flow) {
+    const c = flow / this.edge.eCap[e];
+    return this.edge.eTime[e] * (1 + BPR_K * c * c * c * c);
+  }
+
+  _dijkstra(src) {
+    const { off, adjN, adjE } = this.edge;
+    const dist = this._dist;
+    const stamp = ++this._stampId;
+    const st = this._stamp;
+    const heap = this._heap;
+    heap.clear();
+    dist.fill(Infinity, 0, N);
+    dist[src] = 0;
+    st[src] = stamp;
+    this._predEdge[src] = -1;
+    this._predNode[src] = -1;
+    heap.push(0, src);
+    while (heap.n > 0) {
+      const u = heap.pop();
+      const key = heap.lastKey;
+      if (key > dist[u]) continue;
+      if (key > MAX_MIN) break;
+      for (let p = off[u]; p < off[u + 1]; p++) {
+        const v = adjN[p];
+        const nd = key + this._bpr(adjE[p], this._edgeFlow[adjE[p]]);
+        if (nd < dist[v] && nd <= MAX_MIN) {
+          dist[v] = nd;
+          st[v] = stamp;
+          this._predEdge[v] = adjE[p];
+          this._predNode[v] = u;
+          heap.push(nd, v);
+        }
+      }
+    }
+    return stamp;
+  }
+
+  _accumulatePath(src, node, amount, mark) {
+    const st = this._stamp;
+    const stamp = this._curStamp;
+    const pe = this._predEdge;
+    const pn = this._predNode;
+    const ef = this._edgeFlow;
+    const markArr = mark ? this.commuteFlow : null;
+    const modArr = this.trafficMod;
+    let cur = node;
+    let guard = 0;
+    while (cur !== src && guard++ < 400) {
+      if (st[cur] !== stamp) break;
+      const e = pe[cur];
+      if (e < 0) break;
+      ef[e] += amount;
+      modArr[cur] += amount;
+      if (markArr) markArr[cur] += amount;
+      cur = pn[cur];
+    }
+    modArr[src] += amount;
+    if (markArr) markArr[src] += amount;
+  }
+
+  _accumulateExternal(src, amount, mark) {
+    const nextE = this._nextEdge;
+    const { eA, eB } = this.edge;
+    const ef = this._edgeFlow;
+    const modArr = this.trafficMod;
+    const markArr = mark ? this.commuteFlow : null;
+    let cur = src;
+    let guard = 0;
+    while (guard++ < 400) {
+      const e = nextE[cur];
+      if (e < 0) break;
+      ef[e] += amount;
+      modArr[cur] += amount;
+      if (markArr) markArr[cur] += amount;
+      cur = eA[e] === cur ? eB[e] : eA[e];
+    }
+    modArr[cur] += amount;
+    if (markArr) markArr[cur] += amount;
+    this._borderFlow[src] += amount;
+  }
+
+  /**
+   * 交通分配：通勤（R→C/I 岗位 + R→边界外部岗位）+ 货运（I→C/R）。
+   * 用“上一轮流量”计算边权（BPR），当天流量按目的地吸引 × 距离衰减分配到最近 2 个目的地。
+   */
+  _assignTraffic() {
+    if (this.dirty.graph) this._rebuildGraph();
+    const { eCount, eA, eB, eCap } = this.edge;
+    const edgeFlow = this._edgeFlow;
+    edgeFlow.fill(0);
+    this._borderFlow.fill(0);
+    this.trafficMod.fill(0);
+    this.commuteFlow.fill(0);
+    const dist = this._dist;
+    const stampArr = this._stamp;
+    const rng = this.rng;
+
+    // ---- 收集目的地（按道路节点合并）----
+    const wMap = new Map(); // 岗位目的地
+    const gMap = new Map(); // 货运目的地（C 商店 + R 居民）
+    const mapAdd = (m, node, att, cap) => {
+      const prev = m.get(node);
+      if (prev) { prev.att += att; prev.cap += cap; } else m.set(node, { node, att, cap });
+    };
+    { const ZL = this.ownedZoneList;
+    for (let kk = 0; kk < ZL.length; kk++) {
+      const a = ZL[kk];
+      if (this.bldLvl[a] === 0) continue;
+      const z = this.zone[a];
+      const adj = this._adjRoadCellOf(a);
+      if (adj < 0) continue;
+      if (z === Z_C) {
+        const jc = this.jobsC[a];
+        if (jc > 0.01) { mapAdd(wMap, adj, 0.06 * jc, jc); mapAdd(gMap, adj, 0.3 * jc, 0); }
+      } else if (z === Z_I) {
+        const ji = this.jobsI[a];
+        if (ji > 0.01) mapAdd(wMap, adj, 0.08 * ji, ji);
+      } else if (z === Z_R) {
+        const p = this.dwellers[a];
+        if (p > 0.01) mapAdd(gMap, adj, 0.05 * p, 0);
+      }
+    } }
+    const wList = [...wMap.values()];
+    const gList = [...gMap.values()];
+    const relief = this._transitRelief();
+
+    let trips = 0, tripTime = 0, extTrips = 0, goodsTrips = 0;
+    // 真实 OD 行程样本（渲染层据此生成“有起点终点”的车辆）
+    const od = this._od || (this._od = []);
+    if (od.length) od.length = 0;
+    const recordOd = (src, dst, kind, amt) => {
+      if (od.length >= 520) return;
+      if (amt > 0 && rng() > Math.min(1, 0.55 + amt * 0.12)) return;
+      od.push({ s: src, d: dst, k: kind, a: amt });
+    };
+    // 预计算：每个来源按「距离 + 吸引」选最近 2 个目的地时，把候选列表压缩为每个节点的索引，
+    // 并缓存「已计算过的目的地候选」避免每个迭代重复扫描。
+    const pickTop2 = (list) => {
+      const st = this._curStamp;
+      let b1 = null, b2 = null, s1 = 0, s2 = 0;
+      for (let k = 0; k < list.length; k++) {
+        const d = list[k];
+        if (stampArr[d.node] !== st) continue;
+        const t = dist[d.node];
+        if (t > MAX_MIN) continue;
+        const util = t > 0.01 ? Math.min(MAX_UTIL, TAU / t) : 1;
+        const score = d.att * util;
+        if (score > s1) { b2 = b1; s2 = s1; b1 = d; s1 = score; }
+        else if (score > s2) { b2 = d; s2 = score; }
+      }
+      return [b1, b2];
+    };
+    // 一个来源对一组目的地的「分配计划」：把总流量按概率拆分到最近 2 个目的地（只算一次）
+    const planFlow = (d1, d2, total, p1, p2) => {
+      const out = [];
+      if (!d1) return out;
+      if (!d2) { out.push({ node: d1.node, t: dist[d1.node], amt: total }); return out; }
+      // 交替分配：以 2 次为周期，第 1 次去最近的 d1，第 2 次投硬币决定 d1 或 d2
+      let n1 = 0, n2 = 0;
+      const iters = Math.max(2, Math.min(Math.round(total), 600));
+      const amount = total / iters;
+      for (let j = 0; j < iters; j++) {
+        const pick1 = (j % 2 === 0) ? true : (rng() < p1);
+        if (pick1) n1++; else n2++;
+      }
+      const t1 = dist[d1.node], t2 = dist[d2.node];
+      if (n1 > 0) out.push({ node: d1.node, t: t1, amt: amount * n1 });
+      if (n2 > 0) out.push({ node: d2.node, t: t2, amt: amount * n2 });
+      return out;
+    };
+
+    // ---- 通勤：住宅 → 岗位 / 外部 ----
+    { const ZL = this.ownedZoneList;
+    for (let kk = 0; kk < ZL.length; kk++) {
+      const a = ZL[kk];
+      if (this.bldLvl[a] === 0 || this.zone[a] !== Z_R) continue;
+      const origin = this._adjRoadCellOf(a);
+      if (origin < 0) { this.reachCap[a] = 0; this._scanned[a] = 1; continue; }
+      this._curStamp = this._dijkstra(origin);
+      // 可达岗位容量（更新给下一日使用）
+      let reach = 0;
+      for (let k = 0; k < wList.length; k++) {
+        const d = wList[k];
+        if (stampArr[d.node] === this._curStamp) reach += d.cap;
+      }
+      this.reachCap[a] = reach;
+      this._scanned[a] = 1;
+
+      const trans = this.transit[a];
+      if (trans > 0.01) {
+        const [d1, d2] = pickTop2(wList);
+        if (d1) {
+          const plan = planFlow(d1, d2, trans, 0.68, 0.95);
+          for (const pl of plan) {
+            const carAmt = pl.amt * relief;
+            this._accumulatePath(origin, pl.node, carAmt, true);
+            recordOd(origin, pl.node, a, carAmt);
+            tripTime += pl.t * pl.amt;
+            trips += pl.amt;
+          }
+        } else {
+          // 可达岗位消失（被拆/断路）：本日回退为外部通勤
+          const ext = Math.min(this.workers[a] - trans, this.extQuota[a]);
+          if (ext > 0.01 && this._distBorder[origin] < Infinity) this._accumulateExternal(origin, ext, true);
+        }
+      }
+      const ext = this.commuters[a] - trans;
+      if (ext > 0.01 && this._distBorder[origin] < Infinity) {
+        this._accumulateExternal(origin, ext, true);
+        recordOd(origin, -1, a, ext);
+        extTrips += ext;
+        // 外部通勤的时间成本按「到边界的行程时间 + 边界通关时间」计
+        tripTime += (this._distBorder[origin] * 1.0 + 1.5) * ext;
+        trips += ext;
+      }
+    } }
+
+    // ---- 货运：工业 → 商业 / 住宅 ----
+    { const ZL = this.ownedZoneList;
+    for (let kk = 0; kk < ZL.length; kk++) {
+      const a = ZL[kk];
+      if (this.bldLvl[a] === 0 || this.zone[a] !== Z_I) continue;
+      const jobs = this.jobsI[a];
+      if (jobs <= 0.01) continue;
+      const origin = this._adjRoadCellOf(a);
+      if (origin < 0) continue;
+      const g = jobs * 0.25;
+      this._curStamp = this._dijkstra(origin);
+      const [d1, d2] = pickTop2(gList);
+      if (!d1) continue;
+      const plan = planFlow(d1, d2, g, 0.65, 0.95);
+      for (const pl of plan) {
+        this._accumulatePath(origin, pl.node, pl.amt, false);
+        recordOd(origin, pl.node, -1, pl.amt);
+        tripTime += pl.t * pl.amt;
+        trips += pl.amt;
+      }
+      goodsTrips += g;
+    } }
+
+    // ---- 外部进入（外来通勤/过境车流）：必须经由城市出入口（连接口）——没有连接口就没人进得来 ----
+    let inboundTrips = 0;
+    {
+      const conns = this.connections || [];
+      if (conns.length && wList.length) {
+        const maxConn = Math.min(conns.length, 6);
+        const totalJobs = this.tot.jobs || 0;
+        let perConn = Math.min(40, Math.max(1, totalJobs * 0.05)) * relief;
+        for (let q = 0; q < maxConn; q++) {
+          const cc = conns[q].cell;
+          if (!this.road[cc] || this.edge.deg[cc] === 0) continue;
+          this._curStamp = this._dijkstra(cc);
+          const [d1, d2] = pickTop2(wList);
+          if (!d1) continue;
+          const plan = planFlow(d1, d2, perConn, 0.7, 0.95);
+          for (const pl of plan) {
+            this._accumulatePath(cc, pl.node, pl.amt, false);
+            recordOd(cc, pl.node, -2, pl.amt);
+            tripTime += pl.t * pl.amt;
+            trips += pl.amt;
+            inboundTrips += pl.amt;
+          }
+        }
+      }
+    }
+
+    // ---- 拥堵：流量 / 容量（平滑到 0..1.5） ----
+    const con = this.congestion;
+    con.fill(0);
+    let maxEdgeC = 0;
+    for (let e = 0; e < eCount; e++) {
+      const c = edgeFlow[e] / eCap[e];
+      if (c > maxEdgeC) maxEdgeC = c;
+      const a = eA[e], b = eB[e];
+      if (c > con[a]) con[a] = c;
+      if (c > con[b]) con[b] = c;
+    }
+    const MLc = this.ownedMapList;
+    for (let k = 0; k < MLc.length; k++) {
+      const i = MLc[k];
+      const f = this._borderFlow[i];
+      if (f > 0) {
+        const c = f / ROAD_DEF[this.road[i]].cap;
+        if (c > con[i]) con[i] = c;
+      }
+      // 红绿灯路口：通行能力被封顶（不会无限恶化），但也意味着有上限延迟
+      if (this.signal[i] && con[i] > SIGNAL.capC) con[i] = SIGNAL.capC;
+      if (con[i] > 1.6) con[i] = 1.6;
+    }
+    // 道路格的行程时间系数（1 = 畅通）
+    const tt = this.travelTime;
+    tt.fill(0);
+    for (let k = 0; k < MLc.length; k++) {
+      const i = MLc[k];
+      if (!this.road[i]) continue;
+      const c = con[i];
+      tt[i] = 1 + Math.pow(c, 2.6) * 7;
+    }
+    let avgT = 0, avgN = 0;
+    for (let k = 0; k < MLc.length; k++) {
+      const i = MLc[k];
+      if (this.road[i] && this.congestion[i] > 0.05) { avgT += tt[i]; avgN++; }
+    }
+    this.peak.maxVT = maxEdgeC;
+    this.peak.avgTime = avgN > 0 ? avgT / avgN : 1;
+    this._hasFlow = true;
+    this._last = { trips, tripTime, extTrips, inboundTrips, goodsTrips, maxEdgeC, avgTime: trips > 0 ? tripTime / trips : 0 };
+    // 给 OD 样本补上真实路径（渲染层据此让车辆沿路从起点开到终点）
+    this._resolveOdRoutes();
+  }
+
+  /**
+   * 为当日 OD 样本计算真实路径（Dijkstra，按自由流/拥堵后的边权）。
+   * 外部通勤（d === -1）沿最近边界方向走；每条样本存 { path:[cell...], dist } 供渲染使用。
+   * 性能：只解析“代表性”样本（按流量取前 OD_MAX 条），其余样本没有 path，渲染层会跳过——
+   * 避免在每 tick 内做上百次 Dijkstra（实测约 +1.4ms/天，占总量 25%）。
+   */
+  _resolveOdRoutes() {
+    const od = this._od;
+    if (!od || !od.length) return;
+    const OD_MAX = 80;
+    // 按流量降序选样本（流量大的行程更值得展示），只对前 OD_MAX 条求路径
+    const idx = od.map((o, k) => k).filter((k) => od[k].a > 0);
+    idx.sort((p, q) => od[q].a - od[p].a);
+    const keep = new Set(idx.slice(0, OD_MAX));
+    // 外部通勤（流向边界，无终点）优先保留一小部分
+    let extKeep = 0;
+    for (let k = 0; k < od.length; k++) {
+      if (keep.has(k)) continue;
+      if (od[k].d < 0 && extKeep < 12) { keep.add(k); extKeep++; }
+      else od[k].path = null;
+    }
+    const { off, adjN, adjE } = this.edge;
+    const { eA, eB } = this.edge;
+    const dist = this._odDist || (this._odDist = new Float32Array(N));
+    const prev = this._odPrev || (this._odPrev = new Int32Array(N));
+    const heap = this._odHeap || (this._odHeap = new MinHeap(1024));
+    const stArr = this._odStamp || (this._odStamp = new Int32Array(N));
+    let stampId = 0;
+    for (let k = 0; k < od.length; k++) {
+      if (!keep.has(k)) continue;
+      const o = od[k];
+      if (o.d < 0) {
+        // 外部通勤：用最近边界方向
+        let cur = o.s, guard = 0;
+        const path = [cur];
+        while (guard++ < 80) {
+          const e = this._nextEdge[cur];
+          if (e < 0) break;
+          const nxt = eA[e] === cur ? eB[e] : eA[e];
+          path.push(nxt);
+          cur = nxt;
+          if (this.edge.deg[cur] === 0 || Math.min(cur % GRID, (cur / GRID) | 0, GRID - 1 - (cur % GRID), GRID - 1 - ((cur / GRID) | 0)) === 0) break;
+        }
+        o.path = path.reverse(); // 从边界 → 住宅（反向显示为“进城”）
+        o.ext = true;
+        continue;
+      }
+      stampId++;
+      // Dijkstra（含拥堵时间），目标就是 o.d，到达后回溯路径
+      heap.clear();
+      const stamp = stampId;
+      dist[o.s] = 0; stArr[o.s] = stamp; prev[o.s] = -1;
+      heap.push(0, o.s);
+      let found = false;
+      while (heap.n > 0) {
+        const u = heap.pop();
+        const key = heap.lastKey;
+        if (key > dist[u]) continue;
+        if (u === o.d) { found = true; break; }
+        for (let p = off[u]; p < off[u + 1]; p++) {
+          const v = adjN[p];
+          const w = this._bpr(adjE[p], this._edgeFlow[adjE[p]]);
+          const nd = key + w;
+          if (stArr[v] !== stamp || nd < dist[v]) {
+            dist[v] = nd; stArr[v] = stamp; prev[v] = u;
+            heap.push(nd, v);
+          }
+        }
+      }
+      const path = [];
+      if (found) {
+        let cur = o.d, guard = 0;
+        while (cur >= 0 && guard++ < 300) { path.push(cur); cur = prev[cur]; }
+        path.reverse();
+      }
+      o.path = path.length > 1 ? path : [o.s, o.d];
+      o.dist = found ? dist[o.d] : 0;
+    }
+  }
+
+  // =====================================================================
+  // 每日模拟
+  // =====================================================================
+  /** 当前时刻（0..24，浮点） */
+  hourNow() { return this.clock === undefined ? DAY.startHour : normHour(this.clock); }
+  /** 设置时刻（0..24）；供界面/存档/测试用 */
+  setClock(h) { this.clock = normHour(h); }
+
+  tickDay(dt = 1) {
+    if (this.dirty.graph) this._rebuildGraph();
+    if (this.dirty.coverage) this._rebuildCoverage();
+
+    this._syncPop();
+    this._computeJobs();
+    this._applyTransit();
+    this._assignTraffic();
+    this._matchLabor();
+    this._computeDemand();
+    this._deriveAccess();
+    this._computeUtilityEff();
+    this._deriveServiceAndValue();
+    this._migrate(dt);
+    this._updateHappiness();
+    this._grow(dt);
+    this._syncPop(); // 生长/升级当天就有容量（避免刚建好的楼当天容量为 0）
+    this._budget(dt);
+    this._stats(dt);
+    this.day += dt;
+  }
+
+  /** 一个地块的“容量单元数” = 占地格数 × 等级密度系数（等级越高，同一块地容纳越多） */
+  _lotUnitsOf(anchor) {
+    const lv = this.bldLvl[anchor];
+    if (lv === 0) return 0;
+    const cells = this._lotCellsOf(anchor);
+    const area = cells.length || (LOT_UNITS[lv] || 1);
+    return area * (LV_DENSITY[lv] || 1);
+  }
+
+  /** 人口与劳动力（由居民存量推导） + 更新各类容量 */
+  _syncPop() {
+    let pop = 0, workers = 0, rC = 0, cC = 0, iC = 0;
+    const covSchool = this.cov.school;
+    const eSchool = this.util.school.eff;
+    const ZL = this.ownedZoneList;
+    for (let kk = 0; kk < ZL.length; kk++) {
+      const i = ZL[kk];
+      const lv = this.bldLvl[i];
+      if (lv === 0) {
+        if (this.jobCapR[i] || this.jobCapC[i] || this.jobCapI[i] || this.workers[i]) {
+          this.jobCapR[i] = 0; this.jobCapC[i] = 0; this.jobCapI[i] = 0; this.workers[i] = 0;
+        }
+        continue;
+      }
+      // 只有“有效临街”（贴路整段为可建道路 + 沿街宽不超过道路 maxFrontage）的建筑才计容量
+      // （道路改窄/拆掉/改成高速后，超宽或断街的地块不再有效）
+      if (!this._anchorOnStreet(i)) { this.jobCapR[i] = 0; this.jobCapC[i] = 0; this.jobCapI[i] = 0; this.workers[i] = 0; continue; }
+      const z = this.zone[i];
+      const units = this._lotUnitsOf(i);
+      const mi = zoneCellToMap(i);
+      if (z === Z_R) {
+        const cap = PER_LOT.R * units;
+        this.jobCapR[i] = cap; rC += cap;
+        let d = this.dwellers[i];
+        if (d > cap) { this.dwellers[i] = d = cap; } // 地块降级后裁剪
+        pop += d;
+        const edu = this._covAt(covSchool, mi) * eSchool;
+        const higher = this._covAt(this.cov.edu, mi);
+        const share = 0.4 + 0.12 * edu + 0.06 * higher + 0.04 * Math.min(1, this.happiness / 100);
+        this.workers[i] = d * share;
+        workers += this.workers[i];
+      } else if (z === Z_C) {
+        const cap = PER_LOT.C * units;
+        this.jobCapC[i] = cap; cC += cap;
+      } else if (z === Z_I) {
+        const cap = PER_LOT.I * units;
+        this.jobCapI[i] = cap; iC += cap;
+      }
+    }
+    this.tot.pop = pop;
+    this.tot.workers = workers;
+    this.tot.rCapacity = rC;
+    this.tot.cCapacity = cC;
+    this.tot.iCapacity = iC;
+  }
+
+  /** 目标岗位、实际岗位（利用率）与供需比 */
+  _computeJobs() {
+    const pop = this.tot.pop;
+    const happy = this.happiness;
+    // 期望岗位规模：由人口消费 / 货物需求决定
+    // 高教覆盖度：提升岗位产出效率（商业/工业岗位目标 + 最多 12%）
+    const eduFactor = 1 + (this.eduBoost || 0);
+    const dC = Math.max(0, pop * 0.19 * (0.9 + 0.25 * Math.min(1, happy / 100)) * eduFactor + 5);
+    const dI = Math.max(0, (pop * 0.26 + 0.1 * dC) * (1 + (eduFactor - 1) * 0.5) + 3);
+    this.desiredC = dC;
+    this.desiredI = dI;
+    const cC = this.tot.cCapacity, iC = this.tot.iCapacity;
+    const uc = cC > 0 ? clamp(dC / cC, 0.03, 1) : 0;
+    const ui = iC > 0 ? clamp(dI / iC, 0.03, 1) : 0;
+    let jobsC = 0, jobsI = 0;
+    { const ZL = this.ownedZoneList;
+    for (let kk = 0; kk < ZL.length; kk++) {
+      const i = ZL[kk];
+      if (this.bldLvl[i] === 0) continue;
+      const z = this.zone[i];
+      if (z === Z_C) { this.jobsC[i] = this.jobCapC[i] * uc; jobsC += this.jobsC[i]; }
+      else if (z === Z_I) { this.jobsI[i] = this.jobCapI[i] * ui; jobsI += this.jobsI[i]; }
+    } }
+    const hub = this.tot.hubBonus || { jobs: 0, goods: 0 };
+    const gDemand = jobsC + 0.55 * jobsI + 1e-6;
+    const gSupply = 1.25 * jobsI * (1 + (hub.goods || 0));
+    // 枢纽（机场/港口）带来的额外岗位需求：直接抬高商业/工业岗位目标
+    if (hub.jobs > 0) { jobsC += hub.jobs * 0.5; jobsI += hub.jobs * 0.3; }
+    this.tot.goodsRatio = clamp(gSupply / gDemand, 0, 1.4);
+    this.tot.jobsC = jobsC;
+    this.tot.jobsI = jobsI;
+    this.tot.jobs = jobsC + jobsI;
+    this.tot.desiredJobs = dC + dI;
+    this.tot.jobCap = cC + iC;
+    this.tot.capC = cC; this.tot.capI = iC;
+  }
+
+  /** 就业匹配：内部岗位（受可达岗位限制，全局按比例分配）+ 外部通勤（上限 22% × 边界可达度） */
+  _matchLabor() {
+    const tot = this.tot;
+    let sumPot = 0;
+    const pot = this._potArr || (this._potArr = new Float32Array(ZN));
+    for (let kk = 0; kk < this.ownedZoneList.length; kk++) {
+      const i = this.ownedZoneList[kk];
+      if (this.bldLvl[i] === 0 || this.zone[i] !== Z_R) { pot[i] = 0; this._scanned[i] = 0; continue; }
+      const w = this.workers[i];
+      const p = Math.min(w, this._scanned[i] ? this.reachCap[i] : w);
+      pot[i] = p;
+      sumPot += p;
+    }
+    const jobs = tot.jobs;
+    const scale = sumPot > jobs && sumPot > 0 ? jobs / sumPot : 1;
+    let commuters = 0, transit = 0, ext = 0;
+    for (let kk = 0; kk < this.ownedZoneList.length; kk++) {
+      const i = this.ownedZoneList[kk];
+      if (this.bldLvl[i] === 0 || this.zone[i] !== Z_R) continue;
+      const w = this.workers[i];
+      let tr = pot[i] * scale;
+      const adj = this._adjRoadCellOf(i);
+      let bf = 0;
+      if (adj >= 0) {
+        const d = this._distBorder[adj];
+        if (d < Infinity) bf = clamp(1 - d / (MAX_MIN * 1.7), 0, 1);
+      }
+      // 外部岗位池：22% 劳动力 × 边界可达度；如果内部岗位不足，外部岗位池可扩大到 40%
+      const quota = w * (0.22 + 0.18 * clamp(1 - (tr + 0.22 * w) / Math.max(w, 0.001), 0, 1)) * bf * bf;
+      this.extQuota[i] = quota;
+      const ex = Math.min(Math.max(0, w - tr), quota);
+      tr = Math.min(tr, w);
+      this.transit[i] = tr;
+      this.commuters[i] = tr + ex;
+      transit += tr; ext += ex; commuters += tr + ex;
+    }
+    tot.transit = transit;
+    tot.ext = ext;
+    tot.commuters = commuters;
+    tot.employed = commuters;
+    tot.laborForce = tot.workers;
+    tot.unempRate = tot.workers > 0.01 ? clamp(1 - commuters / tot.workers, 0, 1) : 0;
+    tot.extShare = tot.workers > 0.01 ? clamp(ext / tot.workers, 0, 1) : 1;
+    tot.vacancy = tot.rCapacity > 0 ? clamp((tot.rCapacity - tot.pop) / tot.rCapacity, 0, 1) : 0;
+    // 路网整体到边界的连通度（用于外部岗位池）
+    let ba = 0, bn = 0;
+    for (let kk = 0; kk < this.ownedZoneList.length; kk++) {
+      const i = this.ownedZoneList[kk];
+      if (this.bldLvl[i] > 0 && this.zone[i] === Z_R) {
+        const adj = this._adjRoadCellOf(i);
+        if (adj >= 0) {
+          const d = this._distBorder[adj];
+          if (d < Infinity) ba += clamp(1 - d / (MAX_MIN * 1.7), 0, 1);
+        }
+        bn++;
+      }
+    }
+    tot.borderAccess = bn > 0 ? ba / bn : 0;
+  }
+
+  _computeDemand() {
+    const t = this.tot;
+    const happy = this.happiness;
+    // 城市起步阶段（人口 < 150）：外部市场驱动的起步需求，让玩家先把小镇建起来
+    //   住宅需求看「外部岗位吸收率 + 本地岗位」，产业需求按人口消费/供给缺口
+    const starter = clamp(1 - (t.pop - 30) / 140, 0, 1); // 30 人时 1，170 人时 0
+    const W = t.workers;
+    // ---- 住宅需求 ----
+    //   岗位信号：现有岗位 + 外部可通勤岗位 与 劳动力 的对比
+    const extPool = W * 0.22 * t.borderAccess; // 外部岗位池
+    const offered = t.jobs + extPool;
+    let r;
+    if (W < 2) {
+      r = 36 + (happy - 55) * 0.3;
+    } else {
+      const jobGap = (offered - W) / Math.max(W, 12);
+      r = 56 * clamp(jobGap * 2.0, -1, 1);
+      r -= 100 * clamp(t.unempRate - 0.04, 0, 1);
+      r += (happy - 55) * 0.3;
+    }
+    r += starter * 14;
+    r -= 52 * (1 - starter) * clamp((t.vacancy - 0.24) / 0.5, 0, 1);
+    r -= (this.tax.R - 9) * 2.4;
+    this.demand.R = clamp(r, -100, 100);
+
+    // ---- 商业需求：居民消费（人口 × 0.17 个岗位）与已建商业容量 ----
+    const cNeed = t.pop * 0.17 * (0.9 + 0.2 * Math.min(1, happy / 100)) + 4;
+    let c = 58 * (cNeed - t.cCapacity) / Math.max(cNeed * 0.4, 7);
+    c -= 50 * clamp(t.unempRate - 0.05, 0, 1);
+    c -= (this.tax.C - 9) * 2.4;
+    this.demand.C = clamp(c, -100, 100);
+
+    // ---- 工业需求：产业岗位目标（人口 × 0.24 + 商业带动）与已建工业容量 ----
+    const iNeed = t.pop * 0.24 + 0.25 * cNeed + 3;
+    let i = 58 * (iNeed - t.iCapacity) / Math.max(iNeed * 0.4, 7);
+    if (t.goodsRatio < 1) i += (1 - t.goodsRatio) * 22;
+    else i -= Math.min(12, (t.goodsRatio - 1) * 16);
+    i -= (this.tax.I - 9) * 2.4;
+    this.demand.I = clamp(i, -100, 100);
+
+    this.tot.jobSignal = W >= 2 ? clamp((offered - W) / Math.max(W * 0.4, 20), -1.2, 1.2) : 0;
+    this.tot.cNeed = cNeed;
+    this.tot.iNeed = iNeed;
+  }
+
+  _computeUtilityEff() {
+    let pop = 0, jobs = 0;
+    for (let kk = 0; kk < this.ownedZoneList.length; kk++) {
+      const i = this.ownedZoneList[kk];
+      if (this.bldLvl[i] === 0) continue;
+      if (this.zone[i] === Z_R) pop += this.dwellers[i];
+      else jobs += this.jobsC[i] + this.jobsI[i];
+    }
+    const sup = { power: 0, water: 0, trash: 0, school: 0, health: 0, police: 0 };
+    for (const f of this.facilities) {
+      const d = FAC_DEF[f.type];
+      if (d.cov in sup) sup[d.cov] += d.capacity;
+    }
+    const setEff = (k, s, dem) => {
+      const u = this.util[k];
+      u.sup = s; u.dem = dem;
+      // 有需求没设施 → 0；有需求有设施 → 容量比（<1 时限电/限水）
+      u.eff = dem <= 0.001 ? 1 : s <= 0 ? 0 : Math.min(1, s / dem);
+    };
+    setEff('water', sup.water, pop * 1.0 + jobs * 0.7);
+    setEff('power', sup.power, pop * 0.35 + jobs * 0.45);
+    setEff('trash', sup.trash, pop * 0.5 + jobs * 0.55);
+    setEff('school', sup.school, pop * 0.55 + jobs * 0.12);
+    setEff('health', sup.health, pop * 0.75 + jobs * 0.08);
+    setEff('police', sup.police, pop * 0.5 + jobs * 0.12);
+    setEff('fire', 0, 0);
+  }
+
+  _migrate(dt) {
+    let inflow = 0, outflow = 0;
+    const happy = this.happiness;
+    const unemp = this.tot.unempRate;
+    const dR = this.demand.R;
+    for (let kk = 0; kk < this.ownedZoneList.length; kk++) {
+      const i = this.ownedZoneList[kk];
+      if (this.bldLvl[i] === 0 || this.zone[i] !== Z_R) continue;
+      const cap = this.jobCapR[i];
+      if (cap <= 0) continue;
+      const cur = this.dwellers[i];
+      const im = zoneCellToMap(i);
+      const sv = this.service[im];
+      const road = this._adjRoadCellOf(i);
+      const tt = road >= 0 ? this.travelTime[road] : 6;
+      const rent = clamp(this.landValue[im] / 100, 0, 1);
+      const rentF = clamp(1.45 - rent * 0.95, 0.2, 1.15);
+      // 与“城市出入口（外部连接）”连通才算真正接通：没有连接口 → 人进不来，已在的会搬走
+      const connected = road >= 0 && this.edge.deg[road] > 0 && this._distBorder[road] < Infinity;
+      // 迁入由「吸引力」驱动（就业、服务、环境、幸福度），而不是由建设需求信号驱动：
+      // 需求信号只决定「要不要新建住房」；住房一旦建成，人们会搬进来住。
+      const attr = clamp(1 - unemp * 3.2, 0.05, 1) * clamp(0.5 + (happy - 48) / 80, 0.15, 1.25);
+      if (sv > 0.25 && cur < cap && connected && attr > 0.25) {
+        const starter = clamp(1 - (this.tot.pop - 60) / 160, 0, 1);
+        const rate = (0.115 + 0.17 * starter) * attr * (0.3 + 0.7 * sv) * rentF;
+        let add = (cap - cur) * rate * dt;
+        if (add > cap - cur) add = cap - cur;
+        if (add > 0) { this.dwellers[i] = cur + add; inflow += add; }
+      }
+      const cur2 = this.dwellers[i];
+      let lr = 0.003;
+      if (sv < 0.26) lr += 0.022;
+      if (tt > 2.2) lr += 0.03 * clamp((tt - 2.2) / 3, 0, 1);
+      if (unemp > 0.1) lr += 0.06 * clamp((unemp - 0.1) / 0.2, 0, 1);
+      if (dR < 0) lr += 0.035 * clamp(-dR / 40, 0, 1.5);
+      if (happy < 42) lr += 0.035 * clamp((42 - happy) / 22, 0, 1.5);
+      if (!connected) lr += 0.06;
+      let rem = cur2 * Math.min(lr, 0.45) * dt;
+      if (rem > cur2) rem = cur2;
+      if (rem > 0) { this.dwellers[i] = cur2 - rem; outflow += rem; }
+      if (this.dwellers[i] < 0.01) this.dwellers[i] = 0;
+    }
+    this._inflow.R = inflow;
+    this._outflow.R = outflow;
+  }
+
+  _updateHappiness() {
+    let wSum = 0, sSum = 0, trSum = 0, rentSum = 0, envSum = 0, jobSum = 0, lSum = 0, pSum = 0;
+    const unemp = this.tot.unempRate;
+    const lv = this.landValue;
+    const living = this.living;
+    const empLoss = clamp(unemp * 2.5, 0, 1);
+    const vacLoss = clamp(this.tot.vacancy * 1.4, 0, 1);
+    const pBoost = 0.25 * (this.parkBoost || 0);
+    living.fill(0);
+    for (let kk = 0; kk < this.ownedZoneList.length; kk++) {
+      const i = this.ownedZoneList[kk];
+      if (this.bldLvl[i] === 0 || this.zone[i] !== Z_R) continue;
+      const im = zoneCellToMap(i);
+      const w = Math.max(this.dwellers[i], 0.3);
+      wSum += w;
+      sSum += w * this.service[im];
+      const road = this._adjRoadCellOf(i);
+      const tt = road >= 0 ? this.travelTime[road] : 6;
+      trSum += w * tt;
+      rentSum += w * (lv[im] / 100);
+      const envI = (1 - this.pollutionIn[im]) * (1 - 0.5 * this.noise[im]);
+      envSum += w * envI;
+      jobSum += w * (1 - empLoss) * (1 - vacLoss);
+      const busI = Math.min(1, this._covAt(this.cov.bus, im) + 0.7 * this._covAt(this.cov.metro, im) + 0.5 * this._covAt(this.cov.rail, im) + 0.4 * this._covAt(this.cov.air, im));
+      const lI = Math.min(1, this._covAt(this.cov.leisure, im) + 0.6 * this._covAt(this.cov.edu, im) + 0.5 * this._covAt(this.cov.park, im) + 0.25 * busI);
+      lSum += w * lI;
+      pSum += w * this._covAt(this.cov.park, im);
+      // 逐栋生活指数（与全城幸福度同一套分项与权重，供幸福度视图着色）；living 存到模拟格
+      const li = clamp(100 * (0.29 * this.service[im] + 0.18 * clamp(1 - (tt - 1.2) / 6, 0, 1)
+        + 0.14 * clamp(1.15 - (lv[im] / 100) * 0.95, 0, 1) + 0.13 * envI
+        + 0.14 * (1 - empLoss) * (1 - vacLoss) + 0.12 * Math.min(1, lI + pBoost)), 0, 100);
+      // 模拟格生活指数取该格内住宅生活指数的最大值
+      if (li > living[im]) living[im] = li;
+    }
+    let parts;
+    if (wSum <= 0) {
+      parts = { service: 0.5, traffic: 0.6, rent: 0.6, env: 0.75, jobs: 0.7 };
+      this.happiness = 60;
+    } else {
+      const s = sSum / wSum, tt = trSum / wSum, rent = rentSum / wSum, env = envSum / wSum, jb = jobSum / wSum;
+      parts = {
+        service: s,
+        traffic: clamp(1 - (tt - 1.2) / 6, 0, 1),
+        rent: clamp(1.15 - rent * 0.95, 0, 1),
+        env,
+        jobs: jb,
+        leisure: clamp(lSum / wSum, 0, 1),
+      };
+      parts.leisure = clamp(parts.leisure + 0.25 * (this.parkBoost || 0), 0, 1);
+      this.happiness = clamp(100 * (0.29 * parts.service + 0.18 * parts.traffic + 0.14 * parts.rent + 0.13 * parts.env + 0.14 * parts.jobs + 0.12 * parts.leisure), 0, 100);
+    }
+    this.happinessParts = parts;
+  }
+
+  /**
+   * 每日生长：新建筑（按分区细格，贴在可建道路第一排的分区格上萌芽）与已有建筑升级/废弃。
+   * 规则：
+   *   - 新建筑只能落在“临街第一排分区格”（_zoneDepth === 0）且属于可建道路（支路/干道）两侧
+   *   - 形状从该分区该等级允许的 LOT_SHAPES 里按 4 个朝向寻找合法矩形（_lotPlan 校验）
+   *   - 已有建筑：临街条件失效（道路被拆/改成高速/缩窄到不够宽）时不再升级；其余按吸引力升级
+   */
+  _grow(dt) {
+    const rng = this.rng;
+    const D = this.demand;
+    const pop = this.tot.pop;
+    for (let kk = 0; kk < this.ownedZoneList.length; kk++) {
+      const a = this.ownedZoneList[kk];
+      const z = this.zone[a];
+      if (z === 0) continue;
+      const lv = this.bldLvl[a];
+      const im = zoneCellToMap(a);
+      if (this.road[im] || this.facType[im] || this.terrain[im] === 2) continue;
+
+      if (lv === 0) {
+        // ---------- 新建筑生长 ----------
+        // 只从“临街第一排”的分区格萌芽；已被其他地块占用的格跳过
+        if (this.lotRoot[a] >= 0) continue;
+        if (this._zoneDepth(a) !== 0) continue;
+        if (!this._zoneCellOnStreet(a)) continue;
+        // 该分区格是否已经有楼（被同一格内其他锚点占用的情况）
+        if (this._anchorInMap(im) === a) continue;
+        // 必须接入外部连接口（城市出入口）：道路孤立/没有连接时不长楼（否则就是凭空冒出来）
+        const adjRoad = this._adjRoadCellOf(a);
+        if (adjRoad < 0 || this._distBorder[adjRoad] >= Infinity) continue;
+        const dem = z === Z_R ? D.R : z === Z_C ? D.C : D.I;
+        if (dem < 5) continue;
+        const sv = this.service[im];
+        const tf = this.trafficFactor[im];
+        let p = 0;
+        if (z === Z_R) {
+          if (sv < 0.25) continue;
+          const starter = clamp(1 - (pop - 40) / 160, 0, 1);
+          p = (0.075 + 0.1 * starter) * clamp(dem / 100, 0, 1.25) * (0.25 + 0.75 * sv) * (0.45 + 0.55 * tf) * (pop < 80 ? 1.4 : 1);
+        } else if (z === Z_C) {
+          if (tf < 0.5) continue;
+          p = 0.07 * clamp(dem / 100, 0, 1.25) * (0.4 + 0.6 * tf) * (pop > 25 ? 1 : 0.05);
+        } else {
+          if (tf < 0.45) continue;
+          p = 0.07 * clamp(dem / 100, 0, 1.25) * (0.4 + 0.6 * tf) * (pop > 25 ? 1 : 0.4);
+        }
+        // 住房空置高时不再扩张（空置率 25% 开始刹车，42% 停止）
+        if (z === Z_R) p *= clamp((0.42 - this.tot.vacancy) / 0.18, 0, 1);
+        // 分区细格每模拟格 2×2、临街面是原来的 2 倍 → 生长概率折半，保持与旧版相近的街区演变节奏
+        p *= 0.5;
+        if (rng() >= p * dt) continue;
+        // 新建筑：优先 1 级小块起步；需求旺时直接落一块更大的（2 级底商/小楼）
+        let plan = this._lotPlan(a, 1, true, false);
+        if (plan && dem > 24 && rng() < 0.42) {
+          const big = this._lotPlan(a, 2, true, false);
+          if (big) plan = big;
+        }
+        if (!plan) continue;
+        const anchor = this._canonAnchor(plan);
+        const units = plan.cells.length;
+        this.bldLvl[anchor] = plan.lv;
+        this.bldAge[anchor] = 0;
+        this.bldPenalty[anchor] = 0;
+        this.bldStyle[anchor] = ((anchor * 2654435761 + Math.floor(this.day) * 97) >>> 0) % 8;
+        this._applyLot(anchor, plan);
+        this._bldN = (this._bldN || 0) + 1;
+        if (z === Z_R) this.dwellers[anchor] = 0.4 * units;
+        if (z === Z_I) this.dirty.coverage = true;
+        continue;
+      }
+      // 只处理锚点格
+      if (this.lotRoot[a] !== a) continue;
+      // 已建成建筑若与外部连接断开：不再升级（会随人口迁出而空置）
+      const adjA = this._adjRoadCellOf(a);
+      const linked = adjA >= 0 && this._distBorder[adjA] < Infinity;
+
+      // ---------- 已有建筑：升级 / 废弃 ----------
+      this.bldAge[a] += dt;
+      const sv = this.service[im];
+      const tf = this.trafficFactor[im];
+      const roadAdj = this._adjRoadBonusCell(a);
+      const rent = clamp(this.landValue[im] / 100, 0, 1);
+      const pin = this.pollutionIn[im];
+      const noise = Math.min(1, this.noise[im]);
+      // 建筑个体差异（静态，避免每帧抖动导致升级概率偏低）
+      const rsi = 0.9 + 0.1 * ((a * 2654435761) % 1000) / 1000;
+
+      if (z === Z_R) {
+        // 居住吸引度：临路与连通、服务、房租压力、环境（远离工业污染与噪声）
+        const envR = clamp(0.55 + 0.75 * tf + (roadAdj >= 2 ? 0.15 : 0) - 0.45 * pin - 0.3 * noise, 0.3, 1.9);
+        const rentF = clamp(1.28 - rent * 0.5, 0.6, 1.2);
+        const serviceF = 0.4 + 1.05 * Math.pow(sv, 1.15);
+        const rdi = clamp(1 + D.R / 90, 0.6, 1.4);
+        const amen = 1 + 0.1 * Math.min(1, this._covAt(this.cov.leisure, im)) + 0.06 * Math.min(1, this._covAt(this.cov.edu, im));
+        const appeal = envR * rentF * serviceF * rdi * rsi * amen;
+        if (appeal > 1.12) this.bldPenalty[a] = Math.max(0, this.bldPenalty[a] - dt * 0.05);
+        else if (appeal < 0.8) this.bldPenalty[a] = Math.min(1.2, this.bldPenalty[a] + dt * 0.03);
+        if (this.bldPenalty[a] > 0.9) { this._destroyBuilding(a); continue; }
+        if (linked && lv < MAX_LV && this.bldAge[a] > 4) {
+          const req = [0, 0.86, 1.12, 1.34, 1.56][lv];
+          if (appeal > req && rng() < clamp((appeal - req) * 0.55, 0, 0.32) * dt) this._tryUpgrade(a, lv + 1);
+        }
+      } else {
+        const isC = z === Z_C;
+        const env = clamp(0.55 + 0.6 * tf + (roadAdj >= 2 ? 0.18 : roadAdj === 1 ? 0 : -0.1) - (isC ? 0.25 : 0.1) * pin - (isC ? 0.1 : 0) * noise, 0.3, 1.7);
+        const serviceF = 0.4 + 1.0 * Math.pow(sv, 1.15);
+        const rdi = clamp(1 + (isC ? D.C : D.I) / 75, 0.6, 1.4);
+        const amenI = z === Z_I ? 1 + 0.07 * Math.min(1, this._covAt(this.cov.clean, im)) : 1 + 0.1 * Math.min(1, this._covAt(this.cov.leisure, im)) + 0.06 * Math.min(1, this._covAt(this.cov.edu, im));
+        const appeal = env * serviceF * rdi * rsi * amenI;
+        if (appeal > 1.08) this.bldPenalty[a] = Math.max(0, this.bldPenalty[a] - dt * 0.05);
+        else if (appeal < 0.78) this.bldPenalty[a] = Math.min(1.2, this.bldPenalty[a] + dt * 0.026);
+        if (this.bldPenalty[a] > 0.95) { this._destroyBuilding(a); continue; }
+        if (linked && lv < MAX_LV && this.bldAge[a] > 4) {
+          const req = [0, 0.84, 1.08, 1.3, 1.5][lv];
+          if (appeal > req && rng() < clamp((appeal - req) * 0.5, 0, 0.28) * dt) this._tryUpgrade(a, lv + 1);
+        }
+      }
+    }
+  }
+
+  /**
+   * 尝试升级到 nlv：寻找合法的新地块矩形（优先沿用旧形状/旧位置），可吸收等级更低的相邻同分区地块。
+   * 升级受道路 maxFrontage 限制：道路太窄（支路）时，地块沿街宽不能超过 4 个分区格。
+   */
+  _tryUpgrade(anchor, nlv) {
+    const oldLv = this.bldLvl[anchor];
+    const isR = this.zone[anchor] === Z_R;
+    const oldDwell = this.dwellers[anchor] || 0;
+    const oldStyle = this.bldStyle[anchor] || 0;
+    const oldSh = this._shapeOf(anchor);
+    let plan = this._lotPlan(anchor, nlv, false, true);
+    if (!plan) return false;
+    // 合并被吸收建筑：人口并入新楼
+    let extraDwell = 0;
+    if (plan.absorbed && plan.absorbed.length) {
+      for (const a of plan.absorbed) {
+        if (isR) extraDwell += this.dwellers[a] || 0;
+        this._destroyBuilding(a);
+      }
+    }
+    this._clearLotAnchor(anchor);
+    this.bldLvl[anchor] = 0;
+    this.dwellers[anchor] = 0;
+    const na = this._canonAnchor(plan);
+    this.bldLvl[na] = nlv;
+    this.bldAge[na] = 0;
+    this.bldPenalty[na] = 0;
+    this.bldStyle[na] = oldStyle || ((na * 7 + nlv * 3) % 8);
+    this._applyLot(na, plan);
+    if (isR) {
+      // 人口上限按「占地面积（分区格）× 等级密度」算；升级后把旧人口并进来（不超过新容量）
+      const cap = PER_LOT.R * plan.cells.length * (LV_DENSITY[nlv] || 1);
+      this.dwellers[na] = Math.min(cap, oldDwell + extraDwell);
+    }
+    this.dirty.coverage = true; // 工业污染源随建筑等级/存在变化
+    return true;
+  }
+
+  _budget(dt) {
+    const t = this.tot;
+    const m = this.month;
+    const taxR = t.pop * TAX_BASE.R * this.tax.R / 100;
+    const taxC = t.jobsC * TAX_BASE.C * this.tax.C / 100;
+    const taxI = t.jobsI * TAX_BASE.I * this.tax.I / 100;
+    let upRoad = 0;
+    { const L = this.ownedMapList; for (let k = 0; k < L.length; k++) { const i = L[k]; if (this.road[i]) upRoad += roadUpkeep(this.road[i], this.roadElev[i] | 0); } }
+    let upFac = 0;
+    { const L = this.ownedMapList; for (let k = 0; k < L.length; k++) { const i = L[k]; if (this.signal[i]) upFac += SIGNAL.upkeep; } }
+    for (const f of this.facilities) upFac += FAC_DEF[f.type].upkeep;
+    for (const l of this.lines) upFac += TRANSIT.lineTypes[l.type].upkeep * l.len;
+    for (const t of this.tracks) upFac += TRANSIT[t.type].upkeep * t.len;
+    const rev = taxR + taxC + taxI;
+    this.finance.taxR = taxR; this.finance.taxC = taxC; this.finance.taxI = taxI;
+    this.finance.upRoad = upRoad; this.finance.upFac = upFac;
+    this.finance.rev = rev; this.finance.net = rev - upRoad - upFac;
+    this.money += this.finance.net * dt;
+    m.taxR += taxR * dt; m.taxC += taxC * dt; m.taxI += taxI * dt;
+    m.upkeepRoad += upRoad * dt; m.upkeepFac += upFac * dt;
+  }
+
+  _stats(dt) {
+    const t = this.tot;
+    const m = this.month;
+    const L = this._last;
+    m.inflow += this._inflow.R * dt;
+    m.outflow += this._outflow.R * dt;
+    m.trips += L.trips * dt;
+    m.tripTime += L.tripTime * dt;
+    m.extTrips += L.extTrips * dt;
+    m.maxVT = Math.max(m.maxVT, this.peak.maxVT);
+    m.unempSum += t.unempRate * dt;
+    m.happySum += this.happiness * dt;
+    m.goods += t.goodsRatio * dt;
+    m.days += dt;
+
+    const next = MILESTONES[this.milestone + 1];
+    if (next && t.pop >= next.pop) {
+      this.milestone++;
+      this.money += next.reward;
+      this.events.push({ type: 'milestone', title: `里程碑：${next.name}`, text: `人口突破 ${next.pop}，获得奖励 $${next.reward.toLocaleString()}`, day: Math.floor(this.day) });
+    }
+    if (m.days >= 30) {
+      const snap = {
+        month: this.history.length + 1,
+        day: Math.floor(this.day),
+        pop: Math.round(t.pop),
+        money: Math.round(this.money),
+        happiness: Math.round(this.happiness),
+        unemp: +(m.unempSum / m.days).toFixed(3),
+        avgTime: m.trips > 0 ? +(m.tripTime / m.trips).toFixed(2) : 0,
+        income: Math.round(m.taxR + m.taxC + m.taxI),
+        expense: Math.round(m.upkeepRoad + m.upkeepFac),
+        net: Math.round(m.taxR + m.taxC + m.taxI - m.upkeepRoad - m.upkeepFac),
+        inflow: Math.round(m.inflow),
+        outflow: Math.round(m.outflow),
+        demand: { R: Math.round(this.demand.R), C: Math.round(this.demand.C), I: Math.round(this.demand.I) },
+        maxVT: +m.maxVT.toFixed(2),
+        jobs: Math.round(t.jobs),
+        rCapacity: Math.round(t.rCapacity),
+      };
+      this.history.push(snap);
+      if (this.history.length > 180) this.history.shift();
+      this.month = this._newMonth();
+    }
+  }
+
+  // =====================================================================
+  // 存档
+  // =====================================================================
+  toJSON() {
+    // v3：世界 256×256；只保存「已拥有范围」矩形内的数据（初始 48×48 → 与旧档大小一致），
+    //     未购区域的地形由 seed 重新生成（hgt/terrain 不存未购部分）。
+    const b = this.ownedBounds();
+    const x0 = b.x0, y0 = b.y0, w = b.x1 - x0 + 1, h = b.y1 - y0 + 1;
+    const cutM = (arr) => { const out = new Array(w * h); for (let y = 0; y < h; y++) { const row = (y0 + y) * GRID + x0; for (let x = 0; x < w; x++) out[y * w + x] = arr[row + x]; } return out; };
+    const M = (v) => (typeof v === 'number' ? Math.round(v * 100) / 100 : v);
+    const cutMapR = (arr) => { const out = new Array(w * h); for (let y = 0; y < h; y++) { const row = (y0 + y) * GRID + x0; for (let x = 0; x < w; x++) out[y * w + x] = M(arr[row + x]); } return out; };
+    const zw = w * ZSUB, zh = h * ZSUB, zx0 = x0 * ZSUB, zy0 = y0 * ZSUB;
+    const cutZ = (arr) => { const out = new Array(zw * zh); for (let y = 0; y < zh; y++) { const row = (zy0 + y) * ZGRID + zx0; for (let x = 0; x < zw; x++) out[y * zw + x] = arr[row + x]; } return out; };
+    const cutZF = (arr) => { const out = new Array(zw * zh); for (let y = 0; y < zh; y++) { const row = (zy0 + y) * ZGRID + zx0; for (let x = 0; x < zw; x++) out[y * zw + x] = M(arr[row + x]); } return out; };
+    return {
+      v: 3, seed: this.seed, zg: ZGRID, grid: GRID,
+      owned: Array.from(this.owned),
+      rect: { x0, y0, w, h },
+      terrain: cutM(this.terrain), hgt: cutMapR(this.hgt),
+      zone: cutZ(this.zone), road: cutM(this.road), roadLink: cutM(this.roadLink),
+      strokes: this.roadStrokes.map((st) => ({ t: st.t, p: st.p, c: st.cells })),
+      roadElev: cutM(this.roadElev), signal: cutM(this.signal),
+      fac: this.facilities.map((f) => ({ t: f.type, x: f.x, y: f.y })),
+      lvl: cutZ(this.bldLvl), age: cutZF(this.bldAge), pen: cutZF(this.bldPenalty),
+      dwellers: cutZ(this.dwellers),
+      root: cutZ(this.lotRoot), unit: cutZ(this.lotUnit), span: cutZ(this.lotSpan), side: cutZ(this.lotSide),
+      depth: cutZ(this.lotDepth), style: cutZ(this.bldStyle),
+      lx0: cutZ(this.lotX0), ly0: cutZ(this.lotY0),
+      money: this.money, tax: this.tax, day: this.day, clock: this.clock, milestone: this.milestone, history: this.history,
+      rngState: this.rng.s,
+      happiness: this.happiness,
+      util: JSON.parse(JSON.stringify(this.util)),
+      congestion: cutMapR(this.congestion),
+      lines: this.lines.map((l) => ({ id: l.id, type: l.type, cells: l.cells })),
+      tracks: this.tracks.map((t) => ({ id: t.id, type: t.type, cells: t.cells })),
+    };
+  }
+
+  /**
+   * 读档：
+   *   - v3（当前）：世界 256×256；数据为「已拥有范围」矩形裁剪（rect: x0,y0,w,h 为模拟格）+ owned 地块位图
+   *   - v2：旧 48×48 世界（96×96 分区格）全量数组 → 放到世界左上角 48×48（初始 3×3 地块）并迁移
+   *   - v1：旧 48×48 建筑索引 → 同上，建筑放大 ×2 到分区格
+   *   - 无 rect 的 v2 数组若长度已是 256 世界尺寸（测试构造）→ 直接按 256 网格读入
+   */
+  loadJSON(s) {
+    this.reset(s.seed || 20261231);
+    // 未购区域地形：先按 seed 重新生成，再用存档里的已购区域数据覆盖
+    this.hgt.set(generateHeight(s.seed || 20261231, mulberry32((s.seed || 20261231) ^ 0x9e3779b9)));
+    fillTerrainTypes(this.hgt, this.terrain);
+    if (s.owned && s.owned.length === PARCEL_COUNT) {
+      this.owned.set(s.owned);
+      this.parcelsOwned = 0;
+      for (let i = 0; i < PARCEL_COUNT; i++) if (this.owned[i]) this.parcelsOwned++;
+      this._refreshOwnedExtents();
+    }
+    const isV3 = s.v >= 3 && s.rect && s.zone && s.zone.length === s.rect.w * ZSUB * s.rect.h * ZSUB;
+    if (isV3) {
+      const { x0, y0, w, h } = s.rect;
+      const zw = w * ZSUB, zh = h * ZSUB, zx0 = x0 * ZSUB, zy0 = y0 * ZSUB;
+      const putM = (arr, dst) => { if (!arr) return; for (let y = 0; y < h; y++) { const row = (y0 + y) * GRID + x0; const sr = y * w; for (let x = 0; x < w; x++) dst[row + x] = arr[sr + x]; } };
+      const putZ = (arr, dst) => { if (!arr) return; for (let y = 0; y < zh; y++) { const row = (zy0 + y) * ZGRID + zx0; const sr = y * zw; for (let x = 0; x < zw; x++) dst[row + x] = arr[sr + x]; } };
+      putM(s.terrain, this.terrain);
+      putM(s.hgt, this.hgt);
+      putM(s.road, this.road); putM(s.roadLink, this.roadLink);
+      putM(s.roadElev, this.roadElev); putM(s.signal, this.signal);
+      putZ(s.zone, this.zone);
+      putZ(s.lvl, this.bldLvl); putZ(s.age, this.bldAge); putZ(s.pen, this.bldPenalty);
+      putZ(s.dwellers, this.dwellers);
+      putZ(s.root, this.lotRoot); putZ(s.unit, this.lotUnit); putZ(s.span, this.lotSpan); putZ(s.side, this.lotSide);
+      putZ(s.depth, this.lotDepth); putZ(s.style, this.bldStyle);
+      putZ(s.lx0, this.lotX0); putZ(s.ly0, this.lotY0);
+      if (s.congestion) putM(s.congestion, this.congestion);
+      // 已购区域的地形类型以存的数据为准；未购区域保持由高度场派生
+      if (s.terrain) { for (let y = 0; y < h; y++) { const row = (y0 + y) * GRID + x0; const sr = y * w; for (let x = 0; x < w; x++) this.terrain[row + x] = s.terrain[sr + x]; } }
+      if (s.strokes) for (const st of s.strokes) this.addStroke(st.t, st.p.map(([x, y]) => ({ x, y })), st.c);
+    } else {
+      // 旧格式：v1 / v2（48×48 世界）→ 放到世界左上角 48×48（初始 3×3 地块）
+      const oldGrid = 48; // 旧世界边长
+      const fits = (arr, len) => arr && arr.length === len;
+      const newGrid = (s.v >= 2 && s.zg === ZGRID && s.zone && s.zone.length === ZN); // 已是 256 世界的旧 v2（测试）
+      if (newGrid) {
+        this.zone.set(s.zone);
+        if (s.root) this.lotRoot.set(s.root);
+        if (s.unit) this.lotUnit.set(s.unit);
+        if (s.span) this.lotSpan.set(s.span);
+        if (s.side) this.lotSide.set(s.side);
+        if (s.depth) this.lotDepth.set(s.depth);
+        if (s.style) this.bldStyle.set(s.style);
+        if (s.lx0) this.lotX0.set(s.lx0);
+        if (s.ly0) this.lotY0.set(s.ly0);
+        for (let i = 0; i < ZN; i++) {
+          this.bldLvl[i] = s.lvl[i] || 0;
+          this.bldAge[i] = s.age[i] || 0;
+          this.bldPenalty[i] = s.pen[i] || 0;
+          this.dwellers[i] = s.dwellers[i] || 0;
+        }
+        if (s.road) this.road.set(s.road);
+        if (s.roadLink) this.roadLink.set(s.roadLink);
+        if (s.roadElev) this.roadElev.set(s.roadElev);
+        if (s.signal) this.signal.set(s.signal);
+        if (s.terrain) this.terrain.set(s.terrain);
+        if (s.hgt) this.hgt.set(s.hgt);
+        if (s.strokes) for (const st of s.strokes) this.addStroke(st.t, st.p.map(([x, y]) => ({ x, y })), st.c);
+      } else {
+        // 48 网格旧档：map (mx,my) → world (mx,my)（左上角）
+        const oldZone = s.zone || [];
+        for (let y = 0; y < oldGrid; y++) for (let x = 0; x < oldGrid; x++) {
+          const z = oldZone[y * oldGrid + x] || 0;
+          if (z === 0) continue;
+          for (let qy = 0; qy < 2; qy++) for (let qx = 0; qx < 2; qx++) this.zone[(y * 2 + qy) * ZGRID + (x * 2 + qx)] = z;
+        }
+        const oldTerrain = s.terrain || [];
+        for (let y = 0; y < oldGrid; y++) for (let x = 0; x < oldGrid; x++) {
+          const i = y * oldGrid + x;
+          const wi = y * GRID + x;
+          if (oldTerrain[i] !== undefined) this.terrain[wi] = oldTerrain[i];
+          if (s.hgt && s.hgt[i] !== undefined) this.hgt[wi] = s.hgt[i];
+        }
+        for (let y = 0; y < oldGrid; y++) for (let x = 0; x < oldGrid; x++) {
+          const i = y * oldGrid + x, wi = y * GRID + x;
+          if (s.road) this.road[wi] = s.road[i] || 0;
+          if (s.roadLink) this.roadLink[wi] = s.roadLink[i] || 0;
+          if (s.roadElev) this.roadElev[wi] = s.roadElev[i] || 0;
+          if (s.signal) this.signal[wi] = s.signal[i] || 0;
+        }
+        if (s.strokes) for (const st of s.strokes) this.addStroke(st.t, st.p.map(([x, y]) => ({ x, y })), st.c);
+        this._migrateOldBuildings(s, oldGrid);
+      }
+    }
+    this._bldN = 0;
+    const ML = this.ownedZoneList;
+    for (let k = 0; k < ML.length; k++) if (this.bldLvl[ML[k]] > 0) this._bldN++;
+    for (const f of (s.fac || [])) {
+      const idx = this.facilities.length;
+      const def = FAC_DEF[f.t];
+      for (let dy = 0; dy < def.size; dy++) for (let dx = 0; dx < def.size; dx++) {
+        const i = (f.y + dy) * GRID + (f.x + dx);
+        this.facType[i] = f.t;
+        this.facIdx[i] = idx;
+      }
+      this.facilities.push({ type: f.t, x: f.x, y: f.y, idx, s: def.size });
+      this.facCount[f.t]++;
+    }
+    this.money = s.money;
+    this.tax = { ...s.tax };
+    this.day = s.day || 0;
+    this.clock = (typeof s.clock === 'number' && isFinite(s.clock)) ? normHour(s.clock) : DAY.startHour;
+    this.milestone = s.milestone || 0;
+    this.history = s.history || [];
+    if (typeof s.rngState === 'number') this.rng.s = s.rngState >>> 0;
+    if (s.congestion && s.congestion.length === N) this.congestion.set(s.congestion);
+    if (s.lines) for (const l of s.lines) {
+      const line = { id: l.id, type: l.type, cells: l.cells, len: l.cells.length, ridersToday: 0 };
+      this.lines.push(line);
+      const kind = l.type === 'bus' ? 1 : l.type === 'taxi' ? 2 : 3;
+      for (const [x, y] of l.cells) this.lineKind[y * GRID + x] = kind;
+    }
+    if (s.tracks) for (const t of s.tracks) {
+      this.tracks.push({ id: t.id, type: t.type, cells: t.cells, len: t.cells.length });
+      const tt = t.type === 'metro' ? 1 : 2;
+      for (const [x, y] of t.cells) this.trackType[y * GRID + x] = tt;
+    }
+    this.dirty.transit = true;
+    if (typeof s.happiness === 'number') this.happiness = s.happiness;
+    if (s.util) for (const k of Object.keys(this.util)) if (s.util[k]) Object.assign(this.util[k], s.util[k]);
+    this.dirty.graph = true;
+    this.dirty.coverage = true;
+    this._hasFlow = false;
+    this._rebuildGraph();
+    this._rebuildCoverage();
+    this._syncPop();
+    this._computeJobs();
+    this._matchLabor();
+  }
+
+  /** 旧版（48×48 建筑索引）存档迁移到分区格：建筑与地块整体 ×2 放大，再重新校验地块 */
+  _migrateOldBuildings(s, oldGrid = 48) {
+    const oldN = oldGrid * oldGrid;
+    const oldSide = s.side || new Uint8Array(oldN);
+    const oldSpan = s.span || new Uint8Array(oldN);
+    const oldDepth = s.depth || new Uint8Array(oldN);
+    const oldLvl = s.lvl || new Uint8Array(oldN);
+    const anchors = [];
+    for (let mi = 0; mi < oldN; mi++) {
+      if (!oldLvl[mi]) continue;
+      const mx = mi % oldGrid, my = (mi / oldGrid) | 0;
+      const a = (my * ZSUB) * ZGRID + mx * ZSUB;
+      const aW = Math.max(1, oldSpan[mi] || 1) * ZSUB, aD = Math.max(1, oldDepth[mi] || 1) * ZSUB;
+      const side = String.fromCharCode(oldSide[mi] || 78);
+      const ax = a % ZGRID, ay = (a / ZGRID) | 0;
+      let x0, y0;
+      if (side === 'N') { x0 = ax; y0 = ay; }
+      else if (side === 'S') { x0 = ax; y0 = ay - (aD - 1); }
+      else if (side === 'W') { x0 = ax; y0 = ay; }
+      else { x0 = ax - (aW - 1); y0 = ay; }
+      x0 = Math.max(0, Math.min(ZGRID - aW, x0)); y0 = Math.max(0, Math.min(ZGRID - aD, y0));
+      const w = side === 'N' || side === 'S' ? aW : aD, h = side === 'N' || side === 'S' ? aD : aW;
+      let ok = true;
+      for (let yy = y0; yy < y0 + h && ok; yy++) for (let xx = x0; xx < x0 + w; xx++) {
+        const c = yy * ZGRID + xx;
+        const mm = ((yy / ZSUB) | 0) * GRID + ((xx / ZSUB) | 0);
+        if (this.zone[c] === 0 || this.road[mm] || this.facType[mm]) { ok = false; break; }
+      }
+      if (!ok) continue;
+      anchors.push({ mi, a, x0, y0, w, h, side, lv: oldLvl[mi] });
+    }
+    // 先登记地块再补建筑数据（这样同格冲突时后者被跳过）
+    for (const b of anchors) {
+      if (this.bldLvl[b.a] > 0) continue;
+      let clash = false;
+      for (let yy = b.y0; yy < b.y0 + b.h && !clash; yy++) for (let xx = b.x0; xx < b.x0 + b.w; xx++) {
+        if (this.lotRoot[yy * ZGRID + xx] >= 0) { clash = true; break; }
+      }
+      if (clash) continue;
+      for (let yy = b.y0; yy < b.y0 + b.h; yy++) for (let xx = b.x0; xx < b.x0 + b.w; xx++) {
+        const c = yy * ZGRID + xx;
+        this.lotRoot[c] = b.a; this.lotUnit[c] = 1;
+      }
+      this.lotSpan[b.a] = b.w;
+      this.lotDepth[b.a] = b.h;
+      this.lotX0[b.a] = b.x0; this.lotY0[b.a] = b.y0;
+      this.lotSide[b.a] = b.side.charCodeAt(0);
+      this.bldLvl[b.a] = b.lv;
+      this.bldAge[b.a] = s.age && s.age[b.mi] ? s.age[b.mi] : 0;
+      this.bldPenalty[b.a] = s.pen && s.pen[b.mi] ? s.pen[b.mi] : 0;
+      this.bldStyle[b.a] = s.style && s.style[b.mi] ? s.style[b.mi] : 0;
+      this.dwellers[b.a] = s.dwellers && s.dwellers[b.mi] ? s.dwellers[b.mi] : 0;
+    }
+  }
+}

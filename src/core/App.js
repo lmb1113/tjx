@@ -1,0 +1,1322 @@
+// 游戏应用层：把模拟核心（City）与渲染、界面粘合在一起
+// 维护：工具状态、输入处理、撤销/重做、镜头、主循环、存档
+import * as THREE from 'three';
+import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import {
+  GRID, N, CELL, DAYS_PER_SECOND, SPEEDS, ZONE_DEF, ROAD_DEF, FAC_DEF, FAC_BY_KEY, MILESTONES, Z_R, Z_C, Z_I,
+  TRANSIT, LINE_TYPES, MAX_LV, LOT_SHAPES, ZGRID, ZN, ZCELL, ZSUB, ZONE_DEPTH, PARCEL_COUNT, HOME, PARCEL, PARCEL_GRID, ELEV,
+} from '../sim/constants.js';
+import { City, parcelOfMap, parcelRect, parcelPriceForRing } from '../sim/City.js';
+import { applyPreset } from '../sim/preset.js';
+import { WorldView } from '../render/WorldView.js';
+import { snapDirection, snapEndpoint, rasterizeLine, evaluateRoute, commitRoute, arcPoints, arcCells, bulgeFromPointer, freeEndpoint, polylineCells, polylineLength } from '../sim/roadtools.js';
+import { UIManager } from '../ui/UIManager.js';
+import { VIEW_KEYS, VIEW_GROUPS, VIEW_BY_KEY } from '../sim/views.js';
+
+const SAVE_KEY = 'modelforge-city-save-v1';
+
+// 俯仰（F 俯视 / R 仰视）的可调范围与手感：单位弧度。
+// 注意：这里用的是 OrbitControls 的极角 polar（相机与 +Y 轴的夹角）：
+//   - polar 越小 → 相机越靠上 → 越是俯视（top-down）；polar = 0 就是正上方
+//   - polar ≈ π/2 → 相机与目标同高（平视）；polar > π/2 → 相机低于目标（仰视）
+// 所以：min 对应最大俯视（几乎垂直向下），max 对应最大仰视（相机压到目标下方往上看）。
+// 初始 0.82（约 47°）与既有默认斜俯视视角一致；π/2 ≈ 1.5708。
+const PITCH = {
+  min: 0.03,        // 最大俯视（≈1.7°，几乎垂直向下）
+  max: 1.9,         // 最大仰视（≈109°，相机低于目标、抬头看天际线）
+  rate: 1.5,        // 按住时的目标极角推进速度（rad/s ≈ 86°/s）
+  smoothHold: 9,    // 按住时的指数平滑系数
+  smoothFree: 14,   // 松开后的收敛系数
+  camClear: 4,      // 仰视时相机离地的最小净空（世界单位）
+};
+
+export class App {
+  constructor(canvas, uiRoot) {
+    this.city = new City(20261231);
+    this.city.generateTerrain(20261231);
+
+    // ---- Three.js 基础 ----
+    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.05;
+
+    this.scene = new THREE.Scene();
+    this.scene.background = new THREE.Color(0xe8ebef);
+    // 雾距随世界尺度放大（世界 = 256×256 模拟格 × 8 世界单位 = 2048；旧 48 世界只有 384）
+    this.scene.fog = new THREE.Fog(0xe8ebef, 700, 2400);
+    this.camera = new THREE.PerspectiveCamera(42, 1, 1, 2000);
+    this.controls = new OrbitControls(this.camera, canvas);
+    this.controls.enableDamping = true;
+    this.controls.dampingFactor = 0.09;
+    this.controls.maxPolarAngle = PITCH.max;
+    this.controls.minPolarAngle = PITCH.min;
+    this.controls.minDistance = 26;
+    this.controls.maxDistance = 1300;
+    this.controls.zoomSpeed = 1.1;
+    this.controls.rotateSpeed = 0.75;
+    this.controls.panSpeed = 1.0;
+    this.controls.screenSpacePanning = false;
+    // 左键专用于“使用工具/画路/拖拽”，不再控制视角；视角靠 右键平移 + 滚轮/中键缩放 + Q/E 旋转 + W/A/S/D 平移
+    this.controls.mouseButtons = { LEFT: null, MIDDLE: THREE.MOUSE.DOLLY, RIGHT: THREE.MOUSE.PAN };
+    this.controls.touches = { ONE: null, TWO: THREE.TOUCH.DOLLY_PAN };
+    // 初始镜头对准“已拥有地块”的中心（初始 48×48 → 中心 24,24）；配合世界 256×256 坐标（世界中心在 (128,128)）
+    this._centerCamera(HOME / 2 - 1, HOME / 2 + 1, 138, 0.82);
+
+    this._lastT = performance.now();
+    this.world = new WorldView(this.scene, this.city);
+    this.world._app = this; // 让车辆时间倍率读取镜头距离 / 模拟速度
+    this.ui = new UIManager(uiRoot, this);
+
+    // ---- 工具状态 ----
+    this.tool = 'inspect'; // inspect | road | zone | facility | dezone | demolish | transit
+    this.roadType = 1;
+    this.roadSnap = 0; // 道路角度吸附步长（度）：0 自由角度（默认）/ 15 / 45 / 90
+    this.roadElev = 0; // 道路高度级别：0 地面 / 1..ELEV.levels 逐级抬高（PageUp 升高、PageDown 降低；每级 +3 世界单位）
+    this.roadCurve = 0; // 当前拖拽的矢高比（圆弧弯曲），0 = 直线
+    this._phase = null; // 修路手势阶段：'line'（拖出线段）→ 'bend'（移动指针弯曲成弧）
+    this._roadRoute = null;
+    this.zoneType = Z_R;
+    this.facType = 1;
+    this.transitKind = 'bus';   // 交通建造工具：bus/taxi/freight 线路，metro/rail 轨道
+    this._transitRoute = null;  // 拖拽中的线路/轨道预览
+    this.viewMode = 'none';
+    this.brush = 1; // 1 / 3 / 5 笔刷尺寸
+    this.terrainMode = 'raise'; // 地形编辑：raise 抬高 / lower 降低 / flat 整平
+    this.terrainRadius = 3;     // 地形笔刷半径（模拟格）
+    this.terrainStrength = 1;   // 每次涂抹的高度变化强度（×0.35 世界单位）
+    this._lastTerrainCell = -1; // 地形拖拽：上一格（避免同一格重复叠加）
+    this.shiftDown = false;
+
+    // ---- 输入 / 历史 ----
+    this._raycaster = new THREE.Raycaster();
+    this._ndc = new THREE.Vector2();
+    this._plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+    this._ground = new THREE.Vector3();
+    this._hoverCell = -1;
+    this._drag = null;
+    this._lastPaintCell = -1;
+    this._keys = new Set();
+    this._undo = [];
+    this._redo = [];
+    this._unemployedTicks = 0;
+    this._shortTicks = 0;
+    this._toastTimer = 0;
+
+    this._bindInput();
+    this._onResize();
+    window.addEventListener('resize', () => this._onResize());
+
+    // 首次进入：加载存档 → 否则展示预设蓝图（未开始模拟）
+    // 注意：世界已扩为 256×256，旧存档（48×48）加载后镜头需对准已购范围中心
+    const loaded = this.tryLoadSave(false);
+    if (!loaded) {
+      applyPreset(this.city);
+      this.ui.showWelcome();
+    } else {
+      this.ui.hideWelcome();
+      this.focusOnOwned();
+    }
+    this.world.rebuildAll();
+    this.ui.refreshAll();
+    this._loop = this._loop.bind(this);
+    requestAnimationFrame(this._loop);
+  }
+
+  _centerCamera(tx, ty, dist, polar) {
+    // 注意：世界坐标原点 = 世界中心（GRID/2, GRID/2）；tx/ty 是模拟格坐标
+    const target = new THREE.Vector3((tx - GRID / 2) * CELL, 0, (ty - GRID / 2) * CELL);
+    this.controls.target.copy(target);
+    const az = 0.78;
+    const r = Math.hypot(dist, dist * Math.cos(polar));
+    this.camera.position.set(
+      target.x + Math.sin(az) * dist * Math.sin(polar) * 1.1,
+      dist * Math.cos(polar),
+      target.z + Math.cos(az) * dist * Math.sin(polar) * 1.1
+    );
+    this.camera.lookAt(target);
+    this.controls.update();
+    // 同步俯仰状态，避免下次按 F/R 时先“跳回”旧角度
+    this._qPitch = clampPolar(polar);
+    this._qPitchTgt = this._qPitch;
+  }
+
+  _onResize() {
+    const w = window.innerWidth, h = window.innerHeight;
+    this.renderer.setSize(w, h, false);
+    this.camera.aspect = w / h;
+    this.camera.updateProjectionMatrix();
+  }
+
+  // =====================================================================
+  // 主循环
+  // =====================================================================
+  _loop() {
+    requestAnimationFrame(this._loop);
+    const now = performance.now();
+    const dt = Math.min((now - this._lastT) / 1000, 0.1);
+    this._lastT = now;
+    // 模拟推进：速度按「天/秒」换算，累加器保证高倍速下均匀
+    if (!this.city.paused && this.city.speed > 0) {
+      const days = dt * DAYS_PER_SECOND * SPEEDS[this.city.speed];
+      const whole = Math.floor(days);
+      const frac = days - whole;
+      // 整数天按天推进（保证 Dijkstra 次数可控），余量用分数步推进
+      // 每帧最多推进 1 个整日（余量累积到下一帧），保证 8x 时帧时间稳定
+      let steps = whole + frac;
+      this._dayAcc = (this._dayAcc || 0) + steps;
+      let guard = 0;
+      while (this._dayAcc >= 1 && guard++ < 2) { this.city.tickDay(1); this._dayAcc -= 1; }
+      if (this._dayAcc > 0.001 && guard === 0) { /* 尚未满一天，留待下一帧 */ }
+    }
+    if (this._dayAcc > 6) this._dayAcc = 0;
+    if (this.city.events.length > 3) this.city.events.splice(0, this.city.events.length - 3);
+    this.city.events.length && this._drainEvents();
+    this.world.frameUpdate(dt, this.viewMode, this.city);
+    this._applyYaw(dt);
+    this._applyPitch(dt);
+    this._applyPan(dt);
+    this.controls.update();
+    this.renderer.render(this.scene, this.camera);
+    this.ui.frameUpdate(dt);
+  }
+
+  _drainEvents() {
+    for (const ev of this.city.events) this.ui.toast(ev.title, ev.text, ev.type === 'connection' ? 'ok' : 'gold', ev.type === 'connection' ? 3200 : undefined);
+    this.city.events.length = 0;
+  }
+
+  // =====================================================================
+  // 输入
+  // =====================================================================
+  _bindInput() {
+    const el = this.renderer.domElement;
+    el.addEventListener('pointerdown', (e) => this._onPointerDown(e));
+    window.addEventListener('pointermove', (e) => this._onPointerMove(e));
+    window.addEventListener('pointerup', (e) => this._onPointerUp(e));
+    el.addEventListener('wheel', (e) => { if (e.ctrlKey) e.preventDefault(); }, { passive: false });
+    el.addEventListener('contextmenu', (e) => e.preventDefault());
+    window.addEventListener('keydown', (e) => {
+      if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA')) return;
+      if (e.key === 'Shift') this.shiftDown = true;
+      const k = e.key.toLowerCase();
+      if (k === 'b') this.setTool('road');
+      else if (k === '1') this.setTool('road', { roadType: 1 });
+      else if (k === '2') this.setTool('road', { roadType: 2 });
+      else if (k === '3') this.setTool('road', { roadType: 3 });
+      // 注意：R / F 已分配给相机俯仰（R 仰视、F 俯视），不再作为分区/设施工具切换键；
+      // 住宅/商业/工业用 C / V / X 或底栏选择，服务设施从底栏「设施」进入
+      else if (k === 'c') this.setTool('zone', { zoneType: Z_C });
+      else if (k === 'v') this.setTool('zone', { zoneType: Z_I });
+      else if (k === 'x') this.setTool('dezone');
+      else if (k === 'g') this.cycleRoadSnap();
+      else if (k === 'l') this.toggleStraightRoad();
+      else if (k === 'h') { this.roadElev = this.roadElev > 0 ? 0 : 1; this.ui.syncTool(); this.ui.toast('道路高度', this.roadElev ? `高架 ${this.roadElev} 级：新修的路抬高 ${this.roadElev * ELEV.height} 单位，可跨水` : '回到地面道路', 'info', 2000); }
+      else if (k === 'pageup') { e.preventDefault(); this.setRoadElev(this.roadElev + 1); }
+      else if (k === 'pagedown') { e.preventDefault(); this.setRoadElev(this.roadElev - 1); }
+      else if (k === 't') this.setTool('signal');
+      else if (k === '4') this.setTransitTool('bus');
+      else if (k === '5') this.setTransitTool('taxi');
+      else if (k === '6') this.setTransitTool('metro');
+      else if (k === '7') this.setTransitTool('rail');
+      else if (k === '8') this.setTransitTool('freight');
+      else if (k === 'i' || k === 'escape') this.setTool('inspect');
+      else if (k === 'n' && !e.ctrlKey && !e.metaKey) { e.preventDefault(); this.cycleView(e.shiftKey ? -1 : 1); }
+      else if (k === '0') this.setViewMode('none');
+      else if (k === ' ') { e.preventDefault(); this.togglePause(); }
+      else if (k === '[' || k === ']') this.ui.cycleSpeed(k === ']' ? 1 : -1);
+      else if (k === 'z' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); if (e.shiftKey) this.redo(); else this.undo(); }
+      else if (k === 'y' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); this.redo(); }
+      this._keys.add(k);
+    });
+    window.addEventListener('keyup', (e) => {
+      if (e.key === 'Shift') this.shiftDown = false;
+      this._keys.delete(e.key.toLowerCase());
+    });
+    window.addEventListener('blur', () => {
+      this._keys.clear();
+      this.shiftDown = false;
+      this._qYawTarget = 0;
+      this._panTgt = { x: 0, z: 0 };
+    });
+  }
+
+  /**
+   * 相机方位角（yaw）补间目标：Q/E 按住时持续转动（平滑），松开后由弹簧收敛，
+   * 避免“按一下跳一截、长按卡顿”的突跳感。只改水平方位，不动俯仰与距离。
+   */
+  _applyYaw(dt) {
+    const kq = this._keys.has('q'), ke = this._keys.has('e');
+    const want = (ke ? 1 : 0) - (kq ? 1 : 0); // Q = 逆时针(+)，E = 顺时针(-)
+    const target = this._qYawTarget || 0;
+    if (want !== 0) {
+      // 按住：以 100°/s 的目标角速度推进，指数平滑跟上（约 0.12s 达到）
+      this._qYawTarget = target + want * 1.9 * dt;
+    } else {
+      // 松开：目标停住；实际角度用弹簧追平，尾巴丝滑收住
+      this._qYawTarget = target;
+    }
+    const cur = this._qYaw || 0;
+    const tgt = this._qYawTarget;
+    const k = 1 - Math.exp(-dt * (want !== 0 ? 9 : 14));
+    const delta = (tgt - cur) * k;
+    if (Math.abs(delta) < 1e-5 && Math.abs(tgt - cur) < 1e-4) { this._qYaw = 0; this._qYawTarget = 0; return; }
+    // 旋转相机位置向量绕目标点的 Y 轴
+    const cam = this.camera, tc = this.controls.target;
+    const dx = cam.position.x - tc.x, dz = cam.position.z - tc.z;
+    const c = Math.cos(delta), sn = Math.sin(delta);
+    cam.position.x = tc.x + dx * c - dz * sn;
+    cam.position.z = tc.z + dx * sn + dz * c;
+    this._qYaw = cur + delta;
+    this.controls.update();
+  }
+
+  /**
+   * 相机俯仰（F 俯视 / R 仰视）：F 让相机升高趋近正上方（俯视），R 让相机降低到目标下方（仰视）。
+   * 与 Q/E 同一套「目标 + 指数平滑」：按住持续推进、松开收敛；只改极角，保持目标点 / 方位角 / 距离不变。
+   * 极角是 OrbitControls 的 polar（与 +Y 夹角）：减小 = 抬高相机（俯视），增大 = 压低相机（仰视）。
+   * 受 PITCH.min / PITCH.max 限制，不会翻到地下。
+   */
+  _applyPitch(dt) {
+    const kr = this._keys.has('r'), kf = this._keys.has('f');
+    // F = 俯视（相机升高 → polar 减小）；R = 仰视（相机降低 → polar 增大）
+    const want = (kr ? 1 : 0) - (kf ? 1 : 0);
+    if (this._qPitch === undefined) {
+      this._qPitch = this.controls.getPolarAngle ? this.controls.getPolarAngle() : 0.82;
+      this._qPitchTgt = this._qPitch;
+    }
+    if (want !== 0) this._qPitchTgt = clampPolar(this._qPitchTgt + want * PITCH.rate * dt);
+    const cur = this._qPitch, tgt = clampPolar(this._qPitchTgt);
+    const k = 1 - Math.exp(-dt * (want !== 0 ? PITCH.smoothHold : PITCH.smoothFree));
+    const settled = Math.abs(cur - tgt) < 1e-5;
+    const phi = settled ? tgt : cur + (tgt - cur) * k;
+    this._qPitch = phi;
+    // 俯视/平视（phi ≤ π/2）且已稳定：交给 OrbitControls 自己处理（不干扰右键平移/滚轮缩放）
+    if (settled && phi <= Math.PI / 2) return;
+    const cam = this.camera, tc = this.controls.target;
+    const ox = cam.position.x - tc.x, oy = cam.position.y - tc.y, oz = cam.position.z - tc.z;
+    const r = Math.hypot(ox, oy, oz) || 1;
+    const az = Math.atan2(ox, oz);
+    // 目标点的“地面高度”与仰视时的视线抬升：
+    //   俯仰超过平视（phi > π/2）后，相机位于目标下方。为了让相机不钻进地面、同时能看到城市，
+    //   把目标点按 same 距离抬到当前地面以上 lift 高度，相机随之等量抬升——机位始终留在地面之上，
+    //   镜头朝斜上方看，得到真正的低机位仰视天际线。
+    const gy = this.city.groundHeightAt ? this.city.groundHeightAt(tc.x, tc.z) : 0;
+    const over = Math.max(0, phi - Math.PI / 2);
+    const lift = over > 0 ? (Math.sin(over) * r + PITCH.camClear) : 0;
+    tc.y = gy + lift;
+    const sinPhi = Math.sin(phi);
+    cam.position.set(
+      tc.x + Math.sin(az) * r * sinPhi,
+      tc.y + r * Math.cos(phi),
+      tc.z + Math.cos(az) * r * sinPhi
+    );
+    this.controls.update();
+  }
+
+  /**
+   * WASD 平移视角：按住 W/S 沿镜头朝向的前/后移动，A/D 向左/右平移（与 Q/E 旋转共用同一套
+   * 「目标 + 指数平滑」手感，松开后短距离滑行收住）。移动的是相机与观察目标，俯仰与距离不变。
+   * 速度按「离地高度」缩放：拉得越高，平移越快（与 3D 地图应用一致的直觉）。
+   */
+  _applyPan(dt) {
+    const k = this._keys;
+    const fwd = (k.has('w') ? 1 : 0) - (k.has('s') ? 1 : 0);
+    const right = (k.has('d') ? 1 : 0) - (k.has('a') ? 1 : 0);
+    const want = fwd !== 0 || right !== 0;
+    // 相机水平朝向（由相机 → 目标的水平方向，取反得到“镜头看向的方向”）
+    const cam = this.camera, tc = this.controls.target;
+    let fx = tc.x - cam.position.x, fz = tc.z - cam.position.z;
+    const fl = Math.hypot(fx, fz) || 1;
+    fx /= fl; fz /= fl;                       // 前向（水平单位向量）
+    const rx = -fz, rz = fx;                  // 右向 = 前向顺时针 90°
+    // 归一化对角速度，避免斜向走 √2 倍快
+    let mx = fx * fwd + rx * right, mz = fz * fwd + rz * right;
+    const ml = Math.hypot(mx, mz);
+    if (ml > 1e-6) { mx /= ml; mz /= ml; }
+    const height = Math.max(20, cam.position.y);
+    const speed = Math.max(26, height * 0.45);  // 世界单位/秒
+    const tgt = this._panTgt || (this._panTgt = { x: 0, z: 0 });
+    if (want) {
+      tgt.x += mx * speed * dt;
+      tgt.z += mz * speed * dt;
+    }
+    const cur = this._panCur || (this._panCur = { x: 0, z: 0 });
+    const e = 1 - Math.exp(-dt * (want ? 11 : 15));
+    const dx = (tgt.x - cur.x) * e, dz = (tgt.z - cur.z) * e;
+    if (Math.abs(dx) < 1e-4 && Math.abs(dz) < 1e-4 && Math.abs(tgt.x - cur.x) < 1e-3 && Math.abs(tgt.z - cur.z) < 1e-3) {
+      cur.x = 0; cur.z = 0; tgt.x = 0; tgt.z = 0;
+      return;
+    }
+    cur.x += dx; cur.z += dz;
+    // 平移相机与观察目标同样的位移（保持相对位置/俯仰/距离）
+    cam.position.x += dx; cam.position.z += dz;
+    tc.x += dx; tc.z += dz;
+    // 把观察目标限制在地图范围内（留一圈边距），避免走进虚空找不到城市
+    const lim = GRID * CELL * 0.62;
+    const cx = Math.max(-lim, Math.min(lim, tc.x)), cz = Math.max(-lim, Math.min(lim, tc.z));
+    cam.position.x += cx - tc.x; cam.position.z += cz - tc.z;
+    tc.x = cx; tc.z = cz;
+  }
+
+  _pickWorld(cx, cy) {
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    this._ndc.x = ((cx - rect.left) / rect.width) * 2 - 1;
+    this._ndc.y = -((cy - rect.top) / rect.height) * 2 + 1;
+    this._raycaster.setFromCamera(this._ndc, this.camera);
+    const hit = this._raycaster.ray.intersectPlane(this._plane, this._ground);
+    if (!hit) return null;
+    // 浮点格坐标（格心在整数 (x, y) 处）
+    return { fx: this._ground.x / CELL + GRID / 2 - 0.5, fy: this._ground.z / CELL + GRID / 2 - 0.5 };
+  }
+
+  /** 采样世界坐标 → 分区细格浮点坐标（格心在整数 zx,zy 处） */
+  pickZoneWorld(cx, cy) {
+    const w = this._pickWorld(cx, cy);
+    if (!w) return null;
+    return { zx: (w.fx + 0.5) * ZSUB - 0.5, zy: (w.fy + 0.5) * ZSUB - 0.5, fx: w.fx, fy: w.fy };
+  }
+
+  _pickCell(cx, cy) {
+    const w = this._pickWorld(cx, cy);
+    if (!w) return -1;
+    const x = Math.round(w.fx), y = Math.round(w.fy);
+    if (x < 0 || y < 0 || x >= GRID || y >= GRID) return -1;
+    return y * GRID + x;
+  }
+
+  /**
+   * 修路拖拽实时计算（曲线版）：
+   *   阶段 1 「line」：起点 → 指针（吸附角度）为弦，先画直线；
+   *   阶段 2 「bend」：指针的垂直偏移当作“弓高”，把弦弯成圆弧（矢高 = 指针到弦的垂距）。
+   *   预览与最终路面都按圆弧采样绘制（顺滑曲线），模拟层按圆弧 4 连通栅格化。
+   */
+  _updateRoadDrag(cx, cy, startCell) {
+    const d = this._drag;
+    if (!d) return;
+    if (d.tool === 'transit') { this._updateTransitDrag(cx, cy, startCell); return; }
+    const w = this._pickWorld(cx, cy);
+    if (!w) return;
+    // 起点：格心（画路时从已有路/地块的格心起笔，便于对齐）
+    const sx = startCell % GRID, sy = (startCell / GRID) | 0;
+    // 终点：自由角度（不圆整到格心）—— 这就是“任意角度画路”
+    const sn = freeEndpoint(sx, sy, w.fx, w.fy, d.snapStep, 0.45);
+    const bx = sn.ex, by = sn.ey;
+    // 弯曲量：直线模式下强制 0；弯曲模式由指针相对弦的垂直偏移决定
+    let bulge = 0;
+    if (!d.forceStraight && Math.hypot(bx - sx, by - sy) >= 1.6) {
+      bulge = bulgeFromPointer(sx, sy, bx, by, w.fx, w.fy);
+      if (Math.abs(bulge) < 0.022) bulge = 0;
+    }
+    const cacheKey = bx.toFixed(3) + ',' + by.toFixed(3) + ':' + bulge.toFixed(3) + ':' + d.roadType + ':e' + this.roadElev + ':' + d.snapStep;
+    if (this._roadCacheKey === cacheKey && this._roadRoute) return;
+    const straight = Math.abs(bulge) < 1e-3;
+    // 矢量采样点（格坐标，浮点）：直线 2 点；圆弧按长度采样
+    let pts;
+    if (straight) pts = [{ x: sx, y: sy }, { x: bx, y: by }];
+    else {
+      const n = Math.max(10, Math.min(80, Math.ceil(Math.hypot(bx - sx, by - sy) * 1.4)));
+      pts = arcPoints(sx, sy, bx, by, bulge, n);
+    }
+    // 模拟层：把矢量线栅格成 4 连通格序列（只用于图/流量/地块）
+    const cells = polylineCells(pts);
+    const ev = evaluateRoute(this.city, cells, d.roadType, { elev: this.roadElev });
+    const world = (gx, gy) => [(gx - GRID / 2 + 0.5) * CELL, (gy - GRID / 2 + 0.5) * CELL];
+    const previewW = pts.map((q) => world(q.x, q.y));
+    const arcLen = polylineLength(pts);
+    // 每段是否可建（按段中点的格子判断，供预览上色）
+    const segValid = [];
+    for (let k = 0; k < pts.length - 1; k++) {
+      const mx = (pts[k].x + pts[k + 1].x) / 2, my = (pts[k].y + pts[k + 1].y) / 2;
+      const gx = Math.max(0, Math.min(GRID - 1, Math.round(mx)));
+      const gy = Math.max(0, Math.min(GRID - 1, Math.round(my)));
+      const i = gy * GRID + gx;
+      const ok = !(this.city.terrain[i] === 2 && !this.roadElev) && !(this.city.facType[i] !== 0 && !this.city.road[i]);
+      segValid.push(ok);
+    }
+    const rawDeg = Math.atan2(w.fy - sy, w.fx - sx) * 180 / Math.PI;
+    const snapDeg = d.snapStep > 0 ? Math.round(rawDeg / d.snapStep) * d.snapStep : rawDeg;
+    const realDeg = Math.atan2(by - sy, bx - sx) * 180 / Math.PI;
+    const delta = ((realDeg - snapDeg + 540) % 360) - 180;
+    this.roadCurve = bulge;
+    this._roadRoute = {
+      cells, pts, bulge, arcLen, cost: ev.cost, add: ev.add, upgrade: ev.upgrade, blocked: ev.blocked, affordable: ev.affordable,
+      end: [bx, by], bend: !straight, elev: this.roadElev,
+    };
+    this.world.setRoadPreview({ previewW, segValid, snapDeg, angle: realDeg, deltaDeg: straight && d.snapStep > 0 ? delta : 0, elev: this.roadElev }, d.roadType, this.city);
+    this.ui.showRoadReadout(realDeg, arcLen, ev, d.snapStep, bulge, straight, this.roadElev);
+    this._roadCacheKey = cacheKey;
+  }
+
+  _onPointerDown(e) {
+    if (e.target !== this.renderer.domElement) return;
+    const cell = this._pickCell(e.clientX, e.clientY);
+    if (cell < 0) return;
+    if (e.button === 0) {
+      if (this.tool === 'inspect') { this._inspect(cell); return; }
+      if (this.tool === 'land') { this._buyParcelAt(cell); return; }
+      // 编辑类操作：先拍快照（用于撤销），再开始涂抹/拖拽
+      this._drag = {
+        startCell: cell, lastCell: cell, roadStart: cell, roadEnd: cell,
+        roadType: this.roadType, snapStep: this._snapStep(), moved: false, tool: this.tool, preSnap: this._snapshot(),
+        forceStraight: this.roadStraightMode || this.shiftDown,
+      };
+      this._changed = false;
+      this._roadCacheKey = null;
+      this._lastZoneWarn = '';
+      if (this.tool === 'terrain') this._lastTerrainCell = -1;
+      if (this.tool === 'zone' || this.tool === 'dezone') {
+        const zw = this.pickZoneWorld(e.clientX, e.clientY);
+        if (zw) this._zoneHover = { zx: Math.max(0, Math.min(ZGRID - 1, Math.round(zw.zx))), zy: Math.max(0, Math.min(ZGRID - 1, Math.round(zw.zy))) };
+        this._lastPaintZone = this._zoneHover ? { ...this._zoneHover } : null;
+      }
+      if (this.tool === 'demolish' && this.ui.setCursorActive) this.ui.setCursorActive(true);
+      if (this.tool === 'road' || this.tool === 'transit') {
+        // 按下时只记起点，不一定立刻铺（松开且未拖动 = 单格）
+        this._updateRoadDrag(e.clientX, e.clientY, cell);
+      } else {
+        this._paint(cell, this._zoneHover);
+      }
+    } else if (e.button === 2) {
+      if (this._drag) { this._cancelDrag(); return; }
+      this.setTool('inspect'); // 右键取消当前工具
+    } else if (e.button === 1) {
+      this._inspect(cell);
+    }
+  }
+
+  _cancelDrag() {
+    if (this.ui.setCursorActive) this.ui.setCursorActive(false);
+    const d = this._drag;
+    this._drag = null;
+    if (!d) return;
+    if (this._changed) this._applyMapSnapshot(d.preSnap, d.preSnap.money - this.city.money);
+    this.world.clearRoadPreview();
+    this._roadRoute = null;
+    this._transitRoute = null;
+    this.ui.hideRoadReadout();
+    this.ui.refreshAll();
+  }
+
+  _onPointerMove(e) {
+    this._lastMouseX = e.clientX; this._lastMouseY = e.clientY;
+    const cell = this._pickCell(e.clientX, e.clientY);
+    if (cell !== this._hoverCell) {
+      this._hoverCell = cell;
+      // 分区工具：悬停以分区细格为目标
+      this._zoneHover = null;
+      if (this.tool === 'zone' || this.tool === 'dezone') {
+        const zw = this.pickZoneWorld(e.clientX, e.clientY);
+        if (zw) this._zoneHover = { zx: Math.max(0, Math.min(ZGRID - 1, Math.round(zw.zx))), zy: Math.max(0, Math.min(ZGRID - 1, Math.round(zw.zy))) };
+      }
+      this.world.setHover(cell, this.tool, this._brushInfo(), this._zoneHover);
+      if (cell >= 0 && this.tool === 'inspect' && !this._drag) this._inspect(cell, true);
+      if (cell >= 0 && this.tool === 'road' && !this._drag) {
+        // 悬停提示：从当前格出发，沿吸附角度方向的虚线导引（显示“从这里可以怎么走”）
+        const w = this._pickWorld(e.clientX, e.clientY);
+        if (w) this.world.setRoadGuide(cell, w, this._snapStep(), this.roadType, this.city);
+      }
+    }
+    if (this._drag) {
+      const d = this._drag;
+      if (d.tool === 'road' || d.tool === 'transit') {
+        const eff = this._snapStep();
+        if (eff !== d.snapStep) { d.snapStep = eff; this._roadCacheKey = null; }
+        this.world.clearRoadGuide();
+        // 只要指针移动超过阈值就算拖拽路线
+        this._dragMoved = (this._dragMoved || 0) + 1;
+        if (this._dragMoved > 2) d.moved = true;
+        if (d.moved) this._updateRoadDrag(e.clientX, e.clientY, d.startCell);
+        else this._updateRoadDrag(e.clientX, e.clientY, d.startCell);
+        return;
+      }
+      if (cell >= 0 && cell !== d.lastCell) {
+        d.moved = true;
+        d.lastCell = cell;
+        // 分区笔刷：按分区格坐标判断是否换了格
+        if (this.tool === 'zone' || this.tool === 'dezone') {
+          const zw = this.pickZoneWorld(e.clientX, e.clientY);
+          const hz = zw ? { zx: Math.max(0, Math.min(ZGRID - 1, Math.round(zw.zx))), zy: Math.max(0, Math.min(ZGRID - 1, Math.round(zw.zy))) } : null;
+          const pz = this._lastPaintZone;
+          if (hz && (!pz || pz.zx !== hz.zx || pz.zy !== hz.zy)) { this._lastPaintZone = hz; this._lastZoneWarn = ''; this._paint(cell, hz); }
+        } else this._paint(cell);
+      }
+    }
+  }
+
+  _onPointerUp(e) {
+    if (this.ui.setCursorActive) this.ui.setCursorActive(false);
+    if (!this._drag) return;
+    const d = this._drag;
+    if (d.tool === 'transit') { this._onTransitUp(e, d); return; }
+    this._drag = null;
+    if (d.tool === 'road') {
+      const route = this._roadRoute;
+      if (d.moved && route && route.cells.length > 1) {
+        const res = commitRoute(this.city, route.cells, d.roadType, { elev: route.elev });
+        if (res.changed > 0) {
+          this._changed = true;
+          // 登记曲线笔画：渲染走“弧线路面”（真正的曲线，不是格子阶梯）
+          // 采样密度：约每 1.1 个世界单位一个点（段长 ≈ 1.1），段数适度减少可避免接缝摩尔纹
+          // 矢量笔画：任意角度的直线/圆弧都按浮点采样点绘制（不再只是曲线才有笔画）
+          const pts = route.pts;
+          if (pts && pts.length >= 2) {
+            // 只保留成功铺到的格对应的笔画（失败的格子不显示）
+            const cells = route.cells.filter(([x, y]) => this.city.road[y * GRID + x] === d.roadType);
+            if (cells.length > 0) this.city.addStroke(d.roadType, pts, cells);
+          }
+        }
+        if (res.failed > 0 && res.reason) this.ui.toast('部分路段无法施工', `${res.failed} 格：${res.reason}`, 'warn');
+        if (route.affordable === false) this.ui.toast('资金不足', `需要 $${route.cost.toLocaleString()}，最多可铺部分路段`, 'warn');
+      } else {
+        const sx = d.roadStart % GRID, sy = (d.roadStart / GRID) | 0;
+        const r = this.city.setRoad(sx, sy, d.roadType, { elev: this.roadElev });
+        if (r.ok) {
+          this._changed = true;
+          // 单击也登记一个“点状笔画”（首尾同点），保持矢量道路一致
+          this.city.addStroke(d.roadType, [{ x: sx, y: sy }, { x: sx + 0.001, y: sy }], [[sx, sy]]);
+        } else if (r.reason) this.ui.toast('无法施工', `${r.reason}（${sx}, ${sy}）`, 'warn');
+      }
+      this.world.clearRoadPreview();
+      this._roadRoute = null;
+      this._roadCacheKey = null;
+      this.roadCurve = 0;
+      this.ui.hideRoadReadout();
+      this._dragMoved = 0;
+    }
+    if (this._changed) {
+      this._pushUndo({ label: this._toolLabel(d.tool), snap: d.preSnap });
+      this.city.markCoverageDirty();
+      // 道路变更可能使某些地块不再合法（如把建筑所在格改成道路）：走一次图与覆盖重建
+      this.city.dirty.graph = true;
+    }
+    this._changed = false;
+    this._lastPaintCell = -1;
+    this._lastTerrainCell = -1;
+    this.world.syncBlocks();
+    this.ui.refreshAll();
+  }
+
+  // =====================================================================
+  // 公共交通建造：线路（公交/出租/货运）与轨道（地铁/铁路）
+  //   拖拽体验与修路一致：吸附角度 → 栅格化 → 实时预览 + 费用读数 → 松开提交，可撤销
+  // =====================================================================
+  _transitName(kind) {
+    if (kind === 'metro' || kind === 'rail') return TRANSIT[kind].name + '轨道';
+    const lt = TRANSIT.lineTypes[kind];
+    return lt ? lt.name : kind;
+  }
+
+  _isTrackKind(kind) { return kind === 'metro' || kind === 'rail'; }
+
+  /** 线路/轨道工具下的拖拽：从起点格到当前指针格（吸附角度），预览 + 费用读数 */
+  _updateTransitDrag(cx, cy, startCell) {
+    const d = this._drag;
+    if (!d) return;
+    const w = this._pickWorld(cx, cy);
+    if (!w) return;
+    const sx = startCell % GRID, sy = (startCell / GRID) | 0;
+    const sn = snapEndpoint(sx, sy, w.fx, w.fy, d.snapStep, 0.45);
+    const bx = sn.ex, by = sn.ey;
+    const kind = this.transitKind;
+    const track = this._isTrackKind(kind);
+    // 轨道用直线；线路（公交/出租）可沿路弯一点，但简化：都用直线栅格化
+    const cells = rasterizeLine(sx, sy, bx, by);
+    // 线路工具只保留可通行格（道路；货运也可经过设施）；轨道只保留陆地
+    const valid = [];
+    for (const [x, y] of cells) {
+      if (!this.city.inb(x, y)) continue;
+      const i = y * GRID + x;
+      if (track) {
+        if (this.city.terrain[i] === 2) continue;
+        if (kind === 'rail' && (this.city.facType[i] !== 0 || this.city.road[i] !== 0)) continue;
+      } else {
+        if (!this.city.road[i] && !(kind === 'freight' && this.city.facType[i])) continue;
+      }
+      valid.push([x, y]);
+    }
+    const unitCost = track ? TRANSIT[kind].cost : TRANSIT.lineTypes[kind].cost;
+    const cost = Math.round(unitCost * valid.length);
+    this._transitRoute = { kind, cells: valid, cost, affordable: this.city.money >= cost || this.city.freeMode, end: [bx, by] };
+    // 预览：直接用修路的蓝色路线带（同宽同走向）
+    const world = (gx, gy) => [(gx - GRID / 2 + 0.5) * CELL, (gy - GRID / 2 + 0.5) * CELL];
+    const previewW = [world(sx, sy), world(bx, by)];
+    const segValid = new Array(N).fill(false);
+    for (const [x, y] of valid) segValid[y * GRID + x] = true;
+    // 预览用“支路”宽度（线路/轨道都较细）
+    this.world.setRoadPreview({ previewW, segValid, snapDeg: d.snapStep > 0 ? Math.round(Math.atan2(by - sy, bx - sx) * 180 / Math.PI / d.snapStep) * d.snapStep : undefined, angle: Math.atan2(by - sy, bx - sx) * 180 / Math.PI, deltaDeg: 0 }, 1, this.city);
+    this.ui.showRoadReadout(Math.atan2(by - sy, bx - sx) * 180 / Math.PI, valid.length, { cost, add: valid.length, upgrade: 0, blocked: cells.length - valid.length, affordable: this.city.money >= cost || this.city.freeMode }, d.snapStep, 0, true);
+  }
+
+  /** 松开鼠标：提交线路或轨道 */
+  _onTransitUp(e, d) {
+    this._drag = null;
+    const route = this._transitRoute;
+    this._transitRoute = null;
+    this.world.clearRoadPreview();
+    this.ui.hideRoadReadout();
+    if (!route || route.cells.length < 2) {
+      this.ui.toast('无法建设', '至少需要 2 格连续的可用位置（线路走道路，轨道走陆地）', 'warn');
+      this._changed = false;
+      this.ui.refreshAll();
+      return;
+    }
+    const kind = route.kind;
+    let res;
+    if (this._isTrackKind(kind)) res = this.city.addTrack(kind, route.cells);
+    else res = this.city.addLine(kind, route.cells);
+    if (res.ok) {
+      this._changed = true;
+      this._pushUndo({ label: this._toolLabel('transit'), snap: d.preSnap });
+      this.ui.toast(this._transitName(kind) + ' 已建成', `${route.cells.length} 格 · 花费 ${res.cost.toLocaleString()}`, 'ok');
+      this.city.dirty.transit = true;
+      this.world.rebuildAll();
+    } else if (res.reason) {
+      this.ui.toast('无法建设', res.reason, 'warn');
+    }
+    this._changed = false;
+    this._lastPaintCell = -1;
+    this.ui.refreshAll();
+  }
+
+  /** 设置交通建造工具（kind: bus/taxi/freight/metro/rail） */
+  setTransitTool(kind) {
+    this.transitKind = kind;
+    this.setTool('transit');
+  }
+
+  _toolLabel(tool) {
+    if (tool === 'road') return `道路 · ${ROAD_DEF[this.roadType].name}`;
+    if (tool === 'zone') return `分区 · ${ZONE_DEF[this.zoneType].name}`;
+    if (tool === 'facility') return `设施 · ${FAC_DEF[this.facType].name}`;
+    if (tool === 'transit') return `交通 · ${this._transitName(this.transitKind)}`;
+    if (tool === 'signal') return '红绿灯';
+    if (tool === 'dezone') return '取消分区';
+    if (tool === 'land') return '购买地块';
+    if (tool === 'terrain') return '地形编辑';
+    if (tool === 'demolish') return '拆除';
+    return '编辑';
+  }
+
+  /** 设置道路高度级别（PageUp/PageDown、细类按钮、H 共用）：夹在 0..ELEV.levels，并同步 UI 与提示 */
+  setRoadElev(lv, silent = false) {
+    const n = Math.max(0, Math.min(ELEV.levels, lv | 0));
+    if (n === this.roadElev) return this.roadElev;
+    this.roadElev = n;
+    this.ui.syncTool();
+    if (!silent) {
+      this.ui.toast('道路高度', n === 0 ? '地面道路' : `高架 ${n} 级（+${n * ELEV.height} 单位）· 造价更高、可跨水`, 'info', 1400);
+    }
+    return n;
+  }
+
+  // =====================================================================
+  // 工具
+  // =====================================================================
+  setTool(tool, opts = {}) {
+    this.tool = tool;
+    if (opts.roadType) this.roadType = opts.roadType;
+    if (opts.zoneType) this.zoneType = opts.zoneType;
+    if (opts.facType) this.facType = opts.facType;
+    if (opts.roadElev !== undefined) this.roadElev = Math.max(0, Math.min(ELEV.levels, opts.roadElev === true ? 1 : (opts.roadElev | 0)));
+    this._drag = null;
+    this.world.clearRoadPreview();
+    this._roadRoute = null;
+    this.ui.hideRoadReadout();
+    this.world.setHover(this._hoverCell, this.tool, this._brushInfo());
+    this.ui.syncTool();
+    if (this.tool === 'road') this.ui.toast('修路', '按住左键拖拽画线；路线按当前角度吸附栅格化，松开即施工' + (this.roadElev ? `（高架 ${this.roadElev} 级：PageUp/PageDown 调高度）` : '（PageUp/PageDown 调道路高度）'), 'info', 2600);
+    if (this.tool === 'demolish') this.ui.toast('拆除', '按住左键拖拽 / 点击推掉建筑、道路与设施（推土机已就位）', 'info', 2400);
+    if (this.tool === 'land') {
+      const c = this.city;
+      this.ui.toast('购买地块', `点击「未购买」的大格子购买（需与已拥有地块相邻）：世界 ${PARCEL_GRID}×${PARCEL_GRID} = ${PARCEL_COUNT} 块 ${PARCEL}×${PARCEL} 地块，当前已拥有 ${c.parcelsOwned} 块`, 'info', 3200);
+    }
+    if (this.tool === 'terrain') {
+      this._lastTerrainCell = -1;
+      this.ui.toast('地形编辑', '按住左键涂抹：抬高 / 降低 / 整平；笔刷半径与强度在底部细类里调（被明显改动的道路/设施/建筑会拆除）', 'info', 3000);
+    }
+    if (this.tool === 'transit') {
+      const kind = this.transitKind;
+      const track = kind === 'metro' || kind === 'rail';
+      const name = this._transitName(kind);
+      this.ui.toast(name, track ? '在地面上按住左键拖拽铺设轨道（地铁可穿建筑，铁路走空地）；连接对应站点后车辆自动运行' : '沿道路按住左键拖拽画线路；建好后巴士/出租车会在线路上循环运行', 'info', 3000);
+    }
+  }
+
+  /** 切换“强制直线”模式（C 键）：开启后拖拽不会弯曲成弧 */
+  toggleStraightRoad() {
+    this.roadStraightMode = !this.roadStraightMode;
+    this.ui.syncTool();
+    this.ui.toast('修路', this.roadStraightMode ? '直线模式：拖拽不会弯曲' : '曲线模式：拖到终点后移动指针即可把路弯成弧', 'info', 2200);
+  }
+
+  /** 切换道路角度吸附：15° → 45° → 90° → 关闭 */
+  cycleRoadSnap() {
+    const order = [0, 15, 45, 90];
+    const idx = order.indexOf(this.roadSnap);
+    this.roadSnap = order[(idx + 1) % order.length];
+    this.ui.syncTool();
+    this.ui.toast('道路角度吸附', this.roadSnap === 0 ? '自由角度（任意角度画路）' : `每 ${this.roadSnap}° 吸附` + (this.roadSnap === 90 ? '（正交，仅横/竖）' : ''), 'info', 1800);
+  }
+
+  /** 当前生效的角度吸附步长（按住 Shift 临时关闭） */
+  _snapStep() {
+    return this.shiftDown ? 0 : this.roadSnap;
+  }
+
+  _brushInfo() {
+    return { roadType: this.roadType, zoneType: this.zoneType, facType: this.facType, brush: this.brush, shift: this.shiftDown, snap: this.roadSnap, transitKind: this.transitKind, isTransit: this.tool === 'transit', roadElev: this.roadElev, terrainMode: this.terrainMode, terrainRadius: this.terrainRadius, terrainStrength: this.terrainStrength };
+  }
+
+  _paint(cell, zoneHit = null) {
+    if (this.tool === 'land') return;
+    if (this.tool === 'terrain') {
+      if (cell === this._lastTerrainCell) return;
+      this._lastTerrainCell = cell;
+      const cx = cell % GRID, cy = (cell / GRID) | 0;
+      const c = this.city;
+      const mode = this.terrainMode;
+      const rad = this.terrainRadius;
+      const delta = (mode === 'lower' ? -1 : 1) * 0.35 * this.terrainStrength;
+      // 整平：以笔刷中心当前地面高度为目标
+      const target = mode === 'flat' ? Math.max(-0.2, c.groundHeight(cell)) : 0.4;
+      const r = c.terrainEdit(cx, cy, rad, delta, mode, target);
+      if (r.ok && r.changed > 0) {
+        this._changed = true;
+        const cl = r.cleared || {};
+        const parts = [];
+        if (cl.bld) parts.push(`拆除 ${cl.bld} 栋建筑`);
+        if (cl.fac) parts.push(`拆除 ${cl.fac} 座设施`);
+        if (cl.road) parts.push(`拆除 ${cl.road} 格道路`);
+        if (parts.length) this.ui.toast('地形改动', parts.join('、') + '（地面被改动的位置）', 'warn', 2200);
+        // 立即刷新渲染（地形高度/顶点色 + 贴地物件）
+        this.world._rebuildTerrain();
+        this.world._lastRoadSig = ''; this.world._lastBldSig = ''; this.world._lastFacSig = '';
+      }
+      return;
+    }
+    const size = this.tool === 'road' || this.tool === 'facility' ? 1 : this.brush;
+    const half = Math.floor(size / 2);
+    const cx = cell % GRID, cy = (cell / GRID) | 0;
+    // 分区/取消分区：按分区细格（96×96）涂抹，笔刷尺寸也是分区格
+    if (this.tool === 'zone' || this.tool === 'dezone') {
+      let hit = zoneHit;
+      if (!hit) { const m = mapToZoneCellCenter(cell); hit = m; }
+      const zcx = hit.zx, zcy = hit.zy;
+      const hz = Math.floor(size / 2);
+      let any = false;
+      let lastReason = '';
+      for (let dy = -hz; dy <= hz; dy++) {
+        for (let dx = -hz; dx <= hz; dx++) {
+          const zx = zcx + dx, zy = zcy + dy;
+          if (zx < 0 || zy < 0 || zx >= ZGRID || zy >= ZGRID) continue;
+          const r = this.tool === 'zone' ? this.city.setZoneCell(zx, zy, this.zoneType) : this.city.setZoneCell(zx, zy, 0);
+          if (r && r.ok) any = true;
+          else if (r && r.reason) lastReason = r.reason;
+        }
+      }
+      if (any) { this._changed = true; this.world.syncBlocks(); }
+      else if (lastReason && this._lastZoneWarn !== lastReason) {
+        this._lastZoneWarn = lastReason;
+        this.ui.toast('无法规划', lastReason, 'warn', 1800);
+      }
+      return;
+    }
+    if (this.tool === 'road') {
+      const r = this.city.setRoad(cx, cy, this.roadType, { elev: this.roadElev });
+      if (r.ok) this._changed = true;
+      return;
+    }
+    if (this.tool === 'signal') {
+      if (cell === this._lastPaintCell) return;
+      this._lastPaintCell = cell;
+      const r = this.city.setSignal(cx, cy, true);
+      if (r.ok) { this._changed = true; this.world.rebuildAll(); this.ui.toast('红绿灯', '已安装在路口：四向独立红/黄/绿相位（含右转）；车辆在停车线前按灯色停/行', 'ok', 1800); }
+      else if (r.reason) this.ui.toast('无法安装红绿灯', r.reason, 'warn', 1500);
+      return;
+    }
+    if (this.tool === 'facility') {
+      if (cell === this._lastPaintCell) return;
+      this._lastPaintCell = cell;
+      const def = FAC_DEF[this.facType];
+      const r = this.city.buildFacility(this.facType, cx, cy);
+      if (r.ok) {
+        this._changed = true; this.world.onFacilityBuilt(); this.ui.refreshAll();
+        if (r.demolished > 0) this.ui.toast(def.name + ' 已建成', `覆盖并推倒了 ${r.demolished} 栋建筑、清理 ${r.cleared} 格分区`, 'info', 2200);
+      } else if (r.reason) this.ui.toast(`${def.name} 无法建造`, r.reason, 'warn');
+      return;
+    }
+    let any = false;
+    for (let dy = -half; dy <= half; dy++) {
+      for (let dx = -half; dx <= half; dx++) {
+        const x = cx + dx, y = cy + dy;
+        if (x < 0 || y < 0 || x >= GRID || y >= GRID) continue;
+        let r = null;
+        if (this.tool === 'demolish') r = this._demolish(x, y);
+        if (r && r.ok) any = true;
+      }
+    }
+    if (any) { this._changed = true; this.world.syncBlocks(); }
+  }
+
+  /** 单格修路时自动延长 1 格（若新路格是断头且前方为空地且可建）——提高手绘体验 */
+  _bfsFixDangling(x, y, type) {
+    return type;
+  }
+
+  _placeRoad(x, y, type) {
+    const r = this.city.setRoad(x, y, type);
+    if (!r.ok && r.reason) this.ui.toast('无法施工', `${r.reason}（${x}, ${y}）`, 'warn');
+    return type;
+  }
+
+  /** 购买地块（扩容地图）：按模拟格换算地块索引 → 校验相邻/资金 → 扣款并重建 */
+  _buyParcelAt(cell) {
+    const c = this.city;
+    const x = cell % GRID, y = (cell / GRID) | 0;
+    const pi = parcelOfMap(x, y);
+    const why = c.parcelBlockReason(pi);
+    if (why) {
+      this.ui.toast('无法购买地块', why, 'warn', 1800);
+      return;
+    }
+    const cost = c.parcelPrice(pi);
+    if (!c.freeMode && c.money < cost) {
+      this.ui.toast('资金不足', `购买这块地需要 $${cost.toLocaleString('en-US')}，当前 $${Math.floor(c.money).toLocaleString('en-US')}`, 'warn', 2200);
+      return;
+    }
+    const r = c.buyParcel(pi);
+    if (!r.ok) { this.ui.toast('无法购买地块', r.reason || '未知原因', 'warn'); return; }
+    const b = c.ownedBounds();
+    this.ui.toast('已购买地块', `花费 $${r.cost.toLocaleString('en-US')} · 已拥有 ${r.owned}/${PARCEL_COUNT} 块（${b.x1 - b.x0 + 1}×${b.y1 - b.y0 + 1} 模拟格）`, 'ok', 2600);
+    this.world.rebuildAll();
+    this.ui.refreshAll();
+    this.ui.drawMinimap();
+  }
+
+  _demolish(x, y) {
+    const i = y * GRID + x;
+    if (this.city.signal[i]) { this.city.setSignal(x, y, false); return { ok: true }; }
+    if (this.city.removeLineAt(x, y)) { this.world.rebuildAll(); return { ok: true }; }
+    if (this.city.facType[i] !== 0) { this.city.removeFacilityAt(i); this.world.onFacilityRemoved(); return { ok: true }; }
+    if (this.city.road[i] !== 0) return this.city.setRoad(x, y, 0);
+    if (this.city.zone[i] !== 0) return this.city.setZone(x, y, 0);
+    return { ok: false };
+  }
+
+  // =====================================================================
+  // 撤销 / 重做
+  //   只回滚「地图编辑」（道路 / 分区 / 设施），不回滚时间与人口。
+  //   被撤销操作拆掉或改错的建筑会在校验时移除（之后会按规划重新生长），
+  //   资金按该次操作的建造成本差额退还/扣除。
+  // =====================================================================
+  _snapshot() {
+    const c = this.city;
+    return {
+      zone: c.zone.slice(), road: c.road.slice(), roadElev: c.roadElev.slice(), signal: c.signal.slice(),
+      fac: c.facilities.map((f) => [f.type, f.x, f.y]),
+      lines: c.lines.map((l) => ({ id: l.id, type: l.type, cells: l.cells.map((q) => [q[0], q[1]]) })),
+      tracks: c.tracks.map((t) => ({ id: t.id, type: t.type, cells: t.cells.map((q) => [q[0], q[1]]) })),
+      strokes: c.roadStrokes.map((st) => ({ t: st.t, p: st.p.map((q) => [q[0], q[1]]), c: st.cells.map((q) => [q[0], q[1]]) })),
+      hgt: c.hgt.slice(), terrain: c.terrain.slice(),
+      money: c.money,
+    };
+  }
+
+  _applyMapSnapshot(s, moneyDelta) {
+    const c = this.city;
+    if (s.hgt) c.hgt.set(s.hgt);
+    if (s.terrain) c.terrain.set(s.terrain);
+    c.zone.set(s.zone);
+    c.road.set(s.road);
+    if (s.roadElev) c.roadElev.set(s.roadElev); else c.roadElev.fill(0);
+    if (s.signal) c.signal.set(s.signal); else c.signal.fill(0);
+    // 恢复曲线笔画（渲染用）并重建标记
+    c.clearStrokes();
+    if (s.strokes) for (const st of s.strokes) c.addStroke(st.t, st.p.map((q) => ({ x: q[0], y: q[1] })), st.c);
+    // 重建道路图与设施（先重建图，后续地块校验要用到 road）
+    c.facilities.length = 0;
+    c.facType.fill(0); c.facIdx.fill(-1); c.facCount.fill(0);
+    for (const [t, x, y] of s.fac) {
+      const def = FAC_DEF[t];
+      const idx = c.facilities.length;
+      for (let dy = 0; dy < def.size; dy++) for (let dx = 0; dx < def.size; dx++) {
+        const i = (y + dy) * GRID + x + dx;
+        c.facType[i] = t; c.facIdx[i] = idx;
+      }
+      c.facilities.push({ type: t, x, y, idx, s: def.size });
+      c.facCount[t]++;
+    }
+    // 恢复线路与轨道
+    c.lines.length = 0; c.tracks.length = 0; c.lineKind.fill(0); c.trackType.fill(0);
+    for (const l of s.lines || []) {
+      c.lines.push({ id: l.id, type: l.type, cells: l.cells, len: l.cells.length, ridersToday: 0 });
+      const kd = l.type === 'bus' ? 1 : l.type === 'taxi' ? 2 : 3;
+      for (const [x, y] of l.cells) c.lineKind[y * GRID + x] = kd;
+    }
+    for (const t of s.tracks || []) {
+      c.tracks.push({ id: t.id, type: t.type, cells: t.cells, len: t.cells.length });
+      const tt = t.type === 'metro' ? 1 : 2;
+      for (const [x, y] of t.cells) c.trackType[y * GRID + x] = tt;
+    }
+    c.dirty.transit = true;
+    if (typeof moneyDelta === 'number') c.money += moneyDelta;
+    c.dirty.graph = true; c.dirty.coverage = true; c._hasFlow = false;
+    c._rebuildGraph();
+    c._rebuildCoverage();
+    // 地块校验：逐锚点重建；不合法的建筑拆除；其余重新登记 lot 归属
+    // 先记下每栋建筑原来的地块矩形，恢复时优先沿用（避免撤销后地块形状跳变）
+    for (let i = 0; i < ZN; i++) {
+      if (c.bldLvl[i] > 0 && c.lotSpan[i]) continue;
+    }
+    const oldShape = new Map();
+    for (let i = 0; i < ZN; i++) {
+      if (c.bldLvl[i] > 0 && c.lotSpan[i] && c.lotDepth[i]) oldShape.set(i, { w: c.lotSpan[i], h: c.lotDepth[i], x0: c.lotX0[i], y0: c.lotY0[i] });
+    }
+    c.lotRoot.fill(-1); c.lotUnit.fill(0); c.lotSpan.fill(0); c.lotDepth.fill(0); c.lotSide.fill(0); c.lotX0.fill(0); c.lotY0.fill(0);
+    const anchors = [];
+    for (let i = 0; i < ZN; i++) if (c.bldLvl[i] > 0) anchors.push(i);
+    for (const a of anchors) {
+      const lv = c.bldLvl[a];
+      const sh = oldShape.get(a);
+      // 优先按旧矩形尺寸找到允许的形状下标（稳定形状），找不到再由 _lotPlan 自行搜索
+      let prefer = -1;
+      const zk = c.zone[a] === Z_R ? 'R' : c.zone[a] === Z_C ? 'C' : 'I';
+      const shapes = LOT_SHAPES[zk] ? LOT_SHAPES[zk][Math.min(lv, MAX_LV) - 1] : null;
+      if (sh && shapes) {
+        const side = String.fromCharCode(c.lotSide[a] || 78);
+        const alongX = side === 'N' || side === 'S';
+        const aW = alongX ? sh.w : sh.h, aD = alongX ? sh.h : sh.w;
+        prefer = shapes.findIndex((q) => q.a === aW && q.d === aD);
+      }
+      const plan = c._lotPlan(a, lv, false, false, prefer);
+      if (!plan) { c._destroyBuilding(a); continue; }
+      c._applyLot(a, plan);
+    }
+    c._bldN = anchors.length;
+    c._scanned.fill(0); c.reachCap.fill(0); c.extQuota.fill(0);
+    this.world.rebuildAll();
+  }
+
+  _pushUndo(op) {
+    const entry = typeof op === 'string'
+      ? { label: op, snap: this._snapshot(), moneyBefore: this.city.money, moneyAfter: this.city.money }
+      : { label: op.label, snap: op.snap, moneyBefore: op.snap.money, moneyAfter: this.city.money };
+    this._undo.push(entry);
+    if (this._undo.length > 60) this._undo.shift();
+    this._redo.length = 0;
+    this.ui.syncHistory && this.ui.syncHistory();
+  }
+
+  undo() {
+    if (this._undo.length === 0) { this.ui.toast('撤销', '没有可撤销的操作', 'info'); return; }
+    const prev = this._undo.pop();
+    const cur = this._snapshot();
+    this._redo.push({ label: prev.label, snap: cur, moneyBefore: this.city.money, moneyAfter: this.city.money - (prev.moneyBefore - prev.moneyAfter) });
+    this._applyMapSnapshot(prev.snap, prev.moneyBefore - prev.moneyAfter);
+    this.ui.refreshAll();
+    this.world.clearRoadPreview();
+    this.ui.toast('已撤销', prev.label, 'info');
+  }
+
+  redo() {
+    if (this._redo.length === 0) return;
+    const nxt = this._redo.pop();
+    const cur = this._snapshot();
+    this._undo.push({ label: nxt.label, snap: cur, moneyBefore: this.city.money, moneyAfter: this.city.money + (nxt.moneyAfter - nxt.moneyBefore) });
+    this._applyMapSnapshot(nxt.snap, nxt.moneyAfter - nxt.moneyBefore);
+    this.ui.refreshAll();
+    this.world.clearRoadPreview();
+    this.ui.toast('已重做', nxt.label, 'info');
+  }
+
+  // =====================================================================
+  // 视图 / 模拟控制
+  // =====================================================================
+  setViewMode(mode) {
+    if (!VIEW_KEYS.includes(mode)) return;
+    this.viewMode = mode;
+    this.world.setViewMode(mode);
+    this.ui.syncView();
+  }
+
+  /** 顺序切换信息视图（N 下一个 / Shift+N 上一个） */
+  cycleView(dir = 1) {
+    const i = VIEW_KEYS.indexOf(this.viewMode);
+    const n = VIEW_KEYS.length;
+    const nxt = VIEW_KEYS[((i < 0 ? 0 : i) + dir + n) % n];
+    this.setViewMode(nxt);
+    const v = VIEW_BY_KEY[nxt];
+    if (v) this.ui.toast('视图 · ' + v.name, 'N 切换下一个 · Shift+N 上一个 · 0 回到白模', 'info', 1400);
+  }
+
+  togglePause() {
+    this.ui.cyclePause();
+  }
+
+  /** 单次旋转（UI 按钮/脚本调用）：以同样的补间路径转动 1 步，保持手感一致 */
+  rotateCamera(dir) {
+    this._qYawTarget = (this._qYawTarget || 0) + dir * 0.32;
+    if (this._qYaw === undefined) this._qYaw = 0;
+  }
+
+  /** 调试/测试辅助：把格子中心投影到屏幕坐标 */
+  cellToScreen(cell) {
+    const x = cell % GRID, y = (cell / GRID) | 0;
+    const v = new THREE.Vector3((x - GRID / 2 + 0.5) * CELL, 0.1, (y - GRID / 2 + 0.5) * CELL).project(this.camera);
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    return { x: (v.x * 0.5 + 0.5) * rect.width + rect.left, y: (-v.y * 0.5 + 0.5) * rect.height + rect.top };
+  }
+
+  focusOn(cell) {
+    const x = cell % GRID, y = (cell / GRID) | 0;
+    const target = new THREE.Vector3((x - GRID / 2 + 0.5) * CELL, 0, (y - GRID / 2 + 0.5) * CELL);
+    this.controls.target.copy(target);
+    this.controls.update();
+  }
+
+  /** 镜头对准「已拥有地块」的中心（读档后调用，避免镜头还停在旧 48 世界中心） */
+  focusOnOwned() {
+    const b = this.city.ownedBounds();
+    this._centerCamera((b.x0 + b.x1) / 2, (b.y0 + b.y1) / 2, 138, 0.82);
+  }
+
+  _inspect(cell, hover = false) {
+    const c = this.city;
+    const x = cell % GRID, y = (cell / GRID) | 0;
+    this.ui.showInspect(cell, hover);
+    if (!hover) this.world.setSelected(cell);
+  }
+
+  // =====================================================================
+  // 存档 / 新游戏 / 预设
+  // =====================================================================
+  saveToStorage(silent) {
+    try {
+      const data = { city: this.city.toJSON(), viewMode: this.viewMode, savedAt: Date.now() };
+      if (this.ui && this.ui.cityName) data.cityName = this.ui.cityName;
+      localStorage.setItem(SAVE_KEY, JSON.stringify(data));
+      if (!silent) this.ui.toast('已保存', `第 ${Math.floor(this.city.day)} 天 · 人口 ${Math.round(this.city.tot.pop)}`, 'ok');
+      return true;
+    } catch (err) {
+      this.ui.toast('保存失败', String(err && err.message || err), 'warn');
+      return false;
+    }
+  }
+
+  tryLoadSave(silent) {
+    try {
+      const raw = localStorage.getItem(SAVE_KEY);
+      if (!raw) return false;
+      const data = JSON.parse(raw);
+      if (!data || !data.city) return false;
+      this.city.loadJSON(data.city);
+      if (data.viewMode) this.setViewMode(data.viewMode);
+      if (data.cityName && this.ui && this.ui.setCityName) this.ui.setCityName(data.cityName, true);
+      if (!this._initedCamera) { this.focusOnOwned(); this._initedCamera = true; }
+      if (!silent) {
+        this._undo && (this._undo.length = 0);
+        this._redo && (this._redo.length = 0);
+        this.world.rebuildAll();
+        this.ui.refreshAll();
+        this.ui.toast('已读取存档', `第 ${Math.floor(this.city.day)} 天 · 人口 ${Math.round(this.city.tot.pop)}`, 'ok');
+      }
+      return true;
+    } catch (err) {
+      return false;
+    }
+  }
+
+  // ---------------------------------------------------------------------
+  // 存档导入 / 导出（文件）
+  //   导出：把 {city, viewMode, savedAt, meta} 序列化为可读 JSON 文件下载（.json）
+  //   导入：读取用户选择的 .json 文件 → 校验 → 恢复城市 + 镜头 + UI，并写入本地存档
+  // ---------------------------------------------------------------------
+  /** 生成存档对象（与 localStorage 存档同一结构），并带上文件格式标识与摘要元信息 */
+  exportSaveObject() {
+    const c = this.city;
+    const b = c.ownedBounds ? c.ownedBounds() : { x0: 0, y0: 0, x1: 0, y1: 0 };
+    return {
+      format: 'modelforge-city-save',
+      version: 3,
+      savedAt: new Date().toISOString(),
+      meta: {
+        cityName: this.ui && this.ui.cityName ? this.ui.cityName : '白模城市',
+        day: Math.floor(c.day || 0),
+        pop: Math.round(c.tot ? c.tot.pop : 0),
+        money: Math.round(c.money || 0),
+        owned: c.parcelsOwned || 0,
+        bounds: [b.x0, b.y0, b.x1, b.y1],
+        seed: c.seed,
+      },
+      city: c.toJSON(),
+      viewMode: this.viewMode,
+      camera: this._cameraState(),
+      cityName: this.ui && this.ui.cityName ? this.ui.cityName : null,
+    };
+  }
+
+  /** 把当前存档导出为 JSON 文件下载（返回文件名与字节数） */
+  exportSaveFile() {
+    try {
+      const obj = this.exportSaveObject();
+      const json = JSON.stringify(obj);
+      const blob = new Blob([json], { type: 'application/json' });
+      const name = this._saveFileName(obj);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = name;
+      a.style.display = 'none';
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(() => { a.remove(); URL.revokeObjectURL(url); }, 200);
+      this.ui && this.ui.toast('导出存档', `已下载 ${name}（${(json.length / 1024).toFixed(0)} KB，第 ${obj.meta.day} 天 · 人口 ${obj.meta.pop}）`, 'ok', 3200);
+      return { ok: true, name, bytes: json.length };
+    } catch (err) {
+      this.ui && this.ui.toast('导出失败', String(err && err.message || err), 'warn');
+      return { ok: false, error: String(err && err.message || err) };
+    }
+  }
+
+  /** 存档文件名：城市名-日期-天数.json（去掉非法字符） */
+  _saveFileName(obj) {
+    const nm = (obj.meta && obj.meta.cityName ? obj.meta.cityName : '白模城市').replace(/[\\/:*?"<>|\s]+/g, '_').slice(0, 20) || 'city';
+    const d = new Date();
+    const ymd = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
+    return `${nm}-${ymd}-d${obj.meta ? obj.meta.day : 0}.json`;
+  }
+
+  /** 校验读入的存档对象（容忍：带 city 字段的包装、裸 city 对象、旧版 v1/v2） */
+  validateSaveObject(data) {
+    if (!data || typeof data !== 'object') return { ok: false, reason: '文件内容不是有效的存档 JSON' };
+    const city = data.city && typeof data.city === 'object' ? data.city : data;
+    if (!city || typeof city !== 'object') return { ok: false, reason: '缺少城市数据' };
+    if (!city.zone && !city.road && !city.terrain) return { ok: false, reason: '不是城市存档（缺少 zone/road/terrain 数据）' };
+    if (city.zone && !Array.isArray(city.zone) && !ArrayBuffer.isView(city.zone)) return { ok: false, reason: '存档 zone 字段格式错误' };
+    return { ok: true, city, wrapper: data };
+  }
+
+  /** 从 JSON 文本导入存档（用于文件选择与拖放） */
+  importSaveText(text, opts = {}) {
+    let data;
+    try { data = JSON.parse(text); } catch { this.ui && this.ui.toast('导入失败', '文件不是合法 JSON，无法解析', 'warn', 2600); return { ok: false, reason: 'JSON 解析失败' }; }
+    const v = this.validateSaveObject(data);
+    if (!v.ok) { this.ui && this.ui.toast('导入失败', v.reason, 'warn', 2600); return { ok: false, reason: v.reason }; }
+    return this.applySaveObject(v.wrapper, opts);
+  }
+
+  /** 应用读入的存档对象（导入文件与本地读档共用）：恢复城市、视图、镜头、城市名，并写回本地存档 */
+  applySaveObject(data, opts = {}) {
+    try {
+      const city = data.city && typeof data.city === 'object' ? data.city : data;
+      this.city.loadJSON(city);
+      if (data.viewMode) this.setViewMode(data.viewMode);
+      // 城市名：导入文件里带了就恢复（写入 UI + localStorage）
+      const nm = data.cityName || (data.meta && data.meta.cityName);
+      if (nm && this.ui && this.ui.setCityName) this.ui.setCityName(nm, true);
+      // 镜头：优先恢复导出时的镜头状态，否则回到已购范围中心
+      if (data.camera && this._applyCameraState(data.camera)) { /* restored */ }
+      else if (this.focusOnOwned) this.focusOnOwned();
+      this._undo.length = 0; this._redo.length = 0;
+      this.world.rebuildAll();
+      this.ui.refreshAll();
+      this.ui.hideWelcome && this.ui.hideWelcome();
+      if (this.ui && this.ui.drawMinimap) this.ui.drawMinimap();
+      // 导入后写回本地存档，刷新页面也能继续
+      if (opts.persist !== false) {
+        try {
+          const blob = { city: this.city.toJSON(), viewMode: this.viewMode, savedAt: Date.now() };
+          if (this.ui && this.ui.cityName) blob.cityName = this.ui.cityName;
+          localStorage.setItem(SAVE_KEY, JSON.stringify(blob));
+        } catch { /* ignore */ }
+      }
+      const c = this.city;
+      if (this.ui) this.ui.toast('已导入存档', `${this.ui.cityName || '白模城市'} · 第 ${Math.floor(c.day)} 天 · 人口 ${Math.round(c.tot.pop)}`, 'ok', 2800);
+      return { ok: true };
+    } catch (err) {
+      this.ui && this.ui.toast('导入失败', '存档内容损坏：' + String(err && err.message || err), 'warn', 3000);
+      return { ok: false, reason: String(err && err.message || err) };
+    }
+  }
+
+  /** 记录当前镜头状态（目标点 / 方位角 / 极角 / 距离），用于导出后还原 */
+  _cameraState() {
+    try {
+      const t = this.controls.target, p = this.camera.position;
+      const dx = p.x - t.x, dy = p.y - t.y, dz = p.z - t.z;
+      const dist = Math.hypot(dx, dy, dz) || 1;
+      return { tx: t.x, ty: t.y, tz: t.z, dist, phi: Math.acos(Math.max(-1, Math.min(1, dy / dist))), az: Math.atan2(dx, dz) };
+    } catch { return null; }
+  }
+
+  /** 应用镜头状态（非法则返回 false，由调用方回退到已购范围中心） */
+  _applyCameraState(cam) {
+    if (!cam || !isFinite(cam.tx) || !isFinite(cam.dist)) return false;
+    const t = this.controls.target, p = this.camera.position;
+    t.set(cam.tx, cam.ty || 0, cam.tz);
+    const phi = Math.max(PITCH.min, Math.min(PITCH.max, cam.phi || 0.82));
+    const az = isFinite(cam.az) ? cam.az : 0.78;
+    const r = Math.max(this.controls.minDistance, Math.min(this.controls.maxDistance, cam.dist));
+    p.set(
+      t.x + Math.sin(az) * r * Math.sin(phi),
+      t.y + r * Math.cos(phi),
+      t.z + Math.cos(az) * r * Math.sin(phi)
+    );
+    this.controls.update();
+    this._qPitch = phi; this._qPitchTgt = phi;
+    return true;
+  }
+
+  newGame() {
+    const seed = (Date.now() ^ 0x5bd1e995) >>> 0;
+    const c = this.city;
+    c.reset(seed);
+    c.generateTerrain(seed);
+    c.money = 160000;
+    // 给一个小镇的“骨架道路”让玩家开局不空：一条从地图边界接入的进城干道（城市出入口）+ 起步路网
+    //   （像天际线开局自带的高速连接：没有这条连接，人口与外来车流都进不来）
+    const prev = c.freeMode; c.freeMode = true;
+    for (let x = 0; x <= 20; x++) c.setRoad(x, 8, 2);   // 进城干道：x=0 边界处形成城市连接口
+    for (let y = 8; y <= 34; y++) c.setRoad(10, y, 2);
+    for (let x = 10; x <= 26; x++) c.setRoad(x, 20, 1);
+    for (let x = 10; x <= 26; x++) c.setRoad(x, 28, 1);
+    for (let y = 20; y <= 28; y++) c.setRoad(18, y, 1);
+    c.freeMode = prev;
+    c.money = 160000; c.day = 0; c.history.length = 0; c.milestone = 0; c.month = c._newMonth();
+    c.dirty.graph = true; c.dirty.coverage = true; c._hasFlow = false;
+    c._rebuildGraph(); c._rebuildCoverage();
+    this._undo.length = 0; this._redo.length = 0;
+    this.world.rebuildAll();
+    this.ui.refreshAll();
+    this.ui.toast('新游戏', '已生成新地形与起步路网（西侧边界已接入城市连接口）；把路继续修到地图边缘可建立新的外部连接', 'ok', 3200);
+  }
+
+  loadPresetTown() {
+    this.city.reset(this.city.seed);
+    this.city.generateTerrain(this.city.seed);
+    applyPreset(this.city);
+    this._undo.length = 0; this._redo.length = 0;
+    this.world.rebuildAll();
+    this.ui.refreshAll();
+    this.ui.toast('示例小镇', '已载入预设计划，加速观察它如何成长', 'ok');
+  }
+}
+
+
+/** 模拟格 → 其中心所在的分区细格坐标（模拟格中心在 2×2 分区格的交界处，取左上分区格 zx=2x, zy=2y） */
+export function mapToZoneCellCenter(cell) {
+  const x = cell % GRID, y = (cell / GRID) | 0;
+  return { zx: x * ZSUB, zy: y * ZSUB };
+}
+
+
+/** 把极角夹在 PITCH 允许范围内（非法值回落到默认斜俯视 0.82） */
+function clampPolar(phi) {
+  if (!isFinite(phi)) return 0.82;
+  return Math.max(PITCH.min, Math.min(PITCH.max, phi));
+}
+// 说明：OrbitControls 在 update() 里也会用 min/maxPolarAngle 夹一次，二者保持一致（都用 PITCH.min/max）

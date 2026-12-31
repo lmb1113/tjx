@@ -1,0 +1,109 @@
+// 红绿灯相位控制器（纯函数；模拟层车辆与渲染层灯盘共用，保证“看到的灯色”与“车的行为”一致）
+// ---------------------------------------------------------------------
+// 四方向独立放行（更精细）：
+//   方向 = 车辆从哪一侧驶入路口：N 从北驶入（向南）、E 从东驶入（向西）、S 从南驶入（向北）、W 从西驶入（向东）
+//   相位循环：N 绿 → N 黄 → 全红 → E 绿 → E 黄 → 全红 → S 绿 → S 黄 → 全红 → W 绿 → W 黄 → 全红 → 回到 N 绿
+//   - 绿灯时长按该方向入口拥堵自适应（忙的方向绿灯更长）；黄灯固定；每次切换前有短暂全红清空
+//   - 不同路口有相位差（按格坐标错开），整城不会同时变灯
+//   - 只有该方向确有道路接入时才给灯（否则该方向 = 'off' 熄灭）
+import { GRID } from './constants.js';
+
+export const SIGNAL_TIMING = {
+  greenBase: 2.4,   // 单方向基准绿灯（秒）
+  greenMin: 1.2,
+  greenMax: 4.4,
+  yellow: 0.6,      // 黄灯
+  allRed: 0.28,     // 全红清空
+};
+
+/** 方向常量（与 roadMask 位一致：1=N 2=E 4=S 8=W） */
+export const SIG_DIRS = ['N', 'E', 'S', 'W'];
+export const SIG_BIT = { N: 1, E: 2, S: 4, W: 8 };
+/** 方向 → 该方向车辆在路网里的“驶入偏移”：从该方向驶入的车在路口格的前一格坐标偏移 */
+export const SIG_STEP = { N: [0, -1], E: [1, 0], S: [0, 1], W: [-1, 0] };
+
+function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
+
+/**
+ * 路口配时：返回 { mask, g:[N,E,S,W] 各自绿灯时长, y, r, T, order:[有路的方向] }
+ * 只对 mask 中确有道路接入的方向分配绿灯（路口至少要 3 个方向才有红绿灯）。
+ */
+export function signalPlan(city, cell) {
+  const mask = (city.roadMask ? city.roadMask[cell] : 0) | 0;
+  const con = city.congestion || null;
+  const y = SIGNAL_TIMING.yellow, r = SIGNAL_TIMING.allRed;
+  const g = [0, 0, 0, 0];
+  const order = [];
+  for (let k = 0; k < 4; k++) {
+    const d = SIG_DIRS[k];
+    if (!(mask & SIG_BIT[d])) continue;
+    // 该方向入口前一格的拥堵（越堵绿灯越长）
+    const [dx, dy] = SIG_STEP[d];
+    const x = cell % GRID, yy = (cell / GRID) | 0;
+    const nx = x + dx, ny = yy + dy;
+    let c = 0;
+    if (nx >= 0 && ny >= 0 && nx < GRID && ny < GRID && con) c = Math.min(1.6, con[ny * GRID + nx] || 0);
+    g[k] = clamp(SIGNAL_TIMING.greenBase * (0.78 + 0.55 * c), SIGNAL_TIMING.greenMin, SIGNAL_TIMING.greenMax);
+    order.push(k);
+  }
+  let T = 0;
+  for (const k of order) T += g[k] + y + r;
+  return { mask, g, y, r, T: T || 1, order };
+}
+
+/** 路口相位差（0..1 周期比例）：由格坐标决定，相邻路口错开 */
+export function signalOffsetFrac(cell) {
+  const x = cell % GRID, y = (cell / GRID) | 0;
+  return ((x * 7 + y * 13) % 11) / 11;
+}
+
+/**
+ * 某路口在时刻 t（秒）的完整状态：
+ *   { phase, remain, cyclePos, cycleLen, active:'N'|...|null, activeState:'green'|'yellow'|null|'allred',
+ *     states:{N,E,S,W}（'green'|'yellow'|'red'|'off'）, order }
+ */
+export function signalCycleAt(city, cell, t) {
+  const pl = signalPlan(city, cell);
+  const { g, y, r, T, order, mask } = pl;
+  const p0 = ((t + signalOffsetFrac(cell) * T) % T + T) % T;
+  const states = { N: 'off', E: 'off', S: 'off', W: 'off' };
+  for (const k of order) states[SIG_DIRS[k]] = 'red';
+  let acc = 0, active = null, activeState = 'allred', phase = 0, remain = 0;
+  // 未分配方向（无路）：保持 'off'
+  for (let q = 0; q < order.length; q++) {
+    const k = order[q];
+    const d = SIG_DIRS[k];
+    const segG = g[k], segY = y, segR = r;
+    if (p0 < acc + segG) { active = d; activeState = 'green'; states[d] = 'green'; phase = q * 3; remain = acc + segG - p0; break; }
+    if (p0 < acc + segG + segY) { active = d; activeState = 'yellow'; states[d] = 'yellow'; phase = q * 3 + 1; remain = acc + segG + segY - p0; break; }
+    if (p0 < acc + segG + segY + segR) { active = null; activeState = 'allred'; phase = q * 3 + 2; remain = acc + segG + segY + segR - p0; break; }
+    acc += segG + segY + segR;
+  }
+  if (remain === 0 && p0 >= acc) { // 浮点兜底：回到第一相位
+    const k = order[0];
+    if (k !== undefined) { active = SIG_DIRS[k]; activeState = 'green'; states[active] = 'green'; phase = 0; remain = Math.max(0.01, T - p0); }
+  }
+  return { phase, remain, cyclePos: p0, cycleLen: T, active, activeState, states, order, mask };
+}
+
+/** 某路口某方向在时刻 t 的灯色：'green' | 'yellow' | 'red' | 'off'（无灯 / 该方向无路） */
+export function signalStateAt(city, cell, t, dir) {
+  if (!city.signal || !city.signal[cell]) return 'off';
+  return signalCycleAt(city, cell, t).states[dir] || 'off';
+}
+
+/**
+ * 由车辆行进方向（格坐标增量 dx 向东、dz 向南）推导它“从哪一侧驶入路口”：
+ *   向南 → 从北驶入 N；向北 → S；向东 → W；向西 → E
+ */
+export function approachDirOf(dx, dz) {
+  if (Math.abs(dz) >= Math.abs(dx)) return dz >= 0 ? 'N' : 'S';
+  return dx >= 0 ? 'W' : 'E';
+}
+
+/** 相位中文名（UI 用） */
+export function phaseName(cy) {
+  if (!cy) return '';
+  if (cy.activeState === 'allred' || !cy.active) return '全红清空';
+  return cy.active + ' 方向' + (cy.activeState === 'green' ? '绿灯' : '黄灯');
+}

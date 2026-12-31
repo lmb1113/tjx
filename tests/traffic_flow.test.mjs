@@ -1,0 +1,306 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { City } from '../src/sim/City.js';
+import { applyPreset } from '../src/sim/preset.js';
+import { GRID, CELL, ROAD_DEF, VEHICLE_DEF, TRAFFIC_SIM } from '../src/sim/constants.js';
+import {
+  findRoadRoute, buildLanePath, sampleLanePath, connectCells, vehicleOnRoad,
+  TrafficSystem, buildVehicles, groundAt,
+} from '../src/sim/traffic.js';
+import { signalCycleAt } from '../src/sim/signals.js';
+import { computeTimeScale, camScale } from '../src/core/timeScale.js';
+
+const I = (x, y) => y * GRID + x;
+
+function town(days = 140, opts = {}) {
+  const c = new City(20261231);
+  c.generateTerrain(20261231);
+  applyPreset(c);
+  c.money = 5e6;
+  for (let i = 0; i < days; i++) c.tickDay(1);
+  if (opts.signals) {
+    let n = 0;
+    for (const i of c.ownedMapList) {
+      const x = i % GRID, y = (i / GRID) | 0;
+      if (c.road[i] && c.canSignalAt(x, y).ok && n < opts.signals) { c.setSignal(x, y, true); n++; }
+    }
+    c.dirty.graph = true;
+    c._rebuildGraph();
+  }
+  return c;
+}
+
+const adj = (a, b) => {
+  const ax = a % GRID, ay = (a / GRID) | 0, bx = b % GRID, by = (b / GRID) | 0;
+  return Math.abs(ax - bx) + Math.abs(ay - by) === 1;
+};
+
+test('车辆寻路：随机起终点全部找到 4 邻接道路路径，不跳格、不穿非道路格', () => {
+  const c = town(140);
+  const roads = c.ownedMapList.filter((i) => c.road[i] && c._comp[i] === 0);
+  assert.ok(roads.length > 100);
+  let seed = 987654321;
+  const rnd = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
+  let ok = 0, fail = 0;
+  for (let k = 0; k < 260; k++) {
+    const a = roads[Math.floor(rnd() * roads.length)], b = roads[Math.floor(rnd() * roads.length)];
+    const r = findRoadRoute(c, a, b);
+    if (!r) { fail++; continue; }
+    ok++;
+    assert.equal(r.cells[0], a, '路径应从起点出发');
+    assert.equal(r.cells[r.cells.length - 1], b, '路径应到达终点');
+    for (let q = 0; q + 1 < r.cells.length; q++) {
+      assert.ok(adj(r.cells[q], r.cells[q + 1]), `相邻格必须 4 邻接：${r.cells[q]} → ${r.cells[q + 1]}`);
+      assert.ok(c.road[r.cells[q + 1]] !== 0, '路径只能走道路格');
+      assert.ok(c.owned[c.parcelOfMap ? c.parcelOfMap(r.cells[q + 1] % GRID, (r.cells[q + 1] / GRID) | 0) : 0], '路径应在已拥有地块内');
+    }
+  }
+  assert.ok(fail === 0, `同连通分量内应全部可达（失败 ${fail}）`);
+  assert.ok(ok >= 250);
+  // 起点=终点
+  assert.deepEqual(findRoadRoute(c, roads[0], roads[0]).cells, [roads[0]]);
+  // 非道路格 → null
+  assert.equal(findRoadRoute(c, I(0, 0), roads[0]), null);
+});
+
+test('车道折线：靠右行驶、路口内贝塞尔平滑（切线连续）、沿地形/高架抬升', () => {
+  const c = town(140);
+  // 找一条直行 + 转弯的路径：从 (16,10) 干道向南到 (16,32) 再向西转
+  const r = findRoadRoute(c, I(16, 12), I(12, 32));
+  assert.ok(r && r.cells.length > 10);
+  const path = buildLanePath(c, r.cells, 'car');
+  assert.ok(path && path.len > 5);
+  // 弧长单调
+  for (let k = 1; k < path.pts.length; k++) assert.ok(path.pts[k].s > path.pts[k - 1].s);
+  // 所有 waypoint 都落在合法道路格上（cells[q.ci]）
+  for (const p of path.pts) {
+    assert.ok(p.ci >= 0 && p.ci < r.cells.length);
+    assert.equal(p.cell, r.cells[p.ci]);
+    assert.ok(c.road[p.cell] !== 0);
+  }
+  // 转向处切线连续：相邻 waypoint 朝向夹角很小（不出现 90° 硬折）
+  let maxTurn = 0;
+  for (let k = 1; k < path.pts.length; k++) {
+    const a = path.pts[k - 1], b = path.pts[k];
+    const dot = Math.max(-1, Math.min(1, a.dx * b.dx + a.dz * b.dz));
+    maxTurn = Math.max(maxTurn, Math.acos(dot));
+  }
+  assert.ok(maxTurn < Math.PI * 0.42, `车道折线朝向变化应平滑（最大 ${(maxTurn * 180 / Math.PI).toFixed(1)}°）`);
+  // 靠右行驶：直行段上，车辆位置位于行进方向右侧（横向偏移 > 0）
+  const straight = path.pts.find((p, k) => k > 0 && p.ci === path.pts[k - 1].ci);
+  if (straight) {
+    const cell = straight.cell, cx = (cell % GRID - GRID / 2 + 0.5) * CELL, cz = (((cell / GRID) | 0) - GRID / 2 + 0.5) * CELL;
+    const off = (straight.x - cx) * (-straight.dz) + (straight.z - cz) * straight.dx; // 右法线分量
+    assert.ok(off > 0.1, `应靠右行驶（右侧偏移 ${off.toFixed(2)}）`);
+  }
+  // 地形抬升：y 与地面高度一致（±0.05）
+  const p0 = path.pts[0];
+  const gx = p0.x / CELL + GRID / 2 - 0.5, gy = p0.z / CELL + GRID / 2 - 0.5;
+  assert.ok(Math.abs(p0.y - groundAt(c, gx, gy)) < 0.1, '地面高度应贴合地形');
+  // 断点连接：跳格的 cells 会被自动补齐（含真实道路路径）
+  const jump = [r.cells[0], r.cells[r.cells.length - 1]];
+  const fixed = connectCells(c, jump);
+  assert.ok(fixed.length >= 2);
+  for (let k = 0; k + 1 < fixed.length; k++) assert.ok(adj(fixed[k], fixed[k + 1]), '补齐后必须逐格相邻');
+});
+
+test('微仿真：车辆连续行驶（不瞬移）、不卡死、不越界；加减速度与转向角速度受限', () => {
+  const c = town(140, { signals: 4 });
+  const ts = new TrafficSystem(c);
+  ts.rebuild();
+  assert.ok(ts.list.length > 30, '应生成足够多的车辆');
+  // 连续记录
+  let prev = new Map();
+  let maxAcc = 0, maxDec = 0, maxStep = 0, maxTurn = 0, moving = 0, frames = 0;
+  const dt = 1 / 60;
+  for (let f = 0; f < 2400; f++) {
+    ts.step(dt, f * dt);
+    for (const v of ts.list) {
+      if (v.air || v.sea) continue;
+      const p = prev.get(v);
+      if (p) {
+        const dv = (v.v - p.v) / dt;
+        if (dv > maxAcc) maxAcc = dv;
+        if (dv < maxDec) maxDec = dv;
+        const ds = Math.hypot(v.x - p.x, v.z - p.z);
+        if (ds > maxStep) maxStep = ds;
+        let dy = Math.abs(v.yaw - p.yaw);
+        if (dy > Math.PI) dy = 2 * Math.PI - dy;
+        if (dy > maxTurn) maxTurn = dy;
+      }
+      prev.set(v, { v: v.v, x: v.x, z: v.z, yaw: v.yaw });
+      if (v.v > 0.05) moving++;
+      frames++;
+    }
+  }
+  const ratio = moving / frames;
+  assert.ok(ratio > 0.72, `大部分时间应在移动（实际 ${(ratio * 100).toFixed(1)}%）`);
+  assert.ok(maxAcc <= 3.2, `加速度应受限（最大 ${maxAcc.toFixed(2)} 格/s²）`);
+  assert.ok(maxDec >= -6.8, `减速度应受限（最大 ${maxDec.toFixed(2)} 格/s²）`);
+  assert.ok(maxStep <= 0.09 * CELL, `单帧位移不应跳变（最大 ${maxStep.toFixed(2)} 世界单位）`);
+  assert.ok(maxTurn <= Math.PI * 0.32, `单帧转向角应平滑（最大 ${(maxTurn * 180 / Math.PI).toFixed(1)}°）`);
+  // 所有车辆仍在道路上
+  let off = 0;
+  for (const v of ts.list) if (!vehicleOnRoad(c, v)) off++;
+  assert.equal(off, 0, '车辆必须沿道路网行驶');
+  // 车辆类型丰富（含服务车辆）
+  const kinds = new Set(ts.list.map((v) => v.kind));
+  for (const k of ['car', 'truck', 'bus']) assert.ok(kinds.has(k), `应包含 ${k}`);
+});
+
+test('车辆都有真实起点与终点（路径长度随机分布，长短都有）', () => {
+  const c = town(140);
+  const ts = new TrafficSystem(c);
+  ts.rebuild();
+  const lens = ts.list.filter((v) => !v.air && !v.sea).map((v) => v.path.len);
+  assert.ok(lens.length > 30);
+  const minL = Math.min(...lens), maxL = Math.max(...lens);
+  assert.ok(minL < 20, '应有短途行程（短于 20 格）');
+  assert.ok(maxL > 30, '应有长途行程（长于 30 格）');
+  // 不同车辆的起终点/路径不全一样
+  const sigs = new Set(ts.list.filter((v) => !v.service).map((v) => v.path.cells[0] + '>' + v.path.cells[v.path.cells.length - 1]));
+  assert.ok(sigs.size > 25, '应有多样的起终点组合');
+  // 每辆服务车都有任务停靠点（基地 → 服务点 → 基地）
+  const svc = ts.list.filter((v) => v.service);
+  assert.ok(svc.length >= 4, '应有服务车辆（垃圾/救护/消防/警车）');
+  for (const v of svc) {
+    assert.ok(v.works && v.works.length >= 2, '服务车应有服务点与回站终点：' + v.kind);
+    assert.ok(v.works[v.works.length - 1].s === v.path.len || Math.abs(v.works[v.works.length - 1].s - v.path.len) < 0.05, '最后一个停靠点应在终点(基地)');
+  }
+});
+
+test('特殊服务车辆：垃圾车沿路清理后回垃圾站；救护车/消防车/警车从基地到服务点再返回', () => {
+  const c = town(150);
+  const { list, stats } = buildVehicles(c);
+  // 垃圾站/回收中心存在时应有垃圾车
+  const hasTrash = c.facilities.some((f) => ['TRASH', 'RECYCLE'].includes(c.constructor && f ? '' : ''));
+  const trashFac = c.facilities.some((f) => { const d = f.type; return d === 3 || d === 11; });
+  assert.ok(trashFac, '预设小镇应有垃圾处理厂');
+  const g = list.filter((v) => v.role === 'garbage');
+  assert.ok(g.length >= 1, '应有垃圾清运车');
+  assert.ok(stats.garbage >= 1);
+  for (const v of g) {
+    assert.equal(v.kind, 'garbageTruck');
+    assert.ok(v.works.length >= 3, '垃圾车应沿路清理多个点并回站（停靠点 ≥ 3）');
+    // 路径应经过多个住宅/商业道路格（清理点），并最终回到垃圾站附近
+    const facs = c.facilities.filter((f) => f.type === 3 || f.type === 11);
+    assert.ok(facs.length > 0);
+    // 垃圾车路线应在垃圾站/回收中心附近 10 格内经过（基地出入口）
+    const nearBase = facs.some((f) => {
+      const def = (f.size || 2) + 8;
+      for (const cell of v.path.cells) {
+        const x = cell % GRID, y = (cell / GRID) | 0;
+        if (x >= f.x - def && x <= f.x + def && y >= f.y - def && y <= f.y + def) return true;
+      }
+      return false;
+    });
+    assert.ok(nearBase, '垃圾车路线应包含垃圾站/回收中心');
+  }
+  // 救护车 / 消防车 / 警车
+  const roles = new Set(list.filter((v) => v.service).map((v) => v.role));
+  assert.ok(roles.has('ambulance'), '应有救护车');
+  assert.ok(roles.has('fire'), '应有消防车');
+  assert.ok(roles.has('police'), '应有警车');
+  for (const v of list.filter((v) => v.service)) {
+    assert.ok(v.path.cells.length >= 2 && v.path.len > 1);
+    for (let k = 0; k + 1 < v.path.cells.length; k++) assert.ok(adj(v.path.cells[k], v.path.cells[k + 1]), '服务车路线必须沿道路相邻');
+  }
+});
+
+test('任务循环：服务车完成停靠 → 回站 → 自动派新任务（持续工作，不消失）', () => {
+  const c = town(140);
+  const ts = new TrafficSystem(c);
+  ts.rebuild();
+  const g = ts.list.find((v) => v.role === 'garbage');
+  assert.ok(g);
+  const paths0 = g.path.cells[0] + ':' + g.path.cells.length;
+  let worked = 0, dispatched = 0;
+  let lastPath = g.path;
+  const dt = 1 / 60;
+  for (let f = 0; f < 3600; f++) {
+    ts.step(dt, f * dt);
+    if (g.state === 'work') worked++;
+    if (g.path !== lastPath) { dispatched++; lastPath = g.path; }
+  }
+  assert.ok(worked > 30, '垃圾车应实际停靠作业（work 帧数 > 30）');
+  assert.ok(dispatched >= 1, '完成一趟后应自动派发新任务（路径被替换）');
+  assert.ok(g._vis !== false, '服务车不应被隐藏/消失');
+});
+
+test('红绿灯约束车辆：红灯停、绿灯行；黄灯按能否安全停车判断', () => {
+  const c = town(140);
+  // 在 (16,24) 装灯（干道十字口），并确保 (16,24) 在高亮区
+  assert.equal(c.setSignal(16, 24, true).ok, true);
+  c.dirty.graph = true;
+  c._rebuildGraph();
+  const r = findRoadRoute(c, I(16, 20), I(16, 28));
+  assert.ok(r && r.cells[0] === I(16, 20));
+  const path = buildLanePath(c, r.cells, 'car');
+  const enterS = path.pts.find((p) => p.cell === I(16, 24)).s;
+  const stopLine = enterS - TRAFFIC_SIM.stopLineBack;
+  const mk = (s0, v0) => ({
+    id: 0, kind: 'car', path, loop: false, vmax: 9, s: s0, v: v0, x: path.pts[0].x, z: path.pts[0].y, y: 0,
+    yaw: Math.atan2(path.pts[0].dx, path.pts[0].dz), role: 'test', service: false, track: false, air: false, sea: false,
+    works: null, _wi: 0, state: 'run', _workT: 0, _vis: true, _tint: 0.5, _seed: 0,
+  });
+  const run = (v, t0, secs) => {
+    const ts = new TrafficSystem(c);
+    ts.list = [v]; ts.built = true; ts.dirty = false; ts._netSig = ''; ts._netChanged(); ts._buckets = new Map(); ts.stats = {};
+    const dt = 1 / 30;
+    let t = t0;
+    for (let f = 0; f < Math.round(secs / dt); f++) { t += dt; ts.step(dt, t); }
+    return v;
+  };
+  // 找一个 N 方向（从北驶入）红灯还有较长时间的起点
+  let tRed = -1, tGreen = -1;
+  for (let tt = 0; tt < 30; tt += 0.05) {
+    const cy = signalCycleAt(c, I(16, 24), tt);
+    if (tRed < 0 && cy.states.N === 'red' && cy.remain > 1.8) tRed = tt;
+    if (tGreen < 0 && cy.states.N === 'green' && cy.remain > 1.6) tGreen = tt;
+    if (tRed >= 0 && tGreen >= 0) break;
+  }
+  assert.ok(tRed >= 0 && tGreen >= 0, '应能取到红灯/绿灯时段');
+  // 红灯：车辆停在停车线前（不过线）
+  const a = mk(stopLine - 1.5, 1.6);
+  run(a, tRed, 1.2);
+  assert.ok(a.s <= stopLine + 0.05, `红灯必须停在停车线前（s=${a.s.toFixed(2)} 应 ≤ ${stopLine.toFixed(2)}）`);
+  assert.ok(a.v < 0.2, '红灯停车应在停车线前停稳');
+  // 绿灯：顺利通过路口
+  const b = mk(stopLine - 1.5, 1.6);
+  run(b, tGreen, 4.0);
+  assert.ok(b.s > enterS + 0.6, '绿灯应通过路口');
+  // 等待整个周期：红灯期等待，转绿后通过
+  const d = mk(stopLine - 1.2, 1.6);
+  run(d, tRed, 12);
+  assert.ok(d.s > enterS + 0.5, '等完红灯后应在绿灯时通过路口');
+});
+
+test('时间倍率：暂停→0；1x→1；高速/远镜头有上限；近镜头 1x 顺滑', () => {
+  assert.equal(computeTimeScale({ paused: true, speed: 1, camDist: 140 }), 0);
+  assert.equal(computeTimeScale({ paused: false, speed: 0, camDist: 140 }), 0);
+  const t1 = computeTimeScale({ paused: false, speed: 1, camDist: 140 });
+  assert.ok(t1 >= 0.85 && t1 <= 1.05, '1x 近中景应接近 1');
+  const t8 = computeTimeScale({ paused: false, speed: 8, camDist: 800 });
+  assert.ok(t8 > t1 && t8 <= 3.2, '高速+远景适当加速且有上限');
+  assert.ok(camScale(60) < camScale(300));
+});
+
+test('持续车流：不是每天把车清空重建（模拟日推进不重置车辆，只有时段节律在增删个体）', () => {
+  const c = town(140);
+  const ts = new TrafficSystem(c);
+  ts.rebuild();
+  const ids0 = new Set(ts.list.map((v) => v.id));
+  const refs0 = new Map(ts.list.map((v) => [v.id, v]));
+  // 模拟日推进再走一段（约 1 小时游戏时间）：不触发重建，原有车辆大部分原样保留
+  for (let d = 0; d < 5; d++) c.tickDay(1);
+  let t = 0;
+  for (let f = 0; f < 600; f++) { ts.step(1 / 60, t); t += 1 / 60; }
+  assert.equal(ts.dirty, false, '模拟日推进不应重建车辆系统');
+  const still = ts.list.filter((v) => refs0.get(v.id) === v).length;
+  assert.ok(still >= Math.min(10, ids0.size * 0.5), `原有车辆应大部分延续（同一对象保留 ${still}/${ids0.size}）`);
+  assert.ok(ts.list.length > 15, '车流应保持有规模');
+  // 路网变化时才会重建（dirty）
+  ts.invalidate();
+  ts.step(1 / 60, t + 1);
+  assert.equal(ts.dirty, false);
+});
