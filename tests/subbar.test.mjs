@@ -53,8 +53,9 @@ test('细类面板（分区）：R/C/I + 取消分区 + 笔刷，颜色类与当
   // 取消分区高亮
   const dz = zoneSubHtml(appState({ tool: 'dezone' }));
   assert.ok(/class="sub-btn on"[^>]*data-tool="dezone"/.test(dz));
-  // R/C/I 的 key 与 ZONE_DEF 一致
-  for (const z of [Z_R, Z_C, Z_I]) assert.ok(html.includes(`>${ZONE_DEF[z].key}<`), `应有 ${ZONE_DEF[z].key} 图标`);
+  // R/C/I 的 key 用 SVG 徽标（aria-label 保留字母，便于无障碍与测试）
+  for (const z of [Z_R, Z_C, Z_I]) assert.ok(html.includes(`aria-label="${ZONE_DEF[z].key}"`), `应有 ${ZONE_DEF[z].key} 徽标`);
+  assert.ok((html.match(/<svg /g) || []).length >= 3, '分区徽标应为 SVG 图标');
 });
 
 test('细类面板（设施 / 公交）：20 种设施按 4 组齐全、5 种公交齐全，当前选择高亮', () => {

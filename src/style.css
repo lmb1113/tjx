@@ -74,7 +74,8 @@ button { font-family: inherit; color: inherit; cursor: pointer; border: none; ba
   z-index: 20;
 }
 .brand { display: flex; align-items: center; gap: 9px; padding-right: 10px; border-right: 1px solid var(--line); height: 34px; white-space: nowrap; }
-.brand .logo { width: 26px; height: 26px; border-radius: 7px; background: linear-gradient(140deg, #4f9dff, #2c6fd1); display: grid; place-items: center; font-weight: 800; font-size: 13px; color: #fff; letter-spacing: -0.5px; }
+.brand .logo { width: 26px; height: 26px; border-radius: 7px; background: linear-gradient(140deg, #4f9dff, #2c6fd1); display: grid; place-items: center; color: #fff; }
+.brand .logo .ic { width: 16px; height: 16px; }
 .brand-name { font-family: var(--font-display); font-weight: 700; font-size: 15px; letter-spacing: 0.4px; color: var(--text); cursor: text; padding: 3px 6px; margin: -3px -2px; border-radius: 6px; border: 1px solid transparent; outline: none; max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; user-select: none; transition: border-color .12s, background .12s; }
 .brand-name:hover { background: rgba(255,255,255,0.06); border-color: var(--line); }
 .brand-name.editing { background: rgba(47,125,225,0.14); border-color: #2f7de1; user-select: text; overflow: visible; text-overflow: clip; min-width: 110px; cursor: text; }
@@ -127,7 +128,9 @@ button { font-family: inherit; color: inherit; cursor: pointer; border: none; ba
 }
 #bottombar .cat:hover { background: rgba(255, 255, 255, 0.08); color: var(--text); }
 #bottombar .cat.on { background: rgba(79, 157, 255, 0.22); color: #fff; box-shadow: inset 0 0 0 1px rgba(79, 157, 255, 0.6); }
-#bottombar .cat .ci { width: 22px; height: 22px; border-radius: 6px; display: grid; place-items: center; font-size: 11px; font-weight: 800; background: rgba(255, 255, 255, 0.09); color: var(--text); }
+#bottombar .cat .ci { width: 24px; height: 24px; border-radius: 6px; display: grid; place-items: center; background: rgba(255, 255, 255, 0.07); color: var(--text); }
+#bottombar .cat .ci .ic { width: 16px; height: 16px; }
+#bottombar .cat.on .ci .ic { color: #06121f; }
 #bottombar .cat.on .ci { background: var(--accent); color: #06121f; }
 #bottombar .cat .ck { position: absolute; top: 3px; right: 5px; font-size: 8.5px; font-family: var(--font-mono); color: var(--dim); }
 
@@ -154,15 +157,18 @@ button { font-family: inherit; color: inherit; cursor: pointer; border: none; ba
 }
 #subbar .sub-btn:hover { background: rgba(255, 255, 255, 0.12); color: var(--text); }
 #subbar .sub-btn.on { background: rgba(79, 157, 255, 0.24); color: #fff; border-color: rgba(79, 157, 255, 0.62); }
-#subbar .sub-btn .zi { width: 14px; height: 14px; border-radius: 4px; display: grid; place-items: center; font-size: 8.5px; font-weight: 800; color: #0f2a10; }
+#subbar .sub-btn .zi { width: 18px; height: 18px; border-radius: 5px; display: grid; place-items: center; color: #0f2a10; }
+#subbar .sub-btn .zi .ic { width: 13px; height: 13px; }
 #subbar .sub-btn .zi.r { background: var(--r); } #subbar .sub-btn .zi.c { background: var(--c); color: #04162c; } #subbar .sub-btn .zi.i { background: var(--i); }
 /* 设施按钮：图标 + 名称 + 造价 */
 #subbar .sub-btn.fac { flex-direction: column; align-items: center; gap: 1px; padding: 5px 6px 4px; min-width: 56px; }
-#subbar .sub-btn.fac .fi { width: 18px; height: 18px; border-radius: 5px; display: grid; place-items: center; font-size: 10px; font-weight: 800; color: #fff; }
+#subbar .sub-btn.fac .fi { width: 22px; height: 22px; border-radius: 6px; display: grid; place-items: center; color: #fff; }
+#subbar .sub-btn.fac .fi .ic { width: 14px; height: 14px; }
 #subbar .sub-btn.fac .fnn { font-size: 10.5px; line-height: 1.15; }
 #subbar .sub-btn.fac .fc { font-size: 9px; color: var(--dim); font-family: var(--font-mono); font-weight: 500; }
 /* 公交按钮 */
-#subbar .sub-btn.tr .ti { width: 17px; height: 17px; border-radius: 5px; display: grid; place-items: center; font-size: 9.5px; font-weight: 800; color: #fff; }
+#subbar .sub-btn.tr .ti { width: 20px; height: 20px; border-radius: 5px; display: grid; place-items: center; color: #fff; }
+#subbar .sub-btn.tr .ti .ic { width: 13px; height: 13px; }
 /* 公交摘要行（复用 transit-info 的 ts-row） */
 #subbar .sub-only { border-top: 1px dashed var(--line); margin-top: 4px; padding-top: 6px; }
 #subbar .transit-info { display: flex; flex-wrap: wrap; gap: 4px 16px; padding-top: 0; border-top: none; margin-top: 0; }
@@ -314,7 +320,10 @@ input[type=range]::-moz-range-thumb { width: 13px; height: 13px; border: none; b
 .view-btn { display: flex; align-items: center; gap: 5px; padding: 4px 5px 4px 4px; border-radius: 7px; background: rgba(255, 255, 255, 0.05); border: 1px solid var(--line); color: var(--muted); font-size: 11px; font-weight: 600; min-width: 0; }
 .view-btn:hover { background: rgba(255, 255, 255, 0.12); color: var(--text); border-color: var(--line-2); }
 .view-btn.on { background: rgba(79, 157, 255, 0.2); color: #fff; border-color: rgba(79, 157, 255, 0.62); }
-.view-btn .vi { width: 17px; height: 17px; border-radius: 5px; display: grid; place-items: center; font-size: 10px; font-weight: 800; color: #fff; flex: 0 0 17px; }
+.view-btn .vi { width: 20px; height: 20px; border-radius: 6px; display: grid; place-items: center; color: #fff; flex: 0 0 20px; }
+.view-btn .vi .ic { width: 13px; height: 13px; }
+/* 数据视图按钮：彩色徽章底用深色图标保证对比度（深底视图用白图标） */
+.view-btn .vi { color: #0b1118; }
 .view-btn .vn { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #viewInfo { margin-top: 7px; border-top: 1px dashed var(--line); padding-top: 7px; }
 #viewLegend { font-size: 11px; color: var(--dim); line-height: 1.55; }
@@ -376,3 +385,11 @@ html.tool-demolish #bottombar button, html.tool-demolish #subbar button, html.to
 .clock-box .clk-bar { width: 34px; height: 4px; border-radius: 2px; background: rgba(255, 255, 255, 0.14); overflow: hidden; display: block; }
 .clock-box .clk-bar b { display: block; height: 100%; width: 0%; background: var(--good); transition: width 0.25s linear; }
 .clock-box .clk-bar.peak b { background: var(--warn); }
+
+
+/* 图标通用规则（src/ui/icons.js） */
+.ic { display: block; flex: 0 0 auto; pointer-events: none; }
+#btnPause .ic { width: 15px; height: 15px; }
+.icon-btn .ic { width: 16px; height: 16px; }
+#menuPop .mi-ic { display: grid; place-items: center; width: 16px; height: 16px; color: var(--muted); }
+#menuPop button:hover .mi-ic { color: var(--text); }

@@ -1,6 +1,7 @@
 // 底部「细类」面板：按当前大类（道路 / 分区 / 设施 / 公共交通）生成按钮 HTML
 // 纯函数（不依赖 DOM），便于测试与在 UIManager 里复用。
 import { FAC_DEF, FAC_GROUPS, ZONE_DEF, Z_R, Z_C, Z_I, ROAD_DEF, ROAD_ORDER, ZGRID, ZCELL, ZONE_DEPTH, PARCEL, PARCEL_COUNT, LAND, COV_UNIT } from '../sim/constants.js';
+import { iconSvg, TRANSIT_ICON } from './icons.js';
 
 function fmt(n) { return Math.round(n).toLocaleString('en-US'); }
 
@@ -66,7 +67,11 @@ export function roadSubHtml(app) {
 
 /** 分区大类：R/C/I + 取消分区 + 笔刷 */
 export function zoneSubHtml(app) {
-  const zc = (z, cls) => `<button class="sub-btn z${app.tool === 'zone' && app.zoneType === z ? ' on' : ''}" data-tool="zone" data-zone="${z}" title="规划为${esc(ZONE_DEF[z].name)}"><span class="zi ${cls}">${ZONE_DEF[z].key}</span>${esc(ZONE_DEF[z].name)}</button>`;
+  const zc = (z, cls) => {
+    const zd = ZONE_DEF[z];
+    const ic = z === Z_R ? 'zoneR' : z === Z_C ? 'zoneC' : 'zoneI';
+    return `<button class="sub-btn z${app.tool === 'zone' && app.zoneType === z ? ' on' : ''}" data-tool="zone" data-zone="${z}" title="规划为${esc(zd.name)}（${zd.key}）"><span class="zi ${cls}" aria-label="${esc(zd.key)}">${iconSvg(ic, 13)}</span>${esc(zd.name)}</button>`;
+  };
   return `
     <div class="sub-row">
       <span class="sub-label">分区</span>
@@ -93,7 +98,8 @@ export function facilitySubHtml(app) {
       const on = app.tool === 'facility' && app.facType === def.id;
       const unit = COV_UNIT[def.cov] || '人';
       const tip = `${def.name} · $${fmt(def.cost)} · 维护 $${def.upkeep}/天 · 覆盖半径 ${def.radius} 格${def.capacity ? ` · 容量 ${fmt(def.capacity)} ${unit}` : ''}\n${def.desc}`;
-      return `<button class="sub-btn fac${on ? ' on' : ''}" data-tool="facility" data-fac="${def.id}" title="${esc(tip)}"><span class="fi" style="background:${hex}">${esc(def.icon || def.name.slice(0, 1))}</span><span class="fnn">${esc(def.short || def.name)}</span><span class="fc">${fmt(def.cost)}</span></button>`;
+      const ico = iconSvg(def.key, 13);
+      return `<button class="sub-btn fac${on ? ' on' : ''}" data-tool="facility" data-fac="${def.id}" title="${esc(tip)}"><span class="fi" style="background:${hex}">${ico}</span><span class="fnn">${esc(def.short || def.name)}</span><span class="fc">${fmt(def.cost)}</span></button>`;
     }).join('');
     return `<div class="sub-row"><span class="sub-label">${esc(g.name)}</span>${btns}</div>`;
   }).join('');
@@ -107,7 +113,7 @@ export function transitSubHtml(app) {
     ['metro', '地铁轨', '#8b5cf6', '地铁轨道：站点之间连接，独立地下轨道不堵车'],
     ['rail', '铁路轨', '#64748b', '铁路轨道：火车站之间连接，火车沿轨道运行'],
     ['freight', '货运线', '#cbd5e1', '货运线：沿道路/设施的物流线，提升工业货物外运'],
-  ].map(([k, n, c, tip]) => `<button class="sub-btn tr${app.tool === 'transit' && app.transitKind === k ? ' on' : ''}" data-transit="${k}" title="${esc(tip)}"><span class="ti" style="background:${c}${k === 'freight' ? ';color:#1e293b' : ''}">${n.slice(0, 1)}</span>${n}</button>`).join('');
+  ].map(([k, n, c, tip]) => `<button class="sub-btn tr${app.tool === 'transit' && app.transitKind === k ? ' on' : ''}" data-transit="${k}" title="${esc(tip)}"><span class="ti" style="background:${c}${k === 'freight' ? ';color:#1e293b' : ''}">${iconSvg(TRANSIT_ICON[k] || 'bus', 13)}</span>${n}</button>`).join('');
   return `<div class="sub-row"><span class="sub-label">线路 / 轨道</span>${kinds}</div><div class="sub-row sub-only" id="transitInfo"></div>`;
 }
 

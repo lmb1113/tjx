@@ -11,6 +11,7 @@ import { subHtmlFor, catOf } from './subbar.js';
 import { cursorKeyFor, cursorCss } from './cursors.js';
 import { signalCycleAt, phaseName, SIG_DIRS } from '../sim/signals.js';
 import { fmtClock, phaseOf, trafficLevel } from '../sim/daytime.js';
+import { iconSvg, CAT_ICON, VIEW_ICON, TRANSIT_ICON, MENU_ICON } from './icons.js';
 import { utilText } from '../sim/units.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -51,7 +52,7 @@ export class UIManager {
     this.root.innerHTML = `
       <div id="topbar">
         <div class="brand">
-          <div class="logo">城</div>
+          <div class="logo">${iconSvg("logo", 16)}</div>
           <div class="brand-name" id="cityName" title="点击修改城市名">白模城市</div>
         </div>
         <div class="stat pop"><div class="k">人口</div><div class="v" id="stPop">0</div></div>
@@ -66,7 +67,7 @@ export class UIManager {
           <div class="bar r"><i id="dmR"></i></div><div class="bar c"><i id="dmC"></i></div><div class="bar i"><i id="dmI"></i></div>
         </div>
         <div class="speed-box">
-          <button id="btnPause" title="暂停 / 继续（空格）">❚❚</button>
+          <button id="btnPause" title="暂停 / 继续（空格）">${iconSvg("pause", 15)}</button>
           <button data-sp="1" title="正常速度（1x）">1x</button>
           <button data-sp="2" title="2x">2x</button>
           <button data-sp="3" title="4x">4x</button>
@@ -78,22 +79,22 @@ export class UIManager {
             <i class="clk-bar"><b id="clkFill"></b></i>
           </div>
         </div>
-        <button class="icon-btn" id="btnUndo" title="撤销（Ctrl+Z）">↶</button>
-        <button class="icon-btn" id="btnRedo" title="重做（Ctrl+Shift+Z）">↷</button>
-        <button class="icon-btn" id="btnSave" title="保存进度">💾</button>
-        <button class="icon-btn" id="btnMenu" title="菜单">☰</button>
+        <button class="icon-btn" id="btnUndo" title="撤销（Ctrl+Z）">${iconSvg("undo", 16)}</button>
+        <button class="icon-btn" id="btnRedo" title="重做（Ctrl+Shift+Z）">${iconSvg("redo", 16)}</button>
+        <button class="icon-btn" id="btnSave" title="保存进度">${iconSvg("save", 16)}</button>
+        <button class="icon-btn" id="btnMenu" title="菜单">${iconSvg("menu", 16)}</button>
       </div>
 
       <div id="bottombar">
         <div id="bottombar-inner">
-          <button class="cat" data-cat="inspect" title="查看信息（I）"><span class="ci">☝</span><span class="cn">查看</span><span class="ck">I</span></button>
-          <button class="cat" data-cat="road" title="交通与路网（B）"><span class="ci">路</span><span class="cn">交通</span><span class="ck">B</span></button>
-          <button class="cat" data-cat="zone" title="分区规划（住宅 / 商业 C / 工业 V）"><span class="ci">区</span><span class="cn">分区</span><span class="ck"></span></button>
-          <button class="cat" data-cat="facility" title="服务设施"><span class="ci">设</span><span class="cn">设施</span><span class="ck"></span></button>
-          <button class="cat" data-cat="transit" title="公共交通（4/5/6/7/8）"><span class="ci">公</span><span class="cn">公交</span><span class="ck">4-8</span></button>
-          <button class="cat" data-cat="land" title="购买地块 / 扩容地图"><span class="ci">地</span><span class="cn">地块</span><span class="ck"></span></button>
-          <button class="cat" data-cat="terrain" title="地形编辑：抬高 / 降低 / 整平"><span class="ci">山</span><span class="cn">地形</span><span class="ck"></span></button>
-          <button class="cat" data-cat="demolish" title="拆除（推土机）"><span class="ci">拆</span><span class="cn">拆除</span><span class="ck"></span></button>
+          <button class="cat" data-cat="inspect" title="查看信息（I）"><span class="ci">${iconSvg(CAT_ICON.inspect, 16)}</span><span class="cn">查看</span><span class="ck">I</span></button>
+          <button class="cat" data-cat="road" title="交通与路网（B）"><span class="ci">${iconSvg(CAT_ICON.road, 16)}</span><span class="cn">交通</span><span class="ck">B</span></button>
+          <button class="cat" data-cat="zone" title="分区规划（住宅 / 商业 C / 工业 V）"><span class="ci">${iconSvg(CAT_ICON.zone, 16)}</span><span class="cn">分区</span><span class="ck"></span></button>
+          <button class="cat" data-cat="facility" title="服务设施"><span class="ci">${iconSvg(CAT_ICON.facility, 16)}</span><span class="cn">设施</span><span class="ck"></span></button>
+          <button class="cat" data-cat="transit" title="公共交通（4/5/6/7/8）"><span class="ci">${iconSvg(CAT_ICON.transit, 16)}</span><span class="cn">公交</span><span class="ck">4-8</span></button>
+          <button class="cat" data-cat="land" title="购买地块 / 扩容地图"><span class="ci">${iconSvg(CAT_ICON.land, 16)}</span><span class="cn">地块</span><span class="ck"></span></button>
+          <button class="cat" data-cat="terrain" title="地形编辑：抬高 / 降低 / 整平"><span class="ci">${iconSvg(CAT_ICON.terrain, 16)}</span><span class="cn">地形</span><span class="ck"></span></button>
+          <button class="cat" data-cat="demolish" title="拆除（推土机）"><span class="ci">${iconSvg(CAT_ICON.demolish, 16)}</span><span class="cn">拆除</span><span class="ck"></span></button>
         </div>
       </div>
 
@@ -203,7 +204,7 @@ export class UIManager {
         b.className = 'view-btn';
         b.dataset.view = v.key;
         b.title = v.hint;
-        b.innerHTML = `<span class="vi" style="background:${v.color}">${v.icon}</span><span class="vn">${v.short || v.name}</span>`;
+        b.innerHTML = `<span class="vi" style="background:${v.color}">${iconSvg(VIEW_ICON[v.key] || "help", 13)}</span><span class="vn">${v.short || v.name}</span>`;
         row.appendChild(b);
       }
       wrap.appendChild(row);
@@ -377,15 +378,15 @@ export class UIManager {
   _openMenu() {
     const app = this.app;
     const items = [
-      ['读取本地存档', () => { if (!app.tryLoadSave()) this.toast('读取存档', '没有找到本地存档', 'info'); }],
-      ['保存到本地', () => app.saveToStorage()],
-      ['导出存档文件…', () => app.exportSaveFile()],
-      ['导入存档文件…', () => this._pickSaveFile()],
-      ['重新载入示例小镇', () => app.loadPresetTown()],
-      ['生成新地图（新游戏）', () => app.newGame()],
-      ['清除存档', () => { localStorage.removeItem('modelforge-city-save-v1'); this.toast('已清除', '本地存档已删除', 'info'); }],
-      ['显示帮助', () => { $('#welcome').classList.remove('hidden'); }],
-      ['界面字体 ▸', () => this._openFontMenu()],
+      ['读取本地存档', () => { if (!app.tryLoadSave()) this.toast('读取存档', '没有找到本地存档', 'info'); }, MENU_ICON.load],
+      ['保存到本地', () => app.saveToStorage(), MENU_ICON.save],
+      ['导出存档文件…', () => app.exportSaveFile(), MENU_ICON.exportFile],
+      ['导入存档文件…', () => this._pickSaveFile(), MENU_ICON.importFile],
+      ['重新载入示例小镇', () => app.loadPresetTown(), MENU_ICON.preset],
+      ['生成新地图（新游戏）', () => app.newGame(), MENU_ICON.newMap],
+      ['清除存档', () => { localStorage.removeItem('modelforge-city-save-v1'); this.toast('已清除', '本地存档已删除', 'info'); }, MENU_ICON.clear],
+      ['显示帮助', () => { $('#welcome').classList.remove('hidden'); }, MENU_ICON.help],
+      ['界面字体 ▸', () => this._openFontMenu(), MENU_ICON.font],
     ];
     // 简单下拉：用 toast 区域不可行，这里构建一个临时菜单
     let menu = $('#menuPop');
@@ -393,10 +394,10 @@ export class UIManager {
     menu = document.createElement('div');
     menu.id = 'menuPop';
     menu.style.cssText = 'position:absolute;top:64px;right:14px;z-index:50;background:rgba(24,30,39,0.98);border:1px solid rgba(255,255,255,0.14);border-radius:10px;padding:6px;box-shadow:0 16px 40px rgba(0,0,0,0.5);pointer-events:auto;min-width:190px;';
-    items.forEach(([label, fn]) => {
+    items.forEach(([label, fn, ic]) => {
       const b = document.createElement('button');
-      b.textContent = label;
-      b.style.cssText = 'display:block;width:100%;text-align:left;padding:8px 10px;border-radius:7px;font-size:12.5px;color:#dfe5ec;font-weight:600;';
+      b.innerHTML = `<span class="mi-ic">${iconSvg(ic || 'help', 15)}</span><span>${label}</span>`;
+      b.style.cssText = 'display:flex;align-items:center;gap:9px;width:100%;text-align:left;padding:8px 10px;border-radius:7px;font-size:12.5px;color:#dfe5ec;font-weight:600;';
       b.onmouseenter = () => (b.style.background = 'rgba(255,255,255,0.08)');
       b.onmouseleave = () => (b.style.background = 'transparent');
       b.onclick = () => { menu.remove(); fn(); };
@@ -657,7 +658,7 @@ export class UIManager {
     const c = this.app.city;
     this.root.querySelectorAll('[data-sp]').forEach((b) => b.classList.toggle('on', !c.paused && +b.dataset.sp === c.speed));
     $('#btnPause').classList.toggle('on', c.paused);
-    $('#btnPause').textContent = c.paused ? '▶' : '❚❚';
+    $('#btnPause').innerHTML = c.paused ? iconSvg('play', 15) : iconSvg('pause', 15);
   }
 
   cycleSpeed(dir) {
