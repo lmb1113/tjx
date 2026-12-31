@@ -152,21 +152,41 @@ export const ROAD_DEF = [
     color: 0xbdbdb8, css: '#6f7680',
     desc: '4 车道快速路（路宽 5.2 世界单位）：通行能力 360 次/天、限速 70 km/h，介于干道与高速之间；两侧不能规划/建房。',
   },
+  // ---- 轨道（与道路共用同一套路网编辑：拖拽 / 曲线 / 吸附 / 高架 / 撤销 / 存档）----
+  // track: 'metro' | 'rail' 表示这是轨道类型；不承载汽车（cap=0、不临街、不参与汽车路网与红绿灯）
+  {
+    id: 9, key: 'METRO', name: '地铁轨', short: '地轨', kind: 'track', track: 'metro',
+    lanes: 2, cost: 3200, upkeep: 7.0, cap: 0, speed: 64, time: 6 / 64,
+    width: 2.2, laneW: 1.1, maxFrontage: 0, zoning: false, h: 0.18,
+    color: 0x8f7fd4, css: '#8b5cf6',
+    desc: '地铁轨道（与修路同一套工具：可拖拽、曲线、对齐吸附、高架跨路）：独立路权、不堵车；用「交通 → 地铁线」串联地铁站设线，列车沿线路往返。',
+  },
+  {
+    id: 10, key: 'RAIL', name: '铁路轨', short: '铁轨', kind: 'track', track: 'rail',
+    lanes: 2, cost: 2600, upkeep: 6.0, cap: 0, speed: 54, time: 6 / 54,
+    width: 2.6, laneW: 1.3, maxFrontage: 0, zoning: false, h: 0.18,
+    color: 0x7c838f, css: '#64748b',
+    desc: '铁路轨道（与修路同一套工具）：用「交通 → 铁路线」串联火车站设线，火车沿线路往返；可修到 map 边界接驳外部铁路。',
+  },
 ];
+/** 该道路类型是否是轨道（地铁/铁路）：轨道不承载汽车、不临街、不参与汽车路网 */
+export function isTrackRoad(id) { return !!(ROAD_DEF[id] && ROAD_DEF[id].track); }
+/** 该道路类型对应的轨道类别：'metro' | 'rail' | null */
+export function trackKindOf(id) { const d = ROAD_DEF[id]; return d && d.track ? d.track : null; }
 
 // 道路等级序（数值越大等级越高）：用于路口取最宽等级、邻路加成、噪声强度等。
 // 下标 = road id：1 支路=2、2 干道=4、3 高速=7、4 小巷=1、5 林荫大道=5、6 次干道=3、7 步行街=2、8 快速路=6
-export const ROAD_RANK = [0, 2, 4, 7, 1, 5, 3, 2, 6];
+export const ROAD_RANK = [0, 2, 4, 7, 1, 5, 3, 2, 6, 1, 1];
 /** 道路的等级序（1..7）；未知 id 按 1 */
 export function roadRank(id) { return ROAD_RANK[id] || 1; }
 /** 所有可施工的道路类型 id（按显示顺序：生活街巷 → 集散 → 主干 → 快速） */
-export const ROAD_ORDER = [4, 1, 7, 6, 2, 5, 8, 3];
+export const ROAD_ORDER = [4, 1, 7, 6, 2, 5, 8, 3, 9, 10];
 
 /**
  * 路口转向半径（格）：车辆在路口内不再走 90° 折线，而是用二次贝塞尔平滑过渡。
  * 单位 = 格（= CELL 世界单位）。(道路 id → 转向半径)
  */
-export const ROAD_TURN = { 1: 0.62, 2: 0.72, 3: 0.78, 4: 0.48, 5: 0.74, 6: 0.68, 7: 0.5, 8: 0.74 };
+export const ROAD_TURN = { 1: 0.62, 2: 0.72, 3: 0.78, 4: 0.48, 5: 0.74, 6: 0.68, 7: 0.5, 8: 0.74, 9: 0.6, 10: 0.6 };
 
 // =====================================================================
 // 建筑：等级 1..5、地块形状（沿街宽 along × 进深 depth）、每级容量密度
@@ -481,6 +501,13 @@ export const LINE_TYPES = [
   { key: 'freight', name: '货运线', color: 0x9ca3af, hsl: '#cbd5e1', cost: 30, upkeep: 0.5, speed: 40, cap: 1600, headway: 20, desc: '依托货运站（卡车）或货运港口/机场（货轮/货机）的物流线，提升工业货物外运能力与收入。' },
 ];
 
+// 站点线路（天际线式）：地铁线 / 铁路线 / 公交线等。lineTypes 里补充 metro/rail，供线路/站点功能共用
+export const ROUTE_TYPES = [
+  { key: 'bus',   name: '公交线',   color: 0xe8590c, hsl: '#f08c00', track: false, station: '',            stopHint: '点击道路设站（沿路网连通）' },
+  { key: 'metro', name: '地铁线',   color: 0x8b5cf6, hsl: '#8b5cf6', track: true,  station: 'METRO_STATION', stopHint: '点击地铁站设站（需轨道连通）' },
+  { key: 'rail',  name: '铁路线',   color: 0x64748b, hsl: '#64748b', track: true,  station: 'TRAIN_STATION', stopHint: '点击火车站设站（需轨道连通）' },
+];
+
 // 交通工具（渲染用的外形与速度）
 export const VEHICLE_DEF = {
   // 小客车类
@@ -534,7 +561,12 @@ export const TRAFFIC_SIM = {
 
 // 轨道（地铁/火车）与航空/水运的参数
 export const TRANSIT = {
-  lineTypes: { bus: LINE_TYPES[0], taxi: LINE_TYPES[1], freight: LINE_TYPES[2] },
+  lineTypes: {
+    bus: LINE_TYPES[0], taxi: LINE_TYPES[1], freight: LINE_TYPES[2],
+    // 站点线路（地铁线/铁路线）：按线路长度计维护
+    metro: { key: 'metro', name: '地铁线', color: 0x8b5cf6, hsl: '#8b5cf6', cost: 0, upkeep: 1.8, speed: 64, cap: 2600, headway: 8, track: true, desc: '沿地铁轨串联地铁站的线路：列车按站序往返运行，独立路权不受拥堵影响。' },
+    rail:  { key: 'rail',  name: '铁路线', color: 0x64748b, hsl: '#64748b', cost: 0, upkeep: 1.2, speed: 54, cap: 3000, headway: 12, track: true, desc: '沿铁路轨串联火车站的线路：火车按站序往返运行，可接驳城际通勤与货运。' },
+  },
   metro:  { cost: 3200, upkeep: 7, speed: 64, cap: 2600, name: '地铁', color: 0x8b5cf6, stationCost: 18000, stationUpkeep: 160, stationCap: 5200 },
   rail:   { cost: 2600, upkeep: 6, speed: 54, cap: 3000, name: '铁路', color: 0x64748b, stationCost: 24000, stationUpkeep: 180, stationCap: 6000 },
   busShare: 0.42,   // 公交覆盖区居民改用公交的比例

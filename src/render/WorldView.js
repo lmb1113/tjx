@@ -7,6 +7,7 @@ import * as THREE from 'three';
 import {
   GRID, N, CELL, ZONE_DEF, ROAD_DEF, FAC_DEF, BLD_SHAPE, Z_R, Z_C, Z_I, R_NONE, ZGRID, ZN, ZCELL, ZSUB,
   PARCEL, PARCEL_GRID, PARCEL_COUNT, HOME, roadRank, facStat, facLvOf, FAC_MAX_LV,
+  isTrackRoad, trackKindOf,
 } from '../sim/constants.js';
 import { mulberry32, parcelRect, parcelOfMap, parcelPriceForRing } from '../sim/City.js';
 import { VIEW_BY_KEY } from '../sim/views.js';
@@ -561,6 +562,14 @@ export class WorldView {
     this.signalGroup = new THREE.Group();
     this.scene.add(this.signalGroup);
     this._signalObjs = [];
+
+    // ---- 轨道装饰（道床枕木 / 双轨）与站点线路 ----
+    this.trackGroup = new THREE.Group();
+    this.scene.add(this.trackGroup);
+    this._trackObjs = [];
+    this.routeGroup = new THREE.Group();
+    this.scene.add(this.routeGroup);
+    this._routeObjs = [];
   }
 
   _initBuildings() {
@@ -742,7 +751,9 @@ export class WorldView {
       const f = c.facilities[k];
       fs = (fs * 31 + f.type * 131 + f.x * 17 + f.y + ((f.lv | 0) || 1) * 997) | 0;
     }
-    return { roadSig: rs, bldSig: bs, facSig: fs, zoneSig: ls, terrSig: ts, connSig: c._connSig | 0 };
+    let rts = 0;
+    for (const r of c.routes || []) rts = (rts * 31 + r.id * 131 + r.cells.length * 17 + (r.stops ? r.stops.length * 37 : 0) + (r.type === 'metro' ? 3 : r.type === 'rail' ? 5 : 7)) | 0;
+    return { roadSig: rs, bldSig: bs, facSig: fs, zoneSig: ls, terrSig: ts, connSig: c._connSig | 0, routeSig: rts };
   }
 
   /** 申请下一帧重建地块底图（分区被涂抹/拆除后调用） */
@@ -768,6 +779,7 @@ export class WorldView {
     this._rebuildTerrain();
     this._signatures();
     this._lastRoadSig = '';
+    this._lastRouteSig = '';
     this._lastBldSig = '';
     this._lastFacSig = '';
     this._bldBase = {};
@@ -775,6 +787,8 @@ export class WorldView {
     this._grow.clear();
     this._rebuildBlocks();
     this._rebuildRoads();
+    this._rebuildTracks();
+    this._rebuildRoutes();
     this._applyRoadTint();
     this._recolorBlocks();
     this._rebuildBuildings();
@@ -913,9 +927,9 @@ export class WorldView {
       while (x <= ob.x1) {
         const i = y * GRID + x;
         const lv = road[i];
-        if (!lv || !(mask[i] & 2)) { x++; continue; }
+        if (!lv || isTrackRoad(lv) || !(mask[i] & 2)) { x++; continue; }
         let x2 = x;
-        while (x2 < GRID - 1 && (mask[y * GRID + x2] & 2) && road[y * GRID + x2 + 1] === lv) x2++;
+        while (x2 < GRID - 1 && !isTrackRoad(road[y * GRID + x2]) && (mask[y * GRID + x2] & 2) && road[y * GRID + x2 + 1] === lv && !isTrackRoad(road[y * GRID + x2 + 1])) x2++;
         const len = x2 - x + 1;
         if (len >= 2) {
           const id = hSegs.length;
@@ -932,9 +946,9 @@ export class WorldView {
       while (y <= ob.y1) {
         const i = y * GRID + x;
         const lv = road[i];
-        if (!lv || !(mask[i] & 4)) { y++; continue; }
+        if (!lv || isTrackRoad(lv) || !(mask[i] & 4)) { y++; continue; }
         let y2 = y;
-        while (y2 < GRID - 1 && (mask[(y2 + 1) * GRID + x] & 4) && road[(y2 + 1) * GRID + x] === lv) y2++;
+        while (y2 < GRID - 1 && !isTrackRoad(road[y2 * GRID + x]) && (mask[(y2 + 1) * GRID + x] & 4) && road[(y2 + 1) * GRID + x] === lv && !isTrackRoad(road[(y2 + 1) * GRID + x])) y2++;
         const len = y2 - y + 1;
         if (len >= 2) {
           const id = vSegs.length;
@@ -995,7 +1009,7 @@ export class WorldView {
         const i = ML[q];
         const x = i % GRID, y = (i / GRID) | 0;
         const t = c.road[i];
-        if (!t || c.roadStroke[i]) continue;
+        if (!t || c.roadStroke[i] || isTrackRoad(t)) continue; // 轨道单独渲染（道床+钢轨）
         const lvl = wide[i] || t;
         const def = ROAD_DEF[lvl];
         const px = wx(x), pz = wz(y);
@@ -1304,7 +1318,7 @@ export class WorldView {
     for (let q = 0; q < ML.length; q++) {
       const i = ML[q];
       const t = c.road[i];
-      if (!t || c.roadStroke[i]) continue;
+      if (!t || c.roadStroke[i] || isTrackRoad(t)) continue;
       const lvl = wide[i] || t;
       const col = this._roadColor(i, lvl);
       const m = c.roadMask[i];
@@ -1333,6 +1347,176 @@ export class WorldView {
    *   - 朝向 N（路在北）：正面朝 -z；S：绕 Y 旋转 π；W：正面朝 -x（旋转 π/2）；E：旋转 -π/2
    *   - 颜色：靠实例色做「分区色调 × 明度随机」，白模/专题视图下退为浅灰
    */
+  // =====================================================================
+  // 轨道（地铁/铁路，路网里的轨道格）与站点线路 的渲染
+  // =====================================================================
+  /**
+   * 轨道渲染：每个轨道格按连通方向铺「道床 + 两根钢轨 + 枕木」。
+   *   地铁轨：深紫灰道床 + 紫色轨条（地铁在地下/独立路权，颜色偏紫）
+   *   铁路轨：棕灰道床 + 深色钢轨 + 横向枕木 + 碎石感
+   */
+  _rebuildTracks() {
+    const c = this.city;
+    // 清理旧对象
+    for (const o of this._trackObjs || []) { this.trackGroup.remove(o); if (o.geometry) o.geometry.dispose(); if (o.material) o.material.dispose(); }
+    this._trackObjs = [];
+    const d = new THREE.Object3D();
+    const mats = this._trackMats || (this._trackMats = {
+      bedMetro: new THREE.MeshLambertMaterial({ color: 0x5b4e86 }),
+      bedRail: new THREE.MeshLambertMaterial({ color: 0x8a8378 }),
+      railMetro: new THREE.MeshLambertMaterial({ color: 0xb7a6f0 }),
+      railRail: new THREE.MeshLambertMaterial({ color: 0x3d4046 }),
+      tie: new THREE.MeshLambertMaterial({ color: 0x6b6055 }),
+    });
+    const ML = c.ownedMapList || [];
+    const boxCache = {};
+    const addBox = (w, h, dep, mat) => {
+      const key = w.toFixed(2) + '|' + h.toFixed(2) + '|' + dep.toFixed(2) + '|' + mat.uuid;
+      let mesh = boxCache[key];
+      if (!mesh) { mesh = new THREE.InstancedMesh(new THREE.BoxGeometry(w, h, dep), mat, Math.max(8, ML.length)); mesh.count = 0; mesh.frustumCulled = false; mesh.receiveShadow = true; this.trackGroup.add(mesh); this._trackObjs.push(mesh); boxCache[key] = mesh; }
+      return mesh;
+    };
+    for (let q = 0; q < ML.length; q++) {
+      const i = ML[q];
+      const t = c.road[i];
+      if (!t || !isTrackRoad(t)) continue;
+      const kind = trackKindOf(t);
+      const def = ROAD_DEF[t];
+      const x = i % GRID, y = (i / GRID) | 0;
+      const m = c.roadMask[i] || 0;
+      const px = wx(x), pz = wz(y);
+      const elev = c.roadElev ? (c.roadElev[i] | 0) : 0;
+      const gy = this.groundY(i) + elev * ELEV_H;
+      const W = def.width;
+      const bedMat = kind === 'metro' ? mats.bedMetro : mats.bedRail;
+      const railMat = kind === 'metro' ? mats.railMetro : mats.railRail;
+      const horizontal = (m & 2) || (m & 8) || !(m & 5);
+      const vertical = (m & 1) || (m & 4) || !(m & 10);
+      const segLen = CELL + 0.04;
+      // 道床（比路窄一点，略高于地面）
+      const bedH = 0.12;
+      if (horizontal) { const b = addBox(segLen, bedH, W * 0.92, bedMat); d.position.set(px, gy, pz); d.rotation.set(0, 0, 0); d.scale.set(1, 1, 1); d.updateMatrix(); if (b.count < b.instanceMatrix.count) b.setMatrixAt(b.count++, d.matrix); }
+      if (vertical) { const b = addBox(W * 0.92, bedH, segLen, bedMat); d.position.set(px, gy, pz); d.rotation.set(0, 0, 0); d.scale.set(1, 1, 1); d.updateMatrix(); if (b.count < b.instanceMatrix.count) b.setMatrixAt(b.count++, d.matrix); }
+      // 两股钢轨（间距 = W * 0.42）
+      const gauge = W * 0.24;
+      const railH = 0.1, railW = 0.12;
+      for (const side of [-1, 1]) {
+        if (horizontal) {
+          const b = addBox(segLen, railH, railW, railMat);
+          d.position.set(px, gy + bedH, pz + side * gauge); d.rotation.set(0, 0, 0); d.scale.set(1, 1, 1); d.updateMatrix();
+          if (b.count < b.instanceMatrix.count) b.setMatrixAt(b.count++, d.matrix);
+        }
+        if (vertical) {
+          const b = addBox(railW, railH, segLen, railMat);
+          d.position.set(px + side * gauge, gy + bedH, pz); d.rotation.set(0, 0, 0); d.scale.set(1, 1, 1); d.updateMatrix();
+          if (b.count < b.instanceMatrix.count) b.setMatrixAt(b.count++, d.matrix);
+        }
+      }
+      // 枕木（横向短条）
+      if (kind === 'rail' || kind === 'metro') {
+        const nTie = horizontal && !vertical ? 3 : (!horizontal && vertical ? 3 : 2);
+        for (let k = 0; k < nTie; k++) {
+          const off = (k - (nTie - 1) / 2) * (CELL / Math.max(2, nTie));
+          if (horizontal) {
+            const b = addBox(0.26, 0.06, W * 0.78, mats.tie);
+            d.position.set(px + off, gy + bedH + 0.01, pz); d.rotation.set(0, 0, 0); d.scale.set(1, 1, 1); d.updateMatrix();
+            if (b.count < b.instanceMatrix.count) b.setMatrixAt(b.count++, d.matrix);
+          } else if (vertical) {
+            const b = addBox(W * 0.78, 0.06, 0.26, mats.tie);
+            d.position.set(px, gy + bedH + 0.01, pz + off); d.rotation.set(0, 0, 0); d.scale.set(1, 1, 1); d.updateMatrix();
+            if (b.count < b.instanceMatrix.count) b.setMatrixAt(b.count++, d.matrix);
+          }
+        }
+      }
+    }
+    for (const mesh of this._trackObjs) { mesh.instanceMatrix.needsUpdate = true; mesh.visible = mesh.count > 0; mesh.computeBoundingSphere && mesh.computeBoundingSphere(); }
+  }
+
+  /**
+   * 站点线路渲染：沿线路经过的轨道/道路格画一条高亮的线路色带（地铁粉紫 / 铁路蓝 / 公交橙），
+   * 色带悬在路面上方、中间有白色虚线，站点位置放圆环 + 立柱标记，远看也能一眼认出线路走向。
+   */
+  _rebuildRoutes() {
+    const c = this.city;
+    if (!this.routeGroup) return;
+    for (const o of this._routeObjs || []) {
+      this.routeGroup.remove(o);
+      o.geometry && o.geometry.dispose && o.geometry.dispose();
+      o.material && o.material.dispose && o.material.dispose();
+    }
+    this._routeObjs = [];
+    if (!(c.routes || []).length) return;
+    const COL = { metro: 0xd946ef, rail: 0x3b82f6, bus: 0xf59f00 };
+    const geo = new THREE.BoxGeometry(1, 1, 1);
+    for (const r of c.routes) {
+      if (!r.cells || r.cells.length < 2) continue;
+      const col = new THREE.Color(COL[r.type] || 0x3b82f6);
+      // 每格放一小段色带：按相邻格方向决定横/竖，形成连续的线路带
+      const stripMat = new THREE.MeshBasicMaterial({ color: col, transparent: false, depthWrite: false });
+      stripMat.renderOrder = 11;
+      const strips = new THREE.InstancedMesh(geo, stripMat, r.cells.length);
+      strips.count = 0; strips.frustumCulled = false; strips.renderOrder = 11;
+      const d = new THREE.Object3D();
+      const setOf = new Set(r.cells.map(([x, y]) => y * GRID + x));
+      for (let k = 0; k < r.cells.length; k++) {
+        const [x, y] = r.cells[k];
+        const i = y * GRID + x;
+        const gy = this.groundY(i) + (c.roadElev ? (c.roadElev[i] | 0) : 0) * ELEV_H;
+        // 邻接方向：横向 / 竖向 / 拐角（横竖都放）
+        const hasH = setOf.has(i + 1) || setOf.has(i - 1);
+        const hasV = setOf.has(i + GRID) || setOf.has(i - GRID);
+        const H = 0.34, yBase = gy + 0.34;
+        const put = (w, dep) => {
+          if (strips.count >= r.cells.length) return;
+          d.position.set(wx(x), yBase, wz(y));
+          d.rotation.set(0, 0, 0);
+          d.scale.set(w, 0.1, dep);
+          d.updateMatrix();
+          strips.setMatrixAt(strips.count++, d.matrix);
+        };
+        if (hasH || !hasV) put(CELL + 0.06, 0.6);
+        if (hasV) put(0.6, CELL + 0.06);
+        // 拐角/独立格补一个中心小片，避免转弯处缺口
+        if (hasH && hasV) put(0.6, 0.6);
+      }
+      strips.instanceMatrix.needsUpdate = true;
+      this.routeGroup.add(strips);
+      this._routeObjs.push(strips);
+      // 中线白虚线：细白条，每格中点一段
+      const dashMat = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.9, depthWrite: false });
+      for (let k = 0; k < r.cells.length; k++) {
+        const [x, y] = r.cells[k];
+        const i = y * GRID + x;
+        const gy = this.groundY(i) + (c.roadElev ? (c.roadElev[i] | 0) : 0) * ELEV_H + 0.42;
+        const hasH = setOf.has(i + 1) || setOf.has(i - 1);
+        const m = new THREE.Mesh(geo, dashMat);
+        m.position.set(wx(x), gy, wz(y));
+        m.scale.set(hasH ? 1.6 : 0.14, 0.06, hasH ? 0.14 : 1.6);
+        m.renderOrder = 12;
+        this.routeGroup.add(m);
+        this._routeObjs.push(m);
+      }
+      // 站点圆环 + 立柱
+      for (const [sx, sy] of r.stops || []) {
+        const gy = this.groundY(sy * GRID + sx);
+        const ring = new THREE.Mesh(new THREE.RingGeometry(1.5, 2.2, 24), new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.95, side: THREE.DoubleSide, depthWrite: false }));
+        ring.rotation.x = -Math.PI / 2;
+        ring.position.set(wx(sx), gy + 0.5, wz(sy));
+        ring.renderOrder = 13;
+        this.routeGroup.add(ring);
+        this._routeObjs.push(ring);
+        const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.16, 3.4, 8), new THREE.MeshBasicMaterial({ color: col }));
+        pole.position.set(wx(sx), gy + 2.0, wz(sy));
+        this.routeGroup.add(pole);
+        this._routeObjs.push(pole);
+        const cap = new THREE.Mesh(new THREE.SphereGeometry(0.34, 10, 8), new THREE.MeshBasicMaterial({ color: col }));
+        cap.position.set(wx(sx), gy + 3.8, wz(sy));
+        this.routeGroup.add(cap);
+        this._routeObjs.push(cap);
+      }
+    }
+  }
+
   _rebuildBuildings() {
     const c = this.city;
     const d = new THREE.Object3D();
@@ -1993,6 +2177,28 @@ export class WorldView {
       this.hoverMesh.visible = false;
       const def = FAC_DEF[info.facType];
       if (def) this._updateFacGhost(def);
+    } else if (tool === 'route') {
+      // 站点线路工具：悬停时高亮可吸附的站点/轨道（绿 = 可设站，红 = 不可设）
+      const c = this.city;
+      const rt = (info && info.routeType) || 'metro';
+      const track = rt === 'metro' || rt === 'rail';
+      let ok = false;
+      if (track) {
+        const fi = c.facIdx ? c.facIdx[cell] : -1;
+        const fd = fi >= 0 ? FAC_DEF[c.facType[cell]] : null;
+        if (fd && ((rt === 'metro' && fd.cov === 'metro') || (rt === 'rail' && fd.cov === 'rail'))) ok = true;
+        else if (c.nearestTrackCell && c.nearestTrackCell(cell, rt, 3) >= 0) ok = true;
+      } else {
+        ok = !!(c.road[cell] && !isTrackRoad(c.road[cell]));
+      }
+      if (this.hoverMesh) {
+        this.hoverMesh.visible = true;
+        this.hoverMesh.material.color.setHex(ok ? 0x2ecc71 : 0xd23b3b);
+        this.hoverMesh.material.opacity = 0.42;
+        this.hoverMesh.scale.set(1.6, 1, 1.6);
+        this.hoverMesh.position.set(wx(x), this.groundY(cell) + 0.14, wz(y));
+      }
+      if (this.facGhost) this.facGhost.visible = false;
     } else if (tool === 'signal') {
       // 红绿灯工具：悬停路口时高亮该格（绿 = 点击关闭 / 蓝 = 点击开启 / 红 = 非路口不可设）
       const c = this.city;
@@ -2550,7 +2756,8 @@ export class WorldView {
         this._lastRoadSig = ''; this._lastBldSig = ''; this._lastFacSig = '';
       }
       if (sig.facSig !== this._lastFacSig) { this._lastFacSig = sig.facSig; this._rebuildFacilities(); this._syncFacRings(); }
-      if (sig.roadSig !== this._lastRoadSig) { this._lastRoadSig = sig.roadSig; this._rebuildRoads(true); this._rebuildSignals(); }
+      if (sig.roadSig !== this._lastRoadSig) { this._lastRoadSig = sig.roadSig; this._rebuildRoads(true); this._rebuildTracks(); this._rebuildSignals(); }
+      if (sig.routeSig !== this._lastRouteSig) { this._lastRouteSig = sig.routeSig; this._rebuildRoutes(); }
       if (sig.connSig !== this._lastConnSig) { this._lastConnSig = sig.connSig; this._rebuildConnections(); }
       if (sig.bldSig !== this._lastBldSig) { this._lastBldSig = sig.bldSig; this._rebuildBuildings(); this._applyViewTint(); }
       // 分区变化会改变地块底图：用 zone 签名判断（便宜，只扫已拥有分区格）

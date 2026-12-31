@@ -17,7 +17,7 @@
 // 4) 车辆生成（buildVehicles）：OD 通勤与货运、随机 NPC、特殊服务车辆（垃圾车沿路清运→回垃圾站/回收中心、
 //    救护车诊所/医院→病患、消防车消防站→火警点、警车巡逻）、公交/出租线路、轨道、航空、水运。
 import {
-  GRID, N, CELL, ROAD_DEF, ROAD_TURN, ELEV, VEHICLE_DEF, TRAFFIC_SIM, FAC_DEF, SPEEDS,
+  GRID, N, CELL, ROAD_DEF, ROAD_TURN, ELEV, VEHICLE_DEF, TRAFFIC_SIM, FAC_DEF, SPEEDS, isTrackRoad, trackKindOf,
 } from './constants.js';
 import { signalStateAt } from './signals.js';
 import { DAY, levelOf, commuteSplit, advanceClock } from './daytime.js';
@@ -123,7 +123,7 @@ export function buildLaneGraph(city) {
   const cells = [];
   for (let k = 0; k < ML.length; k++) {
     const i = ML[k];
-    if (road[i] && mask[i]) cells.push(i);
+    if (road[i] && mask[i] && !isTrackRoad(road[i])) cells.push(i); // 轨道不进入汽车车道图
   }
   // 节点有效性：incoming 方向 opp(d) 有路
   for (let k = 0; k < cells.length; k++) {
@@ -144,7 +144,7 @@ export function buildLaneGraph(city) {
         const nx = x + DX[dout], ny = y + DY[dout];
         if (nx < 0 || ny < 0 || nx >= GRID || ny >= GRID) continue;
         const j = ny * GRID + nx;
-        if (!road[j] || !mask[j]) continue;
+        if (!road[j] || !mask[j] || isTrackRoad(road[j])) continue;
         // 单行道：从 i 驶向 j 必须同时满足 i/j 的单行方向（否则禁止这条边）
         if (city.roadDir) {
           const bit = BIT[dout];
@@ -237,7 +237,7 @@ export function findRoadRoute(city, from, to, opts = {}) {
     const nx = fx + DX[dout], ny = fy + DY[dout];
     if (nx < 0 || ny < 0 || nx >= GRID || ny >= GRID) continue;
     const j = ny * GRID + nx;
-    if (!road[j] || !city.roadMask[j]) continue;
+    if (!road[j] || !city.roadMask[j] || isTrackRoad(road[j])) continue;
     if (city.roadDir) {
       const bit = BIT[dout];
       if ((city.roadDir[from] && city.roadDir[from] !== bit) || (city.roadDir[j] && city.roadDir[j] !== bit)) continue;
@@ -875,35 +875,30 @@ export function buildVehicles(city) {
   }
 
   // ------------------------------------------------------------------
-  // D) 火车 / 地铁（沿轨道循环）
+  // D) 火车 / 地铁：沿「站点线路」运行（routes: { type:'metro'|'rail', cells, stops }）
+  //    轨道本身就是路网里的格（ROAD_DEF 9/10），车道路径同样用 buildLanePath 生成
   // ------------------------------------------------------------------
-  const railStations = city.transitStops ? city.transitStops('rail').length : 0;
-  const metroStations = city.transitStops ? city.transitStops('metro').length : 0;
-  for (const t of city.tracks || []) {
-    if (!t.cells || t.cells.length < 2) continue;
+  for (const r of city.routes || []) {
+    if (!r.cells || r.cells.length < 2) continue;
+    const track = r.type === 'metro' || r.type === 'rail';
+    if (!track) continue;
     const cells = [];
-    for (const [x, y] of t.cells) {
+    for (const [x, y] of r.cells) {
       const i = y * GRID + x;
       if (!cells.length || cells[cells.length - 1] !== i) cells.push(i);
     }
     if (cells.length < 2) continue;
-    // 轨道线：首尾相邻则闭合成环，否则按“往返”闭环（去程 + 回程），保证循环时位置连续
-    {
-      const b0 = cells[0], b1 = cells[cells.length - 1];
-      const ring = Math.abs((b0 % GRID) - (b1 % GRID)) + Math.abs(((b0 / GRID) | 0) - ((b1 / GRID) | 0)) === 1;
-      if (ring) cells.push(b0);
-      else for (let k = cells.length - 2; k >= 0; k--) cells.push(cells[k]);
-    }
-    if (t.type === 'rail' && railStations > 0) {
-      const n = Math.min(3, Math.max(1, railStations));
-      for (let q = 0; q < n; q++) {
-        if (addVehicle('train', cells, { role: 'rail', loop: true, off: q / n, vmax: 9.0, track: true })) stats.rail++;
-      }
-    } else if (t.type === 'metro' && metroStations > 0) {
-      const n = Math.min(4, Math.max(1, metroStations));
-      for (let q = 0; q < n; q++) {
-        if (addVehicle('subway', cells, { role: 'metro', loop: true, off: q / n, vmax: 11.5, track: true })) stats.rail++;
-      }
+    // 首尾连通即环线；否则“去程 + 回程”闭环，保证循环位置连续
+    const b0 = cells[0], b1 = cells[cells.length - 1];
+    const isRing = Math.abs((b0 % GRID) - (b1 % GRID)) + Math.abs(((b0 / GRID) | 0) - ((b1 / GRID) | 0)) === 1;
+    if (isRing) cells.push(b0);
+    else for (let k = cells.length - 2; k >= 0; k--) cells.push(cells[k]);
+    const kind = r.type === 'metro' ? 'subway' : 'train';
+    const vmax = r.type === 'metro' ? 11.5 : 9.0;
+    const nStops = (r.stops || []).length;
+    const n = Math.min(4, Math.max(1, Math.round(Math.max(1, nStops - 1) * 0.8) + 1));
+    for (let q = 0; q < n; q++) {
+      if (addVehicle(kind, cells, { role: r.type === 'metro' ? 'metro' : 'rail', loop: true, off: q / n, vmax, track: true })) stats.rail++;
     }
   }
 
@@ -1012,7 +1007,8 @@ export class TrafficSystem {
     }
     for (let k = 0; k < c.facilities.length; k++) { const f = c.facilities[k]; s = (s * 31 + f.type * 131 + f.x * 17 + f.y + ((f.lv | 0) || 1) * 997) | 0; }
     for (const l of c.lines) s = (s * 31 + l.cells.length * 7 + (l.cells[0] ? l.cells[0][0] : 0)) | 0;
-    s = (s * 31 + (c.lines.length * 13 + c.tracks.length * 17)) | 0;
+    s = (s * 31 + (c.lines.length * 13 + (c.routes ? c.routes.length : 0) * 23 + c.tracks.length * 17)) | 0;
+    for (const r of c.routes || []) s = (s * 31 + r.cells.length * 11 + (r.stops ? r.stops.length * 71 : 0) + (r.type === 'metro' ? 3 : 5)) | 0;
     return s;
   }
 
@@ -1469,7 +1465,7 @@ export class TrafficSystem {
   /** 快速判断路网/设施/线路是否变了（用模拟层缓存的签名，避免每帧全量扫描） */
   _netChanged() {
     const c = this.city;
-    const s = (c._roadMetaSigVal || 0) + '|' + (c.facilities.length * 131 + c.lines.length * 17 + c.tracks.length * 7) + '|' + (c.lines.length ? c.lines[c.lines.length - 1].cells.length : 0) + '|' + (c.tracks.length ? c.tracks[c.tracks.length - 1].cells.length : 0);
+    const s = (c._roadMetaSigVal || 0) + '|' + (c.facilities.length * 131 + c.lines.length * 17 + c.tracks.length * 7 + (c.routes ? c.routes.length * 29 : 0)) + '|' + (c.lines.length ? c.lines[c.lines.length - 1].cells.length : 0) + '|' + (c.tracks.length ? c.tracks[c.tracks.length - 1].cells.length : 0) + '|' + (c.routes && c.routes.length ? c.routes[c.routes.length - 1].cells.length : 0);
     if (s !== this._netSig) { this._netSig = s; return true; }
     return false;
   }

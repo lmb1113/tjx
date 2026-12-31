@@ -1,6 +1,6 @@
 // 路网绘制工具：角度吸附、线段栅格化（4 连通阶梯）、费用预估、批量施工
 // 纯函数，不依赖 DOM / 渲染，便于单测。
-import { GRID, ROAD_DEF, ELEV, roadElevCost } from './constants.js';
+import { GRID, ROAD_DEF, ELEV, roadElevCost, isTrackRoad } from './constants.js';
 
 /** 角度吸附：把 (dx,dy) 吸附到 stepDeg 的整数倍方向，返回吸附后的单位向量与实际角度（度） */
 export function snapDirection(dx, dy, stepDeg) {
@@ -82,6 +82,8 @@ export const ROUTE_REASON = {
   UNOWNED: 'unowned',   // 未购买地块
   MONEY: 'money',       // 资金不足
   SHORT: 'short',       // 路线过短
+  TRACK: 'track',       // 该格已有轨道（轨道与道路不重叠）
+  ROAD: 'road',         // 该格已有道路（轨道不能压道路）
 };
 
 /** 原因码 → 中文提示 */
@@ -92,6 +94,8 @@ export function reasonText(reason) {
     unowned: '未购买地块',
     money: '资金不足',
     short: '路线过短',
+    track: '已有轨道（轨道与道路不重叠）',
+    road: '已有道路（轨道不能压道路）',
   }[reason] || '';
 }
 
@@ -102,6 +106,8 @@ export function routeErrorSummary(ev) {
   const c = ev.counts || {};
   if (c.water) parts.push(`${c.water} 格水域（需高架桥）`);
   if (c.facility) parts.push(`${c.facility} 格设施占用`);
+  if (c.track) parts.push(`${c.track} 格已有轨道`);
+  if (c.road) parts.push(`${c.road} 格已有道路`);
   if (c.unowned) parts.push(`${c.unowned} 格未购买地块`);
   if (ev.blocked && !parts.length) parts.push(`${ev.blocked} 格不可建`);
   if (c.money) parts.push('资金不足');
@@ -117,7 +123,7 @@ export function evaluateRoute(city, cells, type, opts = {}) {
   const elev = normElev(opts.elev);
   const segValid = [];
   const reasons = [];
-  const counts = { water: 0, facility: 0, unowned: 0, money: 0 };
+  const counts = { water: 0, facility: 0, unowned: 0, money: 0, track: 0, road: 0 };
   let cost = 0, add = 0, upgrade = 0, blocked = 0;
   for (const [x, y] of cells) {
     const i = y * GRID + x;
@@ -126,7 +132,11 @@ export function evaluateRoute(city, cells, type, opts = {}) {
     if (city.terrain[i] === 2 && !elev) { ok = false; why = ROUTE_REASON.WATER; }
     else if (city.facType[i] !== 0 && city.road[i] === 0) { ok = false; why = ROUTE_REASON.FACILITY; }
     else if (!owned) { ok = false; why = ROUTE_REASON.UNOWNED; }
-    if (!ok) { blocked++; counts[why]++; reasons.push(why); segValid.push(false); continue; }
+    else if (city.road[i] && isTrackRoad(city.road[i]) !== isTrackRoad(type)) {
+      // 轨道与普通道路不能重叠：轨道上修路 / 道路上铺轨 都被拒绝
+      ok = false; why = isTrackRoad(type) ? ROUTE_REASON.ROAD : ROUTE_REASON.TRACK;
+    }
+    if (!ok) { blocked++; counts[why] = (counts[why] || 0) + 1; reasons.push(why); segValid.push(false); continue; }
     {
       const cur = city.road[i];
       const curElev = city.roadElev ? (city.roadElev[i] | 0) : 0;

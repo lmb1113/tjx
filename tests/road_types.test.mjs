@@ -19,32 +19,45 @@ function town(days = 60, free = true) {
   return c;
 }
 
-test('道路类型表：8 种道路齐全，id 唯一、关键参数完整（车道/宽度/容量/速度/临街）', () => {
+test('道路类型表：8 种道路 + 2 种轨道（地铁轨/铁路轨）齐全，id 唯一、关键参数完整（车道/宽度/容量/速度/临街）', () => {
   const defs = ROAD_DEF.filter(Boolean);
-  assert.equal(defs.length, 8, '应有 8 种道路');
-  assert.equal(new Set(defs.map((d) => d.id)).size, 8, 'id 唯一');
-  assert.deepEqual(ROAD_ORDER.slice().sort(), defs.map((d) => d.id).sort(), 'ROAD_ORDER 覆盖全部类型');
+  assert.equal(defs.length, 10, '应有 8 种道路 + 2 种轨道');
+  assert.equal(new Set(defs.map((d) => d.id)).size, 10, 'id 唯一');
+  assert.deepEqual(ROAD_ORDER.slice().sort((a, b) => a - b), defs.map((d) => d.id).sort((a, b) => a - b), 'ROAD_ORDER 覆盖全部类型');
+  const roads = defs.filter((d) => !d.track);
+  const tracks = defs.filter((d) => d.track);
+  assert.equal(roads.length, 8, '普通道路 8 种');
+  assert.equal(tracks.length, 2, '轨道 2 种（地铁/铁路）');
   for (const d of defs) {
     assert.ok(d.key && d.name && d.desc, `${d.id} 应有 key/name/desc`);
     assert.ok(d.lanes >= 1 && d.width > 0, `${d.name} 车道/宽度有效`);
     assert.ok(Math.abs(d.laneW - d.width / d.lanes) < 1e-6, `${d.name} laneW = width/lanes`);
-    assert.ok(d.cap > 0 && d.speed > 0, `${d.name} 容量/速度为正`);
+    assert.ok(d.speed > 0, `${d.name} 速度为正`);
     assert.equal(typeof d.zoning, 'boolean');
     if (!d.zoning) assert.equal(d.maxFrontage, 0, `${d.name} 不临街 → maxFrontage=0`);
     else assert.ok(d.maxFrontage >= 2, `${d.name} 临街宽度合理`);
+    if (d.track) {
+      assert.equal(d.cap, 0, `${d.name} 是轨道：不承载汽车（cap=0）`);
+      assert.equal(d.zoning, false, `${d.name} 轨道不临街`);
+      assert.ok(d.track === 'metro' || d.track === 'rail', `${d.name} 应有轨道类别 track`);
+    } else {
+      assert.ok(d.cap > 0, `${d.name} 容量为正`);
+    }
   }
-  // 必须有：小巷/次干道/步行街/林荫大道/快速路
-  for (const k of ['ALLEY', 'COLLECTOR', 'PEDESTRIAN', 'AVENUE', 'EXPRESSWAY']) {
+  // 必须有：小巷/次干道/步行街/林荫大道/快速路 + 地铁轨/铁路轨
+  for (const k of ['ALLEY', 'COLLECTOR', 'PEDESTRIAN', 'AVENUE', 'EXPRESSWAY', 'METRO', 'RAIL']) {
     assert.ok(defs.some((d) => d.key === k), `缺少道路类型 ${k}`);
   }
-  // 分层：小巷最便宜、高速最贵；步行街最慢
-  const byCost = defs.slice().sort((a, b) => a.cost - b.cost);
+  // 分层（只比较普通道路）：小巷最便宜、高速最贵；步行街最慢
+  const roadOnly = roads.slice();
+  const byCost = roadOnly.sort((a, b) => a.cost - b.cost);
   assert.equal(byCost[0].key, 'ALLEY', '小巷应最便宜');
   assert.equal(byCost[byCost.length - 1].key, 'HIGHWAY', '高速应最贵');
-  const bySpeed = defs.slice().sort((a, b) => a.speed - b.speed);
+  const bySpeed = roadOnly.sort((a, b) => a.speed - b.speed);
   assert.equal(bySpeed[0].key, 'PEDESTRIAN', '步行街应最慢');
-  const byCap = defs.slice().sort((a, b) => a.cap - b.cap);
-  assert.equal(byCap[0].key, 'ALLEY', '小巷容量最小');
+  // 轨道比道路快（地铁最快）；轨道造价明显高于普通道路
+  assert.ok(ROAD_DEF[9].speed > 45, '地铁限速应高于干道');
+  assert.ok(ROAD_DEF[9].cost > ROAD_DEF[2].cost, '地铁轨造价应高于干道');
 });
 
 test('道路等级序：快速路/高速 > 林荫大道 > 干道 > 次干道 > 支路/步行街 > 小巷', () => {

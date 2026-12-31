@@ -5,7 +5,7 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import {
   GRID, N, CELL, DAYS_PER_SECOND, SPEEDS, ZONE_DEF, ROAD_DEF, FAC_DEF, FAC_BY_KEY, MILESTONES, Z_R, Z_C, Z_I,
   TRANSIT, LINE_TYPES, MAX_LV, LOT_SHAPES, ZGRID, ZN, ZCELL, ZSUB, ZONE_DEPTH, PARCEL_COUNT, HOME, PARCEL, PARCEL_GRID, ELEV,
-  facStat, facLvOf, FAC_MAX_LV, COV_UNIT,
+  facStat, facLvOf, FAC_MAX_LV, COV_UNIT, isTrackRoad,
 } from '../sim/constants.js';
 import { City, parcelOfMap, parcelRect, parcelPriceForRing } from '../sim/City.js';
 import { applyPreset } from '../sim/preset.js';
@@ -86,6 +86,9 @@ export class App {
     this.zoneType = Z_R;
     this.facType = 1;
     this.transitKind = 'bus';   // 交通建造工具：bus/taxi/freight 线路，metro/rail 轨道
+    this.routeType = 'metro';   // 站点线路类型：metro / rail / bus
+    this._routeStops = [];      // 正在绘制的站点线路站点列表
+    this._routePreview = null;
     this.dirSel = 0;            // 单行道工具当前选择的方向：0 双向 / 1 N / 2 E / 4 S / 8 W（与 roadMask 位一致）
     this.laneSel = 0;           // 车道工具当前选择的车道数：0 恢复默认 / 2 / 4 / 6
     this._nodeDrag = null;      // 节点编辑拖拽状态：{ cell, plan }
@@ -237,7 +240,9 @@ export class App {
       else if (k === '6') this.setTransitTool('metro');
       else if (k === '7') this.setTransitTool('rail');
       else if (k === '8') this.setTransitTool('freight');
-      else if (k === 'i' || k === 'escape') { if (this._drag) { this._cancelDrag(); } else this.setTool('inspect'); }
+      else if (k === 'i' || k === 'escape') { if (this.tool === 'route' && this._routeStops.length) { this._cancelRoute(); } else if (this._drag) { this._cancelDrag(); } else this.setTool('inspect'); }
+      else if (k === 'enter' && this.tool === 'route') { e.preventDefault(); this._finishRoute(); }
+      else if (k === 'backspace' && this.tool === 'route' && this._routeStops.length) { e.preventDefault(); this._routeStops.pop(); this._updateRoutePreview(); }
       else if (k === 'n' && !e.ctrlKey && !e.metaKey) { e.preventDefault(); this.cycleView(e.shiftKey ? -1 : 1); }
       else if (k === '0') this.setViewMode('none');
       else if (k === ' ') { e.preventDefault(); this.togglePause(); }
@@ -536,6 +541,7 @@ export class App {
     if (e.button === 0) {
       if (this.tool === 'inspect') { this._inspect(cell); return; }
       if (this.tool === 'land') { this._buyParcelAt(cell); return; }
+      if (this.tool === 'route') { this._onRouteClick(cell); return; }
       // 编辑类操作：先拍快照（用于撤销），再开始涂抹/拖拽
       this._drag = {
         startCell: cell, lastCell: cell, roadStart: cell, roadEnd: cell,
@@ -577,6 +583,7 @@ export class App {
       }
     } else if (e.button === 2) {
       if (this._drag) { this._cancelDrag(); return; }
+      if (this.tool === 'route' && this._routeStops.length) { this._cancelRoute(); return; }
       this.setTool('inspect'); // 右键取消当前工具
     } else if (e.button === 1) {
       this._inspect(cell);
@@ -655,10 +662,11 @@ export class App {
       }
       this.world.setHover(cell, this.tool, this._brushInfo(), this._zoneHover);
       if (cell >= 0 && this.tool === 'inspect' && !this._drag) this._inspect(cell, true);
-      if (cell >= 0 && this.tool === 'road' && !this._drag) {
+      if (cell >= 0 && (this.tool === 'road' || (this.tool === 'transit' && this._isTrackKind(this.transitKind))) && !this._drag) {
         // 悬停提示：从当前格出发，沿吸附角度方向的虚线导引（显示“从这里可以怎么走”）
         const w = this._pickWorld(e.clientX, e.clientY);
-        if (w) this.world.setRoadGuide(cell, w, this._snapStep(), this.roadType, this.city);
+        const gtype = this.tool === 'road' ? this.roadType : this._trackRoadId(this.transitKind);
+        if (w) this.world.setRoadGuide(cell, w, this._snapStep(), gtype, this.city);
         // 悬停起笔吸附点标记：靠近路网节点/曲线点时高亮（提示可接上去）
         const sr = this.roadSnapRadius || 0;
         const sn = (sr > 0 && w) ? snapToRoadNet(this.city, w.fx, w.fy, sr, {}) : { hit: false };
@@ -736,6 +744,10 @@ export class App {
       this._onNodeUp(e, d);
       return;
     }
+    if (d.tool === 'road' || (d.tool === 'transit' && this._isTrackKind(this.transitKind))) {
+      this._onRoadUp(e, d);
+      return;
+    }
     this._drag = null;
     if (d.tool === 'road') {
       const route = this._roadRoute;
@@ -787,6 +799,60 @@ export class App {
     this.ui.refreshAll();
   }
 
+  /** 修路（含轨道）松开：提交路线并落盘/撤销 */
+  _onRoadUp(e, d) {
+    const route = this._roadRoute;
+    this._drag = null;
+    const track = d.tool === 'transit';
+    const roadType = track ? this._trackRoadId(this.transitKind) : d.roadType;
+    // 起笔吸附点（靠近路口/端点/曲线点时，起笔就吸到那一点）
+    const sx0 = d.startSnap ? d.startSnap.x : (d.roadStart % GRID);
+    const sy0 = d.startSnap ? d.startSnap.y : ((d.roadStart / GRID) | 0);
+    const snapStart = !!(d.startSnap && d.startSnap.kind);
+    if (route && route.cells.length >= 2 && (d.moved || snapStart || Math.hypot(route.end[0] - sx0, route.end[1] - sy0) >= 0.9)) {
+      const res = commitRoute(this.city, route.cells, roadType, { elev: route.elev });
+      if (res.changed > 0) {
+        this._changed = true;
+        const pts = route.pts;
+        if (pts && pts.length >= 2) {
+          const cells = route.cells.filter(([x, y]) => this.city.road[y * GRID + x] === roadType);
+          if (cells.length > 0) this.city.addStroke(roadType, pts, cells);
+        }
+      }
+      if (res.failed > 0) {
+        const why = route.error || res.reason || '';
+        this.ui.toast('部分路段无法施工', `${res.failed} 格：${why || res.reason || '条件不允许'}${route.cost ? ` · 已花 $${route.cost.toLocaleString()}` : ''}`, 'warn', 2600);
+      }
+      if (route.affordable === false) this.ui.toast('资金不足', `需要 $${route.cost.toLocaleString()}，最多可铺部分路段`, 'warn');
+    } else {
+      // 单击：铺单格
+      const r = this.city.setRoad(Math.round(sx0), Math.round(sy0), roadType, { elev: this.roadElev });
+      if (r.ok) {
+        this._changed = true;
+        this.city.addStroke(roadType, [{ x: sx0, y: sy0 }, { x: sx0 + 0.001, y: sy0 }], [[Math.round(sx0), Math.round(sy0)]]);
+      } else if (r.reason) this.ui.toast('无法施工', `${r.reason}（${Math.round(sx0)}, ${Math.round(sy0)}）`, 'warn');
+    }
+    this.world.clearRoadPreview();
+    if (this.world.setNodeMarks) this.world.setNodeMarks([]);
+    this._roadRoute = null;
+    this._roadCacheKey = null;
+    this.roadCurve = 0;
+    this.ui.hideRoadReadout();
+    this._dragMoved = 0;
+    if (this._changed) {
+      this._pushUndo({ label: this._toolLabel(track ? 'transit' : 'road'), snap: d.preSnap });
+      this.city.markCoverageDirty();
+      this.city.dirty.graph = true;
+      if (track) this.city.dirty.transit = true;
+    }
+    this._changed = false;
+    this._lastPaintCell = -1;
+    this._lastTerrainCell = -1;
+    this.world.syncBlocks();
+    if (track) this.world.rebuildAll();
+    this.ui.refreshAll();
+  }
+
   // =====================================================================
   // 公共交通建造：线路（公交/出租/货运）与轨道（地铁/铁路）
   //   拖拽体验与修路一致：吸附角度 → 栅格化 → 实时预览 + 费用读数 → 松开提交，可撤销
@@ -799,10 +865,24 @@ export class App {
 
   _isTrackKind(kind) { return kind === 'metro' || kind === 'rail'; }
 
+  /** 轨道类别 → 路网里的道路类型 id（地铁轨 9 / 铁路轨 10） */
+  _trackRoadId(kind) { return kind === 'metro' ? 9 : kind === 'rail' ? 10 : 0; }
+
+  /** 当前交通工具对应的道路类型（轨道走修路工具，线路走线路拖拽） */
+  _transitRoadType() { return this._isTrackKind(this.transitKind) ? this._trackRoadId(this.transitKind) : 0; }
+
   /** 线路/轨道工具下的拖拽：从起点格到当前指针格（吸附角度），预览 + 费用读数 */
   _updateTransitDrag(cx, cy, startCell) {
     const d = this._drag;
     if (!d) return;
+    if (this._isTrackKind(this.transitKind)) {
+      // 轨道 = 路网的一种道路类型：完全复用修路拖拽（对齐/曲线/吸附/高架/预览/费用）
+      d.roadType = this._trackRoadId(this.transitKind);
+      d.tool = 'road';
+      this._updateRoadDrag(cx, cy, startCell);
+      d.tool = 'transit';
+      return;
+    }
     const w = this._pickWorld(cx, cy);
     if (!w) return;
     const sx = startCell % GRID, sy = (startCell / GRID) | 0;
@@ -840,6 +920,13 @@ export class App {
 
   /** 松开鼠标：提交线路或轨道 */
   _onTransitUp(e, d) {
+    if (this._isTrackKind(this.transitKind)) {
+      // 轨道：走修路的提交逻辑（d 是 drag，route 在 this._roadRoute）
+      d.tool = 'road';
+      d.roadType = this._trackRoadId(this.transitKind);
+      this._onRoadUp(e, d);
+      return;
+    }
     this._drag = null;
     const route = this._transitRoute;
     this._transitRoute = null;
@@ -875,11 +962,135 @@ export class App {
     this.setTool('transit');
   }
 
+  /** 设置站点线路工具（type: metro/rail/bus） */
+  setRouteTool(type) {
+    this.routeType = type || 'metro';
+    this._routeStops = [];
+    this._routePreview = null;
+    this.setTool('route');
+  }
+
+  /** 右键/取消：清空正在绘制的站点线路 */
+  _cancelRoute() {
+    this._routeStops = [];
+    this._routePreview = null;
+    this.world.clearRoadPreview();
+    this.ui.hideRoadReadout();
+    if (this.world.setNodeMarks) this.world.setNodeMarks([]);
+    this.ui.toast('站点线路', '已取消当前线路', 'info', 1200);
+    this.ui.refreshAll();
+  }
+
+  /** 站点线路：点击地图加站（地铁/铁路吸附到车站旁轨道，公交吸附到道路） */
+  _onRouteClick(cell) {
+    const c = this.city;
+    const x = cell % GRID, y = (cell / GRID) | 0;
+    const type = this.routeType;
+    const track = type === 'metro' || type === 'rail';
+    let stop = null;
+    if (track) {
+      // 优先取点到的站点设施；否则在点击格附近找最近轨道
+      const fi = c.facIdx[cell];
+      const fd = fi >= 0 ? FAC_DEF[c.facType[cell]] : null;
+      if (fd && ((type === 'metro' && fd.cov === 'metro') || (type === 'rail' && fd.cov === 'rail'))) {
+        stop = [Math.floor(c.facilities[fi].x + (fd.size - 1) / 2), Math.floor(c.facilities[fi].y + (fd.size - 1) / 2)];
+        // 若该站还没有轨道可吸附 → 仍以站点中心为站点，planRoute 会检查附近是否已有轨道
+      } else {
+        const near = c.nearestTrackCell(cell, type, 3);
+        if (near < 0) { this.ui.toast('站点线路', type === 'metro' ? '请点击地铁站（或在轨道附近点击）' : '请点击火车站（或在轨道附近点击）', 'warn', 2000); return; }
+        stop = [near % GRID, (near / GRID) | 0];
+      }
+    } else {
+      if (!c.road[cell] || isTrackRoad(c.road[cell])) { this.ui.toast('公交线', '公交站只能设在普通道路上', 'warn', 1800); return; }
+      stop = [x, y];
+    }
+    // 校验：地铁/铁路站点附近必须有轨道
+    if (track) {
+      const near = c.nearestTrackCell(stop[1] * GRID + stop[0], type, 6);
+      if (near < 0) { this.ui.toast('站点线路', `该站附近没有${type === 'metro' ? '地铁' : '铁路'}轨道，请先用轨道工具把轨道铺到站边`, 'warn', 2400); return; }
+    }
+    // 双击完成：与上一个站点相同（再次点击最后一站）→ 完成线路
+    const last = this._routeStops[this._routeStops.length - 1];
+    const now = performance.now ? performance.now() : Date.now();
+    if (last && last[0] === stop[0] && last[1] === stop[1] && this._routeLastT && now - this._routeLastT < 420) {
+      if (this._routeStops.length >= 2) this._finishRoute();
+      return;
+    }
+    this._routeLastT = now;
+    // 再次点击起点 → 闭合完成（站点数 >= 2）
+    const same = (a, b) => a[0] === b[0] && a[1] === b[1];
+    if (this._routeStops.length >= 2 && same(this._routeStops[0], stop)) {
+      this._finishRoute();
+      return;
+    }
+    if (this._routeStops.some((st) => same(st, stop))) { this.ui.toast('站点线路', '这个站点已经在线路里了', 'info', 1400); return; }
+    this._routeStops.push(stop);
+    this._updateRoutePreview();
+  }
+
+  /** 刷新正在绘制的站点线路预览（路径 + 站点标记 + 读数） */
+  _updateRoutePreview() {
+    const c = this.city;
+    const stops = this._routeStops;
+    const type = this.routeType;
+    if (stops.length < 2) {
+      this._routePreview = null;
+      this.world.clearRoadPreview();
+      this.ui.hideRoadReadout();
+      if (this.world.setNodeMarks) {
+        this.world.setNodeMarks(stops.map(([sx, sy]) => ({ x: sx, y: sy, color: 0x3ddc84, r: 1.25, dy: 0.4 })));
+      }
+      return;
+    }
+    const pl = c.planRoute(type, stops);
+    this._routePreview = pl;
+    if (this.world.setNodeMarks) {
+      this.world.setNodeMarks(stops.map(([sx, sy], k) => ({ x: sx, y: sy, color: k === 0 ? 0xffd166 : 0x3ddc84, r: 1.25, dy: 0.4 })));
+    }
+    const world = (gx, gy) => [(gx - GRID / 2 + 0.5) * CELL, (gy - GRID / 2 + 0.5) * CELL];
+    if (pl.ok && pl.cells.length >= 2) {
+      const previewW = pl.cells.map(([x, y]) => world(x, y));
+      const segValid = new Array(N).fill(true);
+      this.world.setRoadPreview({ previewW, segValid, deltaDeg: 0 }, type === 'metro' ? 9 : type === 'rail' ? 10 : 1, c);
+      const COL = { metro: '#8b5cf6', rail: '#64748b', bus: '#f08c00' };
+      const nm = { metro: '地铁线', rail: '铁路线', bus: '公交线' }[type];
+      this.ui.showRoadReadout(0, pl.len, { cost: 0, add: pl.len, upgrade: 0, blocked: 0, affordable: true }, 0, 0, true, 0, { routeMode: true, routeName: nm, routeColor: COL[type], stops: stops.length, cells: pl.cells.length, loop: pl.loop, error: pl.error || '' });
+    } else {
+      this.world.clearRoadPreview();
+      this.ui.showRoadReadout(0, 0, { cost: 0, add: 0, upgrade: 0, blocked: 1, affordable: true, error: pl.error || '线路无法连通' }, 0, 0, true, 0, { routeMode: true, stops: stops.length, cells: 0, error: pl.error || '线路无法连通' });
+    }
+  }
+
+  /** 完成并提交站点线路（需要 >= 2 站且路径连通） */
+  _finishRoute() {
+    const c = this.city;
+    const stops = this._routeStops;
+    if (stops.length < 2) { this.ui.toast('站点线路', '至少需要 2 个站点（再点站点设为终点）', 'warn', 1800); return; }
+    const preSnap = this._snapshot();
+    const r = c.addRoute(this.routeType, stops);
+    if (!r.ok) {
+      this.ui.toast('无法设线', r.reason || '线路无法连通', 'warn', 2600);
+      return;
+    }
+    this._routeStops = [];
+    this._routePreview = null;
+    this.world.clearRoadPreview();
+    this.ui.hideRoadReadout();
+    if (this.world.setNodeMarks) this.world.setNodeMarks([]);
+    this._pushUndo({ label: `站点线路 · ${({ metro: '地铁线', rail: '铁路线', bus: '公交线' }[this.routeType] || '线路')}`, snap: preSnap });
+    c.dirty.transit = true;
+    c._applyTransit && c._applyTransit();
+    this.world.rebuildAll();
+    this.ui.refreshAll();
+    this.ui.toast('站点线路已建成', `${({ metro: '地铁线', rail: '铁路线', bus: '公交线' }[this.routeType] || '线路')}：${stops.length} 站 · ${r.cells} 格`, 'ok', 2600);
+  }
+
   _toolLabel(tool) {
-    if (tool === 'road') return `道路 · ${ROAD_DEF[this.roadType].name}`;
+    if (tool === 'road') return `${isTrackRoad(this.roadType) ? '轨道' : '道路'} · ${ROAD_DEF[this.roadType].name}`;
     if (tool === 'zone') return `分区 · ${ZONE_DEF[this.zoneType].name}`;
     if (tool === 'facility') return `设施 · ${FAC_DEF[this.facType].name}`;
     if (tool === 'transit') return `交通 · ${this._transitName(this.transitKind)}`;
+    if (tool === 'route') return `站点线路 · ${({ metro: '地铁线', rail: '铁路线', bus: '公交线' }[this.routeType] || '线路')}`;
     if (tool === 'signal') return '红绿灯';
     if (tool === 'oneway') return '单行道';
     if (tool === 'laneedit') return '车道设置';
@@ -907,6 +1118,14 @@ export class App {
   // 工具
   // =====================================================================
   setTool(tool, opts = {}) {
+    if (tool !== 'route' && this.tool === 'route') {
+      // 离开站点线路工具：清掉未完成的站点
+      this._routeStops = [];
+      this._routePreview = null;
+      this.world.clearRoadPreview();
+      this.ui.hideRoadReadout();
+      if (this.world.setNodeMarks) this.world.setNodeMarks([]);
+    }
     this.tool = tool;
     if (opts.roadType) this.roadType = opts.roadType;
     if (opts.zoneType) this.zoneType = opts.zoneType;
@@ -937,7 +1156,11 @@ export class App {
       const kind = this.transitKind;
       const track = kind === 'metro' || kind === 'rail';
       const name = this._transitName(kind);
-      this.ui.toast(name, track ? '在地面上按住左键拖拽铺设轨道（地铁可穿建筑，铁路走空地）；连接对应站点后车辆自动运行' : '沿道路按住左键拖拽画线路；建好后巴士/出租车会在线路上循环运行', 'info', 3000);
+      this.ui.toast(name, track ? '轨道与修路同一套工具：按住左键拖拽铺设（可曲线/吸附/高架，地铁不占临街面、铁路走空地）' : '沿道路按住左键拖拽画线路；建好后巴士/出租车会在线路上循环运行', 'info', 3000);
+    }
+    if (this.tool === 'route') {
+      const nm = { metro: '地铁线', rail: '铁路线', bus: '公交线' }[this.routeType] || '线路';
+      this.ui.toast('站点线路 · ' + nm, '依次点击站点设线：地铁/铁路点站点设施（站边要有轨道且轨道连通），公交点道路；再点起点闭合、Enter 或双击完成，右键取消', 'info', 3600);
     }
     if (this.tool === 'nodeedit') {
       this.ui.toast('节点编辑', '在底部细类里点「节点编辑」工具后：拖动白色圆环标出的端点 / 路口 / 拐角，相连道路会自动重连（撤销 Ctrl+Z）', 'info', 3200);
@@ -982,7 +1205,7 @@ export class App {
   }
 
   _brushInfo() {
-    return { roadType: this.roadType, zoneType: this.zoneType, facType: this.facType, brush: this.brush, shift: this.shiftDown, snap: this.roadSnap, snapRadius: this.roadSnapRadius, align: this.roadAlign, lenSnap: this.roadLenSnap, transitKind: this.transitKind, isTransit: this.tool === 'transit', roadElev: this.roadElev, terrainMode: this.terrainMode, terrainRadius: this.terrainRadius, terrainStrength: this.terrainStrength, dirSel: this.dirSel, laneSel: this.laneSel };
+    return { roadType: this.roadType, zoneType: this.zoneType, facType: this.facType, brush: this.brush, shift: this.shiftDown, snap: this.roadSnap, snapRadius: this.roadSnapRadius, align: this.roadAlign, lenSnap: this.roadLenSnap, transitKind: this.transitKind, isTransit: this.tool === 'transit', routeType: this.routeType, roadElev: this.roadElev, terrainMode: this.terrainMode, terrainRadius: this.terrainRadius, terrainStrength: this.terrainStrength, dirSel: this.dirSel, laneSel: this.laneSel };
   }
 
   _paint(cell, zoneHit = null) {
@@ -1180,6 +1403,7 @@ export class App {
       fac: c.facilities.map((f) => [f.type, f.x, f.y, facLvOf(f)]),
       lines: c.lines.map((l) => ({ id: l.id, type: l.type, cells: l.cells.map((q) => [q[0], q[1]]) })),
       tracks: c.tracks.map((t) => ({ id: t.id, type: t.type, cells: t.cells.map((q) => [q[0], q[1]]) })),
+      routes: c.routes.map((r) => ({ id: r.id, type: r.type, stops: r.stops.map((q) => [q[0], q[1]]), cells: r.cells.map((q) => [q[0], q[1]]), loop: !!r.loop })),
       strokes: c.roadStrokes.map((st) => ({ t: st.t, p: st.p.map((q) => [q[0], q[1]]), c: st.cells.map((q) => [q[0], q[1]]) })),
       hgt: c.hgt.slice(), terrain: c.terrain.slice(),
       money: c.money,
@@ -1223,6 +1447,10 @@ export class App {
       c.tracks.push({ id: t.id, type: t.type, cells: t.cells, len: t.cells.length });
       const tt = t.type === 'metro' ? 1 : 2;
       for (const [x, y] of t.cells) c.trackType[y * GRID + x] = tt;
+    }
+    c.routes.length = 0;
+    for (const r of s.routes || []) {
+      c.routes.push({ id: r.id, type: r.type, stops: r.stops, cells: r.cells, len: r.cells.length, loop: !!r.loop, ridersToday: 0, built: true });
     }
     c.dirty.transit = true;
     if (typeof moneyDelta === 'number') c.money += moneyDelta;

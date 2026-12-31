@@ -261,6 +261,10 @@ export function cursorKeyFor(tool, opts = {}) {
     const k = 'transit_' + (opts.transitKind || 'bus');
     return C[k] ? k : 'transit_bus';
   }
+  if (tool === 'route') {
+    const k = 'transit_' + (opts.routeType || 'metro');
+    return C[k] ? k : 'transit_metro';
+  }
   return 'inspect';
 }
 

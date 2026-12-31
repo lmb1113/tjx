@@ -309,6 +309,20 @@ export class UIManager {
         app._toggleSignal(c0 % GRID, (c0 / GRID) | 0);
         return;
       }
+      if (btn.dataset.routeDel !== undefined) {
+        const id = +btn.dataset.routeDel;
+        const c = app.city;
+        const r = c.routes.find((q) => q.id === id);
+        if (!r) return;
+        const snap = app._snapshot();
+        c.removeRoute(id);
+        app._pushUndo({ label: `删除站点线路 #${id}`, snap });
+        c.dirty.transit = true;
+        app.world.rebuildAll();
+        app.ui.refreshAll();
+        app.ui.toast('站点线路已删除', `#${id}（${r.stops.length} 站）已删除 · 轨道保留`, 'ok', 2000);
+        return;
+      }
       if (btn.dataset.tool) {
         const tool = btn.dataset.tool;
         if (tool === 'road') app.setTool('road', { roadType: +btn.dataset.road });
@@ -371,6 +385,8 @@ export class UIManager {
         this.syncTool();
       } else if (btn.dataset.transit) {
         app.setTransitTool(btn.dataset.transit);
+      } else if (btn.dataset.route) {
+        app.setRouteTool(btn.dataset.route);
       } else if (btn.dataset.view) {
         app.setViewMode(btn.dataset.view);
       } else if (btn.id === 'btnPause') {
@@ -593,6 +609,7 @@ export class UIManager {
       else if (b.dataset.tool === 'facility') on = app.tool === 'facility' && +b.dataset.fac === app.facType;
       else if (b.dataset.tool) on = app.tool === b.dataset.tool;
       else if (b.dataset.transit) on = app.tool === 'transit' && app.transitKind === b.dataset.transit;
+      else if (b.dataset.route) on = app.tool === 'route' && (app.routeType || 'metro') === b.dataset.route;
       else if (b.dataset.brush) on = +b.dataset.brush === app.brush;
       else if (b.dataset.snap !== undefined) on = +b.dataset.snap === app.roadSnap;
       else if (b.dataset.curve !== undefined) on = (b.dataset.curve === '0') === !!app.roadStraightMode;
@@ -609,7 +626,7 @@ export class UIManager {
   /** 鼠标指针跟随当前工具：拆除=推土机 / 查看=放大镜 / 修路=路面板 / 分区=分区方块 / 设施=锤子 … */
   syncCursor(active = false) {
     const app = this.app;
-    const key = active && app.tool === 'demolish' ? 'demolishActive' : cursorKeyFor(app.tool, { zoneType: app.zoneType, transitKind: app.transitKind });
+    const key = active && app.tool === 'demolish' ? 'demolishActive' : cursorKeyFor(app.tool, { zoneType: app.zoneType, transitKind: app.transitKind, routeType: app.routeType });
     const cur = cursorCss(key);
     const el = document.getElementById('viewport');
     if (el) el.style.cursor = cur;
@@ -621,7 +638,7 @@ export class UIManager {
   /** 拖拽状态（按下/松开）影响推土机是否“开动” */
   setCursorActive(on) {
     const app = this.app;
-    const key = on && app.tool === 'demolish' ? 'demolishActive' : cursorKeyFor(app.tool, { zoneType: app.zoneType, transitKind: app.transitKind });
+    const key = on && app.tool === 'demolish' ? 'demolishActive' : cursorKeyFor(app.tool, { zoneType: app.zoneType, transitKind: app.transitKind, routeType: app.routeType });
     const el = document.getElementById('viewport');
     if (el) el.style.cursor = cursorCss(key);
   }
@@ -657,6 +674,9 @@ export class UIManager {
     });
     this.root.querySelectorAll('.tr-btn').forEach((b) => {
       b.classList.toggle('on', app.tool === 'transit' && b.dataset.transit === app.transitKind);
+    });
+    this.root.querySelectorAll('[data-route]').forEach((b) => {
+      b.classList.toggle('on', app.tool === 'route' && (app.routeType || 'metro') === b.dataset.route);
     });
     this.root.querySelectorAll('[data-brush]').forEach((b) => {
       b.classList.toggle('on', +b.dataset.brush === app.brush);
@@ -912,16 +932,19 @@ export class UIManager {
     const w = this.app.world;
     const vc = w._liveVehicleCount || 0;
     const share = Math.round((tr.transitShare || 0) * 100);
-    const lines = (c.lines || []).length, tracks = (c.tracks || []).length;
+    const lines = (c.lines || []).length;
+    const tracks = ((c.tracks || []).length) + ((c.routes || []).length);
     el.innerHTML = `
       <div class="ts-row"><span>公交分担</span><b>${share}%</b></div>
       <div class="ts-row"><span>公交 / 出租</span><b>${Math.round(tr.busRiders || 0)} / ${Math.round(tr.taxiRiders || 0)} 人次/天</b></div>
       <div class="ts-row"><span>地铁 / 铁路</span><b>${Math.round(tr.metroRiders || 0)} / ${Math.round(tr.railRiders || 0)} 人次/天</b></div>
       <div class="ts-row"><span>航班 / 货轮</span><b>${Math.round(tr.airTrips || 0)} / ${Math.round(tr.shipTrips || 0)} 班/天</b></div>
-      <div class="ts-row"><span>线路 / 轨道</span><b>${lines} / ${tracks} 条</b></div>
+      <div class="ts-row"><span>线路 / 站点线路</span><b>${lines} / ${(c.routes || []).length} 条</b></div>
+      <div class="ts-row"><span>路网轨道</span><b>地铁 ${c.trackCellCount ? c.trackCellCount('metro') : 0} 格 / 铁路 ${c.trackCellCount ? c.trackCellCount('rail') : 0} 格</b></div>
       <div class="ts-row"><span>路上车辆</span><b>${vc} 辆</b></div>
       <div class="ts-row"><span>当前时段</span><b>${fmtClock(c.hourNow ? c.hourNow() : 7)} · ${phaseOf(c.hourNow ? c.hourNow() : 7).name}</b></div>
-      <div class="ts-row"><span>车流强度</span><b>${Math.round(trafficLevel(c.hourNow ? c.hourNow() : 7) * 100)}%</b></div>`;
+      <div class="ts-row"><span>车流强度</span><b>${Math.round(trafficLevel(c.hourNow ? c.hourNow() : 7) * 100)}%</b></div>`
+      + ((c.routes || []).length ? `<div class="ts-row"><span>站点线路</span><b>${c.routes.map((r) => `${({ metro: '地铁', rail: '铁路', bus: '公交' }[r.type] || r.type)}#${r.id}(${r.stops.length}站${r.loop ? '·环' : ''})`).join(' ')}</b></div>` : '');
   }
 
   refreshRightLight() {
@@ -998,7 +1021,8 @@ export class UIManager {
     // 该模拟格内的建筑锚点（2×2 分区格中等级最高的）与分区细格统计
     const anchor = c._anchorInMap(cell);
     const lv = anchor >= 0 ? c.bldLvl[anchor] : 0;
-    let badge = '空地', color = '#6f7c8c', title = '未规划地块', rows = [], desc = '';
+    let routeAction = '';
+        let badge = '空地', color = '#6f7c8c', title = '未规划地块', rows = [], desc = '';
     if (ft !== 0) {
       const def = FAC_DEF[ft];
       const fobj = c.facilityAt ? c.facilityAt(cell) : null;
@@ -1025,9 +1049,37 @@ export class UIManager {
         const afford = c.freeMode || c.money >= st.upgradeCost;
         rows.push(['升级费用', `$${st.upgradeCost.toLocaleString('en-US')}（升至 ${lv + 1} 级${afford ? '' : ' · 资金不足'}）`]);
       }
+    } else if (rd !== 0 && ROAD_DEF[rd] && ROAD_DEF[rd].track) {
+      const def = ROAD_DEF[rd];
+      const isMetro = def.track === 'metro';
+      const elevLv = c.roadElev ? (c.roadElev[cell] | 0) : 0;
+      badge = elevLv ? `轨道 ${elevLv} 级` : (isMetro ? '地铁轨' : '铁路轨'); color = def.css; title = def.name;
+      desc = def.desc;
+      rows.push(['轨道类型', isMetro ? '地铁轨（独立路权、不堵车）' : '铁路轨（城际/货运）']);
+      rows.push(['路宽 / 限速', `路宽 ${def.width.toFixed(1)} 单位 · 限速 ${def.speed} km/h`]);
+      rows.push(['临街许可', '不临街（两侧不规划/不长楼）']);
+      rows.push(['运行', isMetro ? '在「交通 → 地铁线」里串联地铁站设线，列车沿线路往返' : '在「交通 → 铁路线」里串联火车站设线，火车沿线路往返']);
+      // 该格所属线路
+      const nearRoutes = (c.routes || []).filter((r) => r.cells.some(([x, y]) => y * GRID + x === cell));
+      if (nearRoutes.length) rows.push(['所属线路', nearRoutes.map((r) => `#${r.id} ${({ metro: '地铁线', rail: '铁路线', bus: '公交线' }[r.type] || r.type)}（${r.stops.length} 站 · ${r.len} 格${r.loop ? ' · 环线' : ''}）`).join('、')]);
+      else rows.push(['所属线路', '尚未设线（在「交通 → 站点线路」里串联站点）']);
+      if (elevLv) rows.push(['结构', `高架 ${elevLv} 级 · 桥面 +${elevLv * 3} 单位`]);
+      // 线路删除按钮（该格属于某条站点线路时）
+      if (nearRoutes.length) {
+        routeAction = `<div class="fac-act"><button class="btn-mini" id="btnRouteDel" data-route-del="${nearRoutes[0].id}" title="删除这条站点线路（列车/火车随之取消；轨道保留）">删除线路 #${nearRoutes[0].id}</button><span class="fac-hint">${({ metro: '地铁线', rail: '铁路线', bus: '公交线' }[nearRoutes[0].type] || '')} · ${nearRoutes[0].stops.length} 站</span></div>`;
+      }
     } else if (rd !== 0) {
       const def = ROAD_DEF[rd];
       const elevLv = c.roadElev ? (c.roadElev[cell] | 0) : 0;
+      // 该格所属站点线路（公交/地铁/铁路线）
+      {
+        const rr = (c.routes || []).filter((r) => r.cells.some(([x, y]) => y * GRID + x === cell));
+        if (rr.length) {
+          const r0 = rr[0];
+          rows.push(['站点线路', rr.map((q) => `#${q.id} ${({ metro: '地铁线', rail: '铁路线', bus: '公交线' }[q.type] || q.type)}（${q.stops.length} 站 · ${q.len} 格）`).join('、')]);
+          routeAction = `<div class="fac-act"><button class="btn-mini" id="btnRouteDel" data-route-del="${r0.id}" title="删除这条站点线路（车辆随之取消）">删除线路 #${r0.id}</button><span class="fac-hint">${({ metro: '地铁线', rail: '铁路线', bus: '公交线' }[r0.type] || '')}</span></div>`;
+        }
+      }
       const onElev = elevLv > 0;
       badge = onElev ? `高架 ${elevLv} 级` : '道路'; color = onElev ? '#6b7280' : def.css; title = onElev ? (def.name + ` · 高架 ${elevLv} 级`) : def.name;
       desc = onElev ? `高架桥面（${elevLv} 级，高出地面 ${elevLv * 3} 单位）：可跨越水面与地面道路，造价与维护更高，容量与速度同等级道路。` : def.desc;
@@ -1126,7 +1178,8 @@ export class UIManager {
     } else {
       rows.push(['地形', c.terrain[cell] === 2 ? '水域' : c.terrain[cell] === 1 ? '丘陵' : '平原']);
       const rb = c._adjRoadBonusMap(cell);
-      rows.push(['邻路', rb === 0 ? '不邻路（不可规划/生长）' : '邻接 ' + ROAD_DEF[rb].name + `（${ROAD_DEF[rb].lanes} 车道）`]);
+      const rbd = rb === 0 ? null : ROAD_DEF[rb];
+      rows.push(['邻路', rb === 0 ? '不邻路（不可规划/生长）' : (rbd && rbd.track ? `邻接 ${rbd.name}（轨道不临街）` : '邻接 ' + rbd.name + `（${rbd.lanes} 车道）`)]);
       rows.push(['分区细格', `${ZGRID}×${ZGRID} 格（每格 ${ZCELL} 世界单位，每模拟格 2×2）`]);
       desc = '空地。分区需贴着支路/干道两侧（纵深最多 ' + ZONE_DEPTH + ' 个分区格）；建筑只能从临街第一排分区格生长。';
     }
@@ -1155,6 +1208,7 @@ export class UIManager {
       <div class="ih"><span class="badge" style="background:${color};color:#0b1118">${badge}</span><span class="title">${title}</span><span class="coords">(${x}, ${y})</span></div>
       ${rows.map(([k, v]) => `<div class="irow"><span>${k}</span><span>${v}</span></div>`).join('')}
       ${sigAction}
+      ${routeAction}
       ${facActions}
       <div class="idesc">${desc}</div>`;
     box.classList.add('show');
@@ -1172,6 +1226,21 @@ export class UIManager {
     const reasonTxt = ev.error || (ev.counts ? [ev.counts.water ? `${ev.counts.water} 格水域（需高架桥）` : '', ev.counts.facility ? `${ev.counts.facility} 格设施占用` : '', ev.counts.unowned ? `${ev.counts.unowned} 格未购买地块` : ''].filter(Boolean).join(' · ') : '');
     const blocked = (ev.blocked > 0 || reasonTxt) ? ` · <span class="bad">${reasonTxt || (ev.blocked + ' 格不可建')}</span>` : '';
     const app = this.app;
+    if (opts && opts.routeMode) {
+      const nm = opts.routeName || '站点线路';
+      const col = opts.routeColor || '#3b82f6';
+      const stopsN = opts.stops || 0, cellsN = opts.cells || 0;
+      const err = opts.error ? `<div class="rr-line bad">不可设线：${opts.error}</div>` : '';
+      el.innerHTML = `
+        <div class="rr-angle"><b style="color:${col}">${nm}</b><span>◉</span><em>站点线路</em></div>
+        <div class="rr-line">已选站点 <b>${stopsN}</b> 个${cellsN ? ` · 连通 <b>${cellsN}</b> 格 (${(cellsN * 0.08).toFixed(2)} km)` : ''}${opts.loop ? ' · 环线' : ''}</div>
+        <div class="rr-line">点击站点继续加站 · 再点起点闭合 · Enter 完成 · 右键取消</div>
+        ${err}`;
+      el.style.left = Math.min(window.innerWidth - 260, app._lastMouseX + 18) + 'px';
+      el.style.top = Math.max(70, app._lastMouseY - 74) + 'px';
+      el.classList.add('show');
+      return;
+    }
     const targetLen = app._roadRoute ? app._roadRoute.cells.length : Math.max(1, Math.round(len));
     const curves = !straight && Math.abs(bulge || 0) >= 0.022;
     const bdeg = curves ? ` · 弧 ${(Math.abs(bulge) * 180).toFixed(0)}° ${bulge > 0 ? '左' : '右'}弯` : '';

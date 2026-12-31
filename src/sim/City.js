@@ -3,7 +3,7 @@
 import {
   GRID, N, Z_NONE, Z_R, Z_C, Z_I, ROAD_DEF, LOT_UNITS, PER_LOT, FAC_DEF, facStat, facLvOf, FAC_LV_MUL, FAC_MAX_LV, COV_UNIT, COV_KEYS,
   TAX_BASE, DEFAULT_TAX, MILESTONES, START_MONEY, TRAFFIC, TRANSIT,
-  MAX_LV, LOT_SHAPES, LV_DENSITY, ELEV, roadElevCost, roadUpkeep, SIGNAL, roadRank,
+  MAX_LV, LOT_SHAPES, LV_DENSITY, ELEV, roadElevCost, roadUpkeep, SIGNAL, roadRank, isTrackRoad, trackKindOf,
   ZSUB, ZGRID, ZN, ZONE_DEPTH, ZONE_COST,
   PARCEL, PARCEL_GRID, PARCEL_COUNT, PARCEL_ZONE, HOME_PARCELS, HOME, LAND,
 } from './constants.js';
@@ -185,8 +185,9 @@ export class City {
 
     // ---- 公共交通 ----
     this.lines = [];
-    this.tracks = [];
-    this.trackType = new Uint8Array(N);
+    this.routes = [];              // 站点线路：{ id, type:'metro'|'rail'|'bus', stops:[[x,y],...], cells:[[x,y],...], len }
+    this.tracks = [];              // 旧版独立轨道列表（仅存档兼容迁移用；现在轨道是路网的一部分）
+    this.trackType = new Uint8Array(N); // 旧版轨道占格（仅存档兼容迁移用）
     this.lineKind = new Uint8Array(N);
     this.transitInfo = {
       busRiders: 0, taxiRiders: 0, metroRiders: 0, railRiders: 0, airTrips: 0, shipTrips: 0,
@@ -410,7 +411,7 @@ export class City {
   _adjRoadMap(cell) {
     const x = cell % GRID, y = (cell / GRID) | 0;
     let best = -1, bestR = 0;
-    const chk = (j) => { const t = this.road[j]; if (t && roadRank(t) > bestR) { bestR = roadRank(t); best = j; } };
+    const chk = (j) => { const t = this.road[j]; if (t && !isTrackRoad(t) && roadRank(t) > bestR) { bestR = roadRank(t); best = j; } };
     if (x > 0) chk(cell - 1);
     if (x < GRID - 1) chk(cell + 1);
     if (y > 0) chk(cell - GRID);
@@ -421,7 +422,7 @@ export class City {
   _adjRoadBonusMap(cell) {
     const x = cell % GRID, y = (cell / GRID) | 0;
     let best = 0;
-    const chk = (j) => { const t = this.road[j]; if (t) { const r = roadRank(t); if (r > best) best = r; } };
+    const chk = (j) => { const t = this.road[j]; if (t && !isTrackRoad(t)) { const r = roadRank(t); if (r > best) best = r; } };
     if (x > 0) chk(cell - 1);
     if (x < GRID - 1) chk(cell + 1);
     if (y > 0) chk(cell - GRID);
@@ -715,6 +716,9 @@ export class City {
     }
     const def = ROAD_DEF[type];
     if (this.facType[i] !== 0 && old === 0) return { ok: false, reason: '设施占用的地块不能修路' };
+    // 轨道与普通道路互斥：轨道是独立路权（地铁/铁路），不能与公路重叠在同一格
+    if (isTrackRoad(type) && old && !isTrackRoad(old)) return { ok: false, reason: '轨道不能与道路重叠（请拆掉道路后再铺轨，或用高架跨过）' };
+    if (!isTrackRoad(type) && old && isTrackRoad(old)) return { ok: false, reason: '请先拆掉轨道再修路' };
     if (old === 0) {
       const c0 = roadElevCost(type, elev);
       if (this.money < c0 && !this.freeMode) return { ok: false, reason: '资金不足' };
@@ -725,6 +729,7 @@ export class City {
       this.roadElev[i] = elev;
       this.roadDir[i] = 0;
       this.roadLanes[i] = 0;
+      this.signal[i] = 0;
       this.money -= c0;
       return { ok: true, cost: c0, action: 'add' };
     }
@@ -738,8 +743,9 @@ export class City {
     this.roadElev[i] = elev;
     // 改型后车道覆盖超出新类型上限 → 回落为默认；单行方向若新类型只有 1 车道（小巷/步行街）则清除（无意义）
     const nd = ROAD_DEF[type];
-    if (this.roadLanes[i] && (!nd || this.roadLanes[i] > (nd.lanes || 1))) this.roadLanes[i] = 0;
-    if (this.roadDir[i] && nd && nd.lanes <= 1) this.roadDir[i] = 0;
+    if (this.roadLanes[i] && (!nd || nd.track || this.roadLanes[i] > (nd.lanes || 1))) this.roadLanes[i] = 0;
+    if (this.roadDir[i] && nd && (nd.lanes <= 1 || nd.track)) this.roadDir[i] = 0;
+    if (nd && nd.track) this.signal[i] = 0;
     this.money -= cost;
     return { ok: true, cost, action: 'upgrade' };
   }
@@ -750,7 +756,7 @@ export class City {
     return (m & 1 ? 1 : 0) + (m & 2 ? 1 : 0) + (m & 4 ? 1 : 0) + (m & 8 ? 1 : 0);
   }
   /** 该格是否路口（≥3 个方向有路） */
-  isJunction(cell) { return this.road[cell] !== 0 && this.junctionArms(cell) >= 3; }
+  isJunction(cell) { return this.road[cell] !== 0 && !isTrackRoad(this.road[cell]) && this.junctionArms(cell) >= 3; }
   /** 该格红绿灯是否开启（路口默认开启；手动关闭为 false） */
   signalOn(cell) { return this.signal[cell] === 1; }
   /** 该格红绿灯是否被玩家手动关闭（仅对路口有效） */
@@ -761,6 +767,7 @@ export class City {
     if (!this.inb(x, y)) return { ok: false, reason: '超出地图' };
     const i = y * GRID + x;
     if (!this.road[i]) return { ok: false, reason: '只能装在道路路口上' };
+    if (isTrackRoad(this.road[i])) return { ok: false, reason: '轨道不支持红绿灯' };
     const m = this.roadMask ? this.roadMask[i] : 0;
     const bits = (m & 1 ? 1 : 0) + (m & 2 ? 1 : 0) + (m & 4 ? 1 : 0) + (m & 8 ? 1 : 0);
     if (bits < 3) return { ok: false, reason: '红绿灯只能装在路口（丁字/十字路口）' };
@@ -777,6 +784,7 @@ export class City {
     if (!this.inb(x, y)) return { ok: false, reason: '超出地图' };
     const i = y * GRID + x;
     if (!this.road[i]) return { ok: false, reason: '这里没有道路' };
+    if (isTrackRoad(this.road[i])) return { ok: false, reason: '轨道不支持红绿灯' };
     const m = this.roadMask ? this.roadMask[i] : 0;
     const bits = (m & 1 ? 1 : 0) + (m & 2 ? 1 : 0) + (m & 4 ? 1 : 0) + (m & 8 ? 1 : 0);
     if (bits < 3) return { ok: false, reason: '红绿灯只能装在路口（丁字/十字路口）' };
@@ -813,6 +821,7 @@ export class City {
     const def = ROAD_DEF[t];
     let d = dir | 0;
     if (d && (!(d === 1 || d === 2 || d === 4 || d === 8))) d = 0;
+    if (def && def.track) return { ok: false, reason: `${def.name}不支持单行设置（轨道为双向）` };
     if (d && def && def.lanes <= 1) return { ok: false, reason: `${def.name}只有 1 车道，不能设单行` };
     if (d && !(this.roadMask[i] & d)) return { ok: false, reason: '这个方向没有道路连接，不能设为单行方向' };
     if (this.roadDir[i] === d) return { ok: false, reason: '' };
@@ -829,6 +838,7 @@ export class City {
     if (!t) return { ok: false, reason: '这里没有道路' };
     const def = ROAD_DEF[t];
     const n = lanes | 0;
+    if (def && def.track) return { ok: false, reason: `${def.name}不支持车道数设置` };
     if (n === 0) { this.roadLanes[i] = 0; this.dirty.graph = true; return { ok: true, lanes: 0, effective: def.lanes }; }
     const maxL = Math.min(8, (def.lanes || 2) + 2);
     if (n < 1 || n > maxL) return { ok: false, reason: `${def.name}车道数范围 1~${maxL}` };
@@ -1205,41 +1215,288 @@ export class City {
    *   地铁：可从地下穿过建筑与分区（只要求非水域）；铁路：地面，不能压设施/道路（避免与道路抢格），只允许空地与规划带。
    * 返回 { ok, cells, cost, reason }
    */
+  /**
+   * 铺设轨道（地铁 / 铁路）：兼容接口 —— 现在轨道是「路网的一种类型」（ROAD_DEF 9/10），
+   * 直接写入 road[]，与修路共用同一套图、吸附、高架、存档与撤销。
+   * 规则：地铁可从建筑/分区上方通过（只排除水域）；铁路不能压设施/道路（空地起步）。
+   * 返回 { ok, cells, cost, reason }
+   */
   addTrack(type, cells) {
     const def = TRANSIT[type];
-    if (!def) return { ok: false, reason: '未知轨道类型' };
+    const roadId = type === 'metro' ? 9 : type === 'rail' ? 10 : 0;
+    if (!def || !roadId) return { ok: false, reason: '未知轨道类型' };
     const valid = [];
     for (const [x, y] of cells) {
       if (!this.inb(x, y)) continue;
       const i = y * GRID + x;
-      if (this.terrain[i] === 2) continue; // 水域不可铺轨
-      if (type === 'rail' && (this.facType[i] !== 0 || this.road[i] !== 0)) continue;
+      if (this.terrain[i] === 2) continue;                        // 水域不可铺轨
+      if (type === 'rail' && (this.facType[i] !== 0 || (this.road[i] !== 0 && !isTrackRoad(this.road[i])))) continue;
       if (valid.length && valid[valid.length - 1][0] === x && valid[valid.length - 1][1] === y) continue;
       valid.push([x, y]);
     }
     if (valid.length < 2) return { ok: false, reason: '轨道至少需要 2 格连续陆地' };
     const cost = Math.round(def.cost * valid.length);
     if (this.money < cost && !this.freeMode) return { ok: false, reason: '资金不足' };
+    const prevFree = this.freeMode;
+    this.freeMode = true;
+    let changed = 0;
+    for (const [x, y] of valid) {
+      const r = this.setRoad(x, y, roadId);
+      if (r.ok) changed++;
+    }
+    this.freeMode = prevFree;
     this.money -= cost;
+    // 兼容：同时登记到旧版 tracks 列表（供 stats / 旧测试读 tracks 数量）
     const tr = { id: this.tracks.length ? Math.max(...this.tracks.map((t) => t.id)) + 1 : 1, type, cells: valid, len: valid.length };
     this.tracks.push(tr);
     const tt = type === 'metro' ? 1 : 2;
     for (const [x, y] of valid) this.trackType[y * GRID + x] = tt;
+    this.dirty.graph = true;
     this.dirty.transit = true;
-    return { ok: true, cells: valid.length, cost };
+    return { ok: true, cells: changed, cost };
   }
 
+  /** 拆除轨道：按 id 从 tracks 列表移除，并清掉对应的路网轨道格（返回是否拆掉了东西） */
   removeTrack(id) {
     const k = this.tracks.findIndex((t) => t.id === id);
     if (k < 0) return false;
+    const t = this.tracks[k];
+    const roadId = t.type === 'metro' ? 9 : t.type === 'rail' ? 10 : 0;
     this.tracks.splice(k, 1);
-    this.trackType.fill(0);
-    for (const t of this.tracks) {
-      const tt = t.type === 'metro' ? 1 : 2;
-      for (const [x, y] of t.cells) this.trackType[y * GRID + x] = tt;
+    let hit = false;
+    if (roadId) {
+      for (const [x, y] of t.cells || []) {
+        const i = y * GRID + x;
+        if (this.inb(x, y) && this.road[i] === roadId) { this.road[i] = 0; this.roadElev[i] = 0; this.signal[i] = 0; hit = true; }
+      }
     }
+    // 重建 trackType 缓存
+    this.trackType.fill(0);
+    for (const tt of this.tracks) {
+      const v = tt.type === 'metro' ? 1 : 2;
+      for (const [x, y] of tt.cells) this.trackType[y * GRID + x] = v;
+    }
+    this.dirty.graph = true; this.dirty.transit = true;
+    return hit || true;
+  }
+
+  /** 统计路网里的轨道格数量（按类别） */
+  trackCellCount(type) {
+    const roadId = type === 'metro' ? 9 : type === 'rail' ? 10 : 0;
+    if (!roadId) return 0;
+    let n = 0;
+    for (const i of this.ownedMapList) if (this.road[i] === roadId) n++;
+    return n;
+  }
+  /** 路网中某一类轨道格索引列表（用于按连通段建线） */
+  trackCellsOf(type) {
+    const roadId = type === 'metro' ? 9 : type === 'rail' ? 10 : 0;
+    const out = [];
+    if (!roadId) return out;
+    for (const i of this.ownedMapList) if (this.road[i] === roadId) out.push(i);
+    return out;
+  }
+  /** 离某格最近的该类轨道格（在 maxR 圈内；没有返回 -1） */
+  nearestTrackCell(cell, type, maxR = 8) {
+    const roadId = type === 'metro' ? 9 : type === 'rail' ? 10 : 0;
+    if (!roadId) return -1;
+    if (this.road[cell] === roadId) return cell;
+    const x = cell % GRID, y = (cell / GRID) | 0;
+    let best = -1, bd = 1e9;
+    for (let r = 1; r <= maxR && best < 0; r++) {
+      for (let dy = -r; dy <= r; dy++) for (let dx = -r; dx <= r; dx++) {
+        if (Math.abs(dx) !== r && Math.abs(dy) !== r) continue;
+        const nx = x + dx, ny = y + dy;
+        if (!this.inb(nx, ny)) continue;
+        const i = ny * GRID + nx;
+        if (this.road[i] === roadId) { const d = dx * dx + dy * dy; if (d < bd) { bd = d; best = i; } }
+      }
+    }
+    return best;
+  }
+  /** 是否有某类轨道 */
+  hasTrack(type) { return this.trackCellCount(type) > 0; }
+  /** 某条线路类型是否有可用线路（地铁/铁路看 routes，公交/出租/货运看 lines） */
+  routeCountOf(type) { return this.routes.reduce((n, r) => n + (r.type === type ? 1 : 0), 0); }
+  /** 清理失效线路（其经过的轨道/道路被拆掉后，线路自动作废） */
+  pruneRoutes() {
+    let removed = 0;
+    for (let k = this.routes.length - 1; k >= 0; k--) {
+      const r = this.routes[k];
+      const track = this.routeTrackType(r.type);
+      const ok = (r.cells || []).every(([x, y]) => {
+        if (!this.inb(x, y)) return false;
+        const i = y * GRID + x;
+        return track ? this.isTrackCell(i, track) : (this.road[i] !== 0 && !isTrackRoad(this.road[i]));
+      });
+      if (!ok) { this.routes.splice(k, 1); removed++; }
+    }
+    if (removed) this.dirty.transit = true;
+    return removed;
+  }
+
+  // =====================================================================
+  // 站点线路（参考《城市：天际线》的线路绘制工具）：在站点之间连成一条线
+  //   type: 'metro' | 'rail' | 'bus'
+  //   stops: 站点坐标 [[x,y], ...]（地铁/铁路为站点设施所在模拟格；公交为道路格）
+  //   线路沿 轨道格 / 道路格 用 BFS 连通，得到行车路径 cells；轨道线自动成环往返
+  // =====================================================================
+
+  /** 某线路类型对应的轨道类别（metro/rail），公交返回 null */
+  routeTrackType(type) { return type === 'metro' || type === 'rail' ? type : null; }
+
+  /** 某模拟格是否是某类轨道格 */
+  isTrackCell(cell, trackType) { return this.road[cell] !== 0 && trackKindOf(this.road[cell]) === trackType; }
+
+  /** 从一个格出发、4 邻接 BFS，找最近的满足 goal 谓词的可走格（pred(cell) 必须为真）；返回 { cell, dist } */
+  _bfsReach(startCell, pred, goal, maxR = 64) {
+    if (!this.inb(startCell % GRID, (startCell / GRID) | 0)) return null;
+    if (pred(startCell) && goal(startCell)) return { cell: startCell, dist: 0 };
+    const seen = this._bfsSeen || (this._bfsSeen = new Int32Array(N));
+    const stamp = ++this._bfsStamp || (this._bfsStamp = 1);
+    const q = this._bfsQ || (this._bfsQ = new Int32Array(N));
+    let qh = 0, qt = 0;
+    seen[startCell] = stamp; q[qt++] = startCell;
+    while (qh < qt) {
+      const u = q[qh++];
+      const ux = u % GRID, uy = (u / GRID) | 0;
+      for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+        const nx = ux + dx, ny = uy + dy;
+        if (nx < 0 || ny < 0 || nx >= GRID || ny >= GRID) continue;
+        const v = ny * GRID + nx;
+        if (seen[v] === stamp) continue;
+        if (!pred(v)) continue;
+        seen[v] = stamp;
+        q[qt++] = v;
+        if (goal(v)) return { cell: v, dist: 1 };
+      }
+    }
+    return null;
+  }
+
+  /** 两个格之间在 pred 允许的格集合内做 4 邻接 BFS 求最短路（返回 [[x,y],...] 或 null） */
+  _pathBetween(startCell, goalCell, pred, maxNodes = 6000) {
+    if (startCell === goalCell) return [[startCell % GRID, (startCell / GRID) | 0]];
+    if (!pred(startCell) || !pred(goalCell)) return null;
+    const prev = this._routePrev || (this._routePrev = new Int32Array(N).fill(-1));
+    const seen = this._routeSeen || (this._routeSeen = new Int32Array(N));
+    const stamp = (this._routeStamp = (this._routeStamp || 0) + 1);
+    const q = this._bfsQ || (this._bfsQ = new Int32Array(N));
+    let qh = 0, qt = 0, found = false;
+    seen[startCell] = stamp; prev[startCell] = -1; q[qt++] = startCell;
+    let guard = 0;
+    while (qh < qt && guard++ < maxNodes) {
+      const u = q[qh++];
+      if (u === goalCell) { found = true; break; }
+      const ux = u % GRID, uy = (u / GRID) | 0;
+      for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+        const nx = ux + dx, ny = uy + dy;
+        if (nx < 0 || ny < 0 || nx >= GRID || ny >= GRID) continue;
+        const v = ny * GRID + nx;
+        if (seen[v] === stamp || !pred(v)) continue;
+        seen[v] = stamp; prev[v] = u; q[qt++] = v;
+        if (v === goalCell) { found = true; break; }
+      }
+      if (found) break;
+    }
+    if (!found) return null;
+    const out = [];
+    let cur = goalCell, g = 0;
+    while (cur >= 0 && g++ < 20000) { out.push([cur % GRID, (cur / GRID) | 0]); cur = prev[cur]; }
+    out.reverse();
+    return out;
+  }
+
+  /**
+   * 规划一条站点线路（不落库，用于预览）：返回 { ok, anchors, cells, loop, error }
+   *   stops: 站点坐标 [[x,y], ...]（地铁/铁路为站点设施/轨道格；公交为道路格）
+   */
+  planRoute(type, stops, opts = {}) {
+    const track = this.routeTrackType(type);
+    if (type !== 'metro' && type !== 'rail' && type !== 'bus') return { ok: false, error: '未知线路类型' };
+    if (!stops || stops.length < 2) return { ok: false, error: '线路至少需要 2 个站点', anchors: [], cells: [] };
+    const maxSnap = opts.maxSnap || 6;
+    const pred = track
+      ? (c) => this.isTrackCell(c, track)
+      : (c) => this.road[c] !== 0 && !isTrackRoad(this.road[c]);
+    const anchors = [];
+    for (const [sx, sy] of stops) {
+      if (!this.inb(sx, sy)) return { ok: false, error: '站点超出地图', anchors: [], cells: [] };
+      const sc = sy * GRID + sx;
+      if (pred(sc)) { anchors.push(sc); continue; }
+      // 公交站必须就在普通道路上（不吸附到别处）；轨道站允许在周围 maxSnap 圈吸附到最近轨道
+      if (!track) return { ok: false, error: '公交站只能设在普通道路上（当前站点位置不是可通车的道路）', anchors: [], cells: [] };
+      // 站点（地铁/火车站）周围 maxSnap 圈找最近的轨道格
+      let best = -1, bd = 1e9;
+      for (let r = 1; r <= maxSnap && best < 0; r++) {
+        for (let dy = -r; dy <= r; dy++) for (let dx = -r; dx <= r; dx++) {
+          if (Math.abs(dx) !== r && Math.abs(dy) !== r) continue;
+          const nx = sx + dx, ny = sy + dy;
+          if (!this.inb(nx, ny)) continue;
+          const c = ny * GRID + nx;
+          if (pred(c)) { const d = Math.hypot(dx, dy); if (d < bd) { bd = d; best = c; } }
+        }
+      }
+      if (best < 0) return { ok: false, error: track ? `${TRANSIT[track].name}站附近没有轨道（先用轨道工具把轨道铺到站边）` : '站点位置没有可通车的道路', anchors: [], cells: [] };
+      anchors.push(best);
+    }
+    const cells = [];
+    const seen = new Set();
+    const pushCell = (c) => { if (!seen.has(c)) { seen.add(c); cells.push([c % GRID, (c / GRID) | 0]); } };
+    for (let k = 0; k < anchors.length - 1; k++) {
+      const seg = this._pathBetween(anchors[k], anchors[k + 1], pred);
+      if (!seg) return { ok: false, error: `第 ${k + 1} 站与第 ${k + 2} 站之间没有连通的${track ? TRANSIT[track].name + '轨道' : '道路'}，请先铺通`, anchors, cells: [] };
+      for (const [x, y] of seg) pushCell(y * GRID + x);
+    }
+    const a0 = anchors[0], a1 = anchors[anchors.length - 1];
+    const adjacent = (c1, c2) => Math.abs((c1 % GRID) - (c2 % GRID)) + Math.abs(((c1 / GRID) | 0) - ((c2 / GRID) | 0)) === 1;
+    const loop = adjacent(a0, a1);
+    return { ok: true, anchors, cells, loop, len: cells.length };
+  }
+
+  /**
+   * 新建一条站点线路（参考《城市：天际线》）：stops 至少 2 个站点。
+   *   metro / rail：站点附近要有对应轨道，且相邻站之间轨道连通；
+   *   bus：站点在普通道路上，相邻站之间道路连通。
+   * 返回 { ok, id, route, cells, reason }
+   */
+  addRoute(type, stops, opts = {}) {
+    const pl = this.planRoute(type, stops, opts);
+    if (!pl.ok) return { ok: false, reason: pl.error };
+    const line = {
+      id: this.routes.length ? Math.max(...this.routes.map((r) => r.id)) + 1 : 1,
+      type, stops: stops.map(([x, y]) => [x, y]),
+      anchors: pl.anchors, cells: pl.cells, len: pl.cells.length, loop: pl.loop,
+      ridersToday: 0, built: true,
+    };
+    this.routes.push(line);
+    this.dirty.transit = true;
+    return { ok: true, id: line.id, route: line, cells: pl.cells.length };
+  }
+
+  removeRoute(id) {
+    const k = this.routes.findIndex((r) => r.id === id);
+    if (k < 0) return false;
+    this.routes.splice(k, 1);
     this.dirty.transit = true;
     return true;
+  }
+
+  /** 某条线路的站点是否可加（供 UI 高亮）：返回可吸附的站点列表 */
+  routeStopOptions(type) {
+    const track = this.routeTrackType(type);
+    const out = [];
+    if (track) {
+      for (const f of this.facilities) {
+        const d = FAC_DEF[f.type];
+        if (!d) continue;
+        if ((track === 'metro' && d.cov === 'metro') || (track === 'rail' && d.cov === 'rail')) {
+          const cx = Math.floor(f.x + (d.size - 1) / 2), cy = Math.floor(f.y + (d.size - 1) / 2);
+          out.push({ x: cx, y: cy, kind: 'station', f });
+        }
+      }
+    }
+    return out;
   }
 
   /** 拆除某格的线路/轨道（供“拆除”工具调用）：返回是否拆到了东西 */
@@ -1249,10 +1506,31 @@ export class City {
       const l = this.lines[k];
       if (l.cells.some(([cx, cy]) => cx === x && cy === y)) { this.removeLine(l.id); hit = true; }
     }
+    // 路网里的轨道格（地铁轨/铁路轨）：拆除时直接清掉该轨道格
+    const i = y * GRID + x;
+    if (this.road[i] && isTrackRoad(this.road[i])) {
+      this.road[i] = 0; this.roadElev[i] = 0; this.roadDir[i] = 0; this.roadLanes[i] = 0; this.signal[i] = 0;
+      this.dirty.graph = true; this.dirty.transit = true;
+      // 拆掉轨道会让经过它的站点线路断开 → 自动作废受影响的线路
+      this.pruneRoutes();
+      hit = true;
+    }
+    // 兼容旧 tracks 列表
     for (let k = this.tracks.length - 1; k >= 0; k--) {
       const t = this.tracks[k];
-      if (t.cells.some(([cx, cy]) => cx === x && cy === y)) { this.removeTrack(t.id); hit = true; }
+      if (t.cells.some(([cx, cy]) => cx === x && cy === y)) { this.tracks.splice(k, 1); hit = true; }
     }
+    return hit;
+  }
+
+  /** 拆除某格所属的站点线路（供拆除工具/UI 删除线路用）：按线路 id 移除 */
+  removeRouteAt(x, y) {
+    let hit = false;
+    for (let k = this.routes.length - 1; k >= 0; k--) {
+      const r = this.routes[k];
+      if (r.cells.some(([cx, cy]) => cx === x && cy === y)) { this.routes.splice(k, 1); hit = true; }
+    }
+    if (hit) this.dirty.transit = true;
     return hit;
   }
 
@@ -1306,8 +1584,10 @@ export class City {
     // 分担率：各方式按覆盖强度加权（公交最基础、轨道更快更受欢迎、机场/港口带来额外客货流）
     const rates = this._transitRates || (this._transitRates = { bus: 0, taxi: 0, metro: 0, rail: 0, air: 0, sea: 0 });
     rates.bus = Math.min(0.6, busShare / Math.max(1, popSum) * 0.85) * (this.lineHas('bus') ? 1 : 0.35);
-    rates.metro = Math.min(0.55, metroShare / Math.max(1, popSum) * 0.8) * (this.tracks.some((t) => t.type === 'metro') ? 1 : 0);
-    rates.rail = Math.min(0.45, railShare / Math.max(1, popSum) * 0.7) * (this.tracks.some((t) => t.type === 'rail') ? 1 : 0);
+    const hasMetroNet = this.hasTrack('metro') && (this.routeCountOf('metro') > 0 || this.trackCellCount('metro') >= 2);
+    const hasRailNet = this.hasTrack('rail') && (this.routeCountOf('rail') > 0 || this.trackCellCount('rail') >= 2);
+    rates.metro = Math.min(0.55, metroShare / Math.max(1, popSum) * 0.8) * (hasMetroNet ? 1 : 0);
+    rates.rail = Math.min(0.45, railShare / Math.max(1, popSum) * 0.7) * (hasRailNet ? 1 : 0);
     rates.air = Math.min(0.3, airShare / Math.max(1, popSum) * 0.6);
     // 总分担率（不会超过 0.7，保证小汽车仍是主体）
     const total = Math.min(0.7, rates.bus + rates.metro + rates.rail + rates.air);
@@ -1340,6 +1620,25 @@ export class City {
     tr.busRiders += Math.round(busRiders);
     tr.taxiRiders += Math.round(taxiRiders);
     tr.freightHaul = Math.round(freightHaul);
+
+    // 站点线路（地铁线/铁路线）：按线路经过的站点与沿途居住/岗位估算载客量
+    let metroRouteRiders = 0, railRouteRiders = 0;
+    for (const r of this.routes) {
+      let load = 0;
+      for (const [x, y] of r.cells || []) {
+        const mi = y * GRID + x;
+        const a = this._anchorInMap(mi);
+        if (a < 0) continue;
+        const near = this._mapHasZone(mi) ? 1 : 0.25;
+        load += (this.dwellers[a] + this.jobsC[a] + this.jobsI[a] * 0.6) * near;
+      }
+      const ld = TRANSIT.lineTypes[r.type];
+      if (!ld) continue;
+      if (r.type === 'metro') { r.ridersToday = Math.min(ld.cap, load * 0.5); metroRouteRiders += r.ridersToday; }
+      else if (r.type === 'rail') { r.ridersToday = Math.min(ld.cap, load * 0.4); railRouteRiders += r.ridersToday; }
+    }
+    tr.metroRiders = Math.round(tr.metroRiders + metroRouteRiders);
+    tr.railRiders = Math.round(tr.railRiders + railRouteRiders);
 
     // 机场/港口的航班与货轮班次（供车辆渲染与统计）
     const airCount = this.transitStops('air').length;
@@ -1489,7 +1788,7 @@ export class City {
   _roadTypesAdjMap(mi) {
     const x = mi % GRID, y = (mi / GRID) | 0;
     let best = 0;
-    const chk = (j) => { if (this.road[j]) { const r = roadRank(this.road[j]); if (r > best) best = r; } };
+    const chk = (j) => { if (this.road[j] && !isTrackRoad(this.road[j])) { const r = roadRank(this.road[j]); if (r > best) best = r; } };
     if (x > 0) chk(mi - 1);
     if (x < GRID - 1) chk(mi + 1);
     if (y > 0) chk(mi - GRID);
@@ -1522,7 +1821,7 @@ export class City {
     const qx = zx & 1, qy = zy & 1;
     let best = -1, bestZ = -1, bestR = 0;
     const chk = (mi) => {
-      if (!this.road[mi]) return;
+      if (!this.road[mi] || isTrackRoad(this.road[mi])) return;
       const r = roadRank(this.road[mi]);
       const z = this._isBuildRoad(mi) ? 2 : 1; // 可建道路优先
       if (z > bestZ || (z === bestZ && r > bestR)) { bestZ = z; bestR = r; best = mi; }
@@ -1546,7 +1845,7 @@ export class City {
     if (qx === 1 && mx < GRID - 1) cand.push(['E', my * GRID + mx + 1]);
     // 可建道路优先
     for (const [s, mi] of cand) if (this._isBuildRoad(mi)) return s;
-    for (const [s, mi] of cand) if (this.road[mi]) return s;
+    for (const [s, mi] of cand) if (this.road[mi] && !isTrackRoad(this.road[mi])) return s;
     return '';
   }
 
@@ -1871,8 +2170,10 @@ export class City {
         if (!m || !owns[i]) continue;
         const bits = (m & 1 ? 1 : 0) + (m & 2 ? 1 : 0) + (m & 4 ? 1 : 0) + (m & 8 ? 1 : 0);
         if (bits < 3) continue;
+        // 轨道格不参与“路口升级到更高等级”（轨道与道路不相交；轨道之间也不升级）
+        if (isTrackRoad(road[i])) continue;
         let mx = road[i], mxR = roadRank(road[i]);
-        const up = (j) => { const t = road[j]; if (t) { const r = roadRank(t); if (r > mxR) { mxR = r; mx = t; } } };
+        const up = (j) => { const t = road[j]; if (t && !isTrackRoad(t)) { const r = roadRank(t); if (r > mxR) { mxR = r; mx = t; } } };
         if (m & 1) up(i - GRID);
         if (m & 2) up(i + 1);
         if (m & 4) up(i + GRID);
@@ -1887,7 +2188,7 @@ export class City {
       const i = this.ownedMapList[k];
       const m = mask[i];
       const arms = m ? ((m & 1 ? 1 : 0) + (m & 2 ? 1 : 0) + (m & 4 ? 1 : 0) + (m & 8 ? 1 : 0)) : 0;
-      if (arms >= 3) { if (sgA[i] === 0) sgA[i] = 1; }
+      if (arms >= 3 && road[i] && !isTrackRoad(road[i])) { if (sgA[i] === 0) sgA[i] = 1; }
       else if (sgA[i] !== 0) sgA[i] = 0;
     }
     // 单行方向清理：道路被拆/改型后，单行方向若指向已没有路臂的方向 → 清为双向（避免“单行到死路”）
@@ -1896,13 +2197,13 @@ export class City {
     for (let k = 0; k < this.ownedMapList.length; k++) {
       const i = this.ownedMapList[k];
       const d = rdir[i];
-      if (d && (!mask[i] || !(mask[i] & d))) rdir[i] = 0;
+      if (d && (!mask[i] || !(mask[i] & d) || isTrackRoad(road[i]))) rdir[i] = 0;
       // 车道覆盖清理：道路被拆 → 清 0；改型后超过新类型上限 → 清 0（恢复默认）
       const ln = rlanes[i];
       if (ln) {
         const t = road[i];
         const def = t ? ROAD_DEF[t] : null;
-        if (!def || ln > Math.min(8, (def.lanes || 2) + 2)) rlanes[i] = 0;
+        if (!def || def.track || ln > Math.min(8, (def.lanes || 2) + 2)) rlanes[i] = 0;
       }
     }
     // 渲染用“显示等级”：路口按相连道路里最高等级显示（干道穿过支路十字口时不断开、不变窄）
@@ -1912,11 +2213,13 @@ export class City {
       const m = mask[i];
       if (!m || !owns[i]) { disp[i] = 0; if (!m) this.roadRender[i] = 0; continue; }
       let d = road[i], dR = roadRank(d);
-      const up2 = (j) => { const t = road[j]; if (t) { const r = roadRank(t); if (r > dR) { dR = r; d = t; } } };
-      if (m & 1) up2(i - GRID);
-      if (m & 2) up2(i + 1);
-      if (m & 4) up2(i + GRID);
-      if (m & 8) up2(i - 1);
+      if (!isTrackRoad(road[i])) {
+        const up2 = (j) => { const t = road[j]; if (t && !isTrackRoad(t)) { const r = roadRank(t); if (r > dR) { dR = r; d = t; } } };
+        if (m & 1) up2(i - GRID);
+        if (m & 2) up2(i + 1);
+        if (m & 4) up2(i + GRID);
+        if (m & 8) up2(i - 1);
+      }
       disp[i] = d;
       this.roadRender[i] = m === 2 || m === 8 ? 1 : m === 1 || m === 4 ? 2 : m === 15 ? 4 : 3;
     }
@@ -1953,7 +2256,7 @@ export class City {
     for (let k = 0; k < ML.length; k++) maskArr[ML[k]] = 0;
     for (let k = 0; k < ML.length; k++) {
       const i = ML[k];
-      if (!road[i] || !owns[i]) continue;
+      if (!road[i] || isTrackRoad(road[i]) || !owns[i]) continue;
       const x = i % GRID, y = (i / GRID) | 0;
       const sides = this._connSides(i, owns);
       if (!sides) continue; // 不是已购范围边界上的道路 → 不是出入口
@@ -2038,15 +2341,16 @@ export class City {
     const road = this.road, mask = this.roadMask;
     const ML = this.ownedMapList;
     let cells = 0;
-    for (let k = 0; k < ML.length; k++) if (road[ML[k]]) cells++;
+    for (let k = 0; k < ML.length; k++) if (road[ML[k]] && !isTrackRoad(road[ML[k]])) cells++;
     let ec = 0;
     const deg = new Uint8Array(N);
     for (let k = 0; k < ML.length; k++) {
       const i = ML[k];
+      if (!road[i] || isTrackRoad(road[i])) continue; // 轨道不参与汽车路网（避免车/通勤/拥堵走上轨道）
       const x = i % GRID, y = (i / GRID) | 0;
       if (!mask[i]) continue;
-      if ((mask[i] & 2) && x < GRID - 1) { ec++; deg[i]++; deg[i + 1]++; }
-      if ((mask[i] & 4) && y < GRID - 1) { ec++; deg[i]++; deg[i + GRID]++; }
+      if ((mask[i] & 2) && x < GRID - 1 && road[i + 1] && !isTrackRoad(road[i + 1])) { ec++; deg[i]++; deg[i + 1]++; }
+      if ((mask[i] & 4) && y < GRID - 1 && road[i + GRID] && !isTrackRoad(road[i + GRID])) { ec++; deg[i]++; deg[i + GRID]++; }
     }
     const eA = new Int32Array(ec);
     const eB = new Int32Array(ec);
@@ -2060,21 +2364,26 @@ export class City {
         const m = mask[i];
         if (!m) continue;
         const ra = road[i];
-        if (m & 2) {
+        const trackA = isTrackRoad(ra);
+        if ((m & 2) && !trackA) {
           const j = i + 1, rb = road[j];
+          if (!rb || isTrackRoad(rb)) { /* 不连轨道 */ } else {
           eA[k] = i; eB[k] = j;
           eTime[k] = Math.min(ROAD_DEF[ra].time, ROAD_DEF[rb].time) + (this.signal[i] === 1 || this.signal[j] === 1 ? SIGNAL.waitMin : 0);
           eCap[k] = Math.min(ROAD_DEF[ra].cap, ROAD_DEF[rb].cap) * (this.signal[i] === 1 || this.signal[j] === 1 ? SIGNAL.capMul : 1) * this._laneCapFactor(i, j);
           eType[k] = Math.min(ra, rb);
           k++;
+          }
         }
-        if (m & 4) {
+        if ((m & 4) && !trackA) {
           const j = i + GRID, rb = road[j];
+          if (!rb || isTrackRoad(rb)) { /* 不连轨道 */ } else {
           eA[k] = i; eB[k] = j;
           eTime[k] = Math.min(ROAD_DEF[ra].time, ROAD_DEF[rb].time) + (this.signal[i] === 1 || this.signal[j] === 1 ? SIGNAL.waitMin : 0);
           eCap[k] = Math.min(ROAD_DEF[ra].cap, ROAD_DEF[rb].cap) * (this.signal[i] === 1 || this.signal[j] === 1 ? SIGNAL.capMul : 1) * this._laneCapFactor(i, j);
           eType[k] = Math.min(ra, rb);
           k++;
+          }
         }
       }
     }
@@ -2105,7 +2414,7 @@ export class City {
     const compList = [];
     for (let kk = 0; kk < ML.length; kk++) {
       const i = ML[kk];
-      if (!road[i] || comp[i] !== -1) continue;
+      if (!road[i] || isTrackRoad(road[i]) || comp[i] !== -1) continue;
       let qh = 0, qt = 0;
       q[qt++] = i; comp[i] = nc;
       let size = 0, border = false;
@@ -2134,7 +2443,7 @@ export class City {
     heap.clear();
     for (let kk = 0; kk < ML.length; kk++) {
       const i = ML[kk];
-      if (!road[i] || !owns[i]) continue;
+      if (!road[i] || isTrackRoad(road[i]) || !owns[i]) continue;
       if (connMask[i]) {
         distB[i] = 0;
         heap.push(0, i);
@@ -2330,6 +2639,7 @@ export class City {
       const noiseAdd = (id) => { const k = roadRank(id); return k >= 7 ? 0.32 : k >= 4 ? 0.16 : 0.04; };
       const nchk = (j) => {
         const r = road[j];
+        if (!r || isTrackRoad(r)) return;
         nDeg++;
         const k = roadRank(r);
         if (k > best) best = k;
@@ -2349,7 +2659,7 @@ export class City {
       if (x < GRID - 1 && y > 0) srcN = Math.max(srcN, src[i - GRID + 1] * 0.35);
       if (x > 0 && y < GRID - 1) srcN = Math.max(srcN, src[i + GRID - 1] * 0.35);
       if (x < GRID - 1 && y < GRID - 1) srcN = Math.max(srcN, src[i + GRID + 1] * 0.35);
-      if (road[i]) {
+      if (road[i] && !isTrackRoad(road[i])) {
         const r = road[i];
         const rk = roadRank(r);
         // 道路自身的可达性/通行因子/噪声：快速路与高速相同（0.72），干道与次干道较高，小巷/步行街低
@@ -2361,6 +2671,13 @@ export class City {
         const env = this._roadEnv ? this._roadEnv(r) : null; // 林荫大道/步行街的环境加成在后续 derive 里处理
         void env;
         noise[i] = Math.min(1, Math.max(0.06 + 0.25 * Math.min(1, con[i]) + ownNoise, srcN));
+        continue;
+      }
+      if (road[i] && isTrackRoad(road[i])) {
+        // 轨道格：不提供汽车可达性，噪声很低（独立路权）
+        access[i] = 0.3;
+        tf[i] = 0.3;
+        noise[i] = Math.min(1, 0.04);
         continue;
       }
       noise[i] = Math.min(1, Math.max(n, srcN));
@@ -3408,8 +3725,8 @@ export class City {
     let upFac = 0;
     { const L = this.ownedMapList; for (let k = 0; k < L.length; k++) { const i = L[k]; if (this.signal[i] === 1) upFac += SIGNAL.upkeep; } }
     for (const f of this.facilities) upFac += facStat(FAC_DEF[f.type], facLvOf(f)).upkeep;
-    for (const l of this.lines) upFac += TRANSIT.lineTypes[l.type].upkeep * l.len;
-    for (const t of this.tracks) upFac += TRANSIT[t.type].upkeep * t.len;
+    for (const l of this.lines) upFac += (TRANSIT.lineTypes[l.type] ? TRANSIT.lineTypes[l.type].upkeep : 1) * l.len;
+    for (const t of this.tracks) upFac += TRANSIT[t.type].upkeep * t.len; // 旧版独立轨道（仅旧存档迁移前存在）
     const rev = taxR + taxC + taxI;
     this.finance.taxR = taxR; this.finance.taxC = taxC; this.finance.taxI = taxI;
     this.finance.upRoad = upRoad; this.finance.upFac = upFac;
@@ -3504,6 +3821,7 @@ export class City {
       congestion: cutMapF(this.congestion),
       lines: this.lines.map((l) => ({ id: l.id, type: l.type, cells: l.cells })),
       tracks: this.tracks.map((t) => ({ id: t.id, type: t.type, cells: t.cells })),
+      routes: this.routes.map((r) => ({ id: r.id, type: r.type, stops: r.stops, cells: r.cells, loop: !!r.loop })),
     };
   }
 
@@ -3635,9 +3953,23 @@ export class City {
       for (const [x, y] of l.cells) this.lineKind[y * GRID + x] = kind;
     }
     if (s.tracks) for (const t of s.tracks) {
+      // 恢复 tracks 列表，并确保对应轨道格在路网里（旧档没有路网轨道格 → 迁移写入）
       this.tracks.push({ id: t.id, type: t.type, cells: t.cells, len: t.cells.length });
+      const roadId = t.type === 'metro' ? 9 : 10;
       const tt = t.type === 'metro' ? 1 : 2;
-      for (const [x, y] of t.cells) this.trackType[y * GRID + x] = tt;
+      for (const [x, y] of t.cells) {
+        const wi = y * GRID + x;
+        if (this.inb(x, y) && (this.road[wi] === 0 || isTrackRoad(this.road[wi]))) this.road[wi] = roadId;
+        this.trackType[wi] = tt;
+      }
+    }
+    if (s.routes) for (const r of s.routes) {
+      const cells = (r.cells || []).map((q) => [q[0], q[1]]);
+      this.routes.push({
+        id: r.id, type: r.type, stops: (r.stops || []).map((q) => [q[0], q[1]]),
+        cells, len: cells.length, loop: !!r.loop, ridersToday: 0, built: true,
+        anchors: cells.length ? [cells[0][1] * GRID + cells[0][0], cells[cells.length - 1][1] * GRID + cells[cells.length - 1][0]] : [],
+      });
     }
     this.dirty.transit = true;
     if (typeof s.happiness === 'number') this.happiness = s.happiness;

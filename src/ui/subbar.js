@@ -27,6 +27,8 @@ export function roadSubHtml(app) {
     ${row('街巷', [4, 1, 7])}
     ${row('集散 / 主干', [6, 2, 5])}
     ${row('快速 / 过境', [8, 3])}
+    ${row('轨道', [9, 10])}
+    <div class="sub-row sub-note"><span class="sub-tip">轨道已并入路网：与道路同一套工具（拖拽 / 角度吸附 / 对齐 / 曲线 / 高架 / 撤销 / 存档）。地铁轨独立路权不堵车、可从建筑下方穿过；铁路轨走空地，可修到边界接驳城际。铺好轨道后在「交通 → 站点线路」里串联站点设线。</span></div>
     <div class="sub-row">
       <span class="sub-label">其它</span>
       <button class="sub-btn${app.tool === 'signal' ? ' on' : ''}" data-tool="signal" title="红绿灯：路口（丁字/十字，≥3 个方向有路）默认开启；点路口可关闭 / 重新开启。开启时四向独立相位放行、封顶拥堵；关闭时灯熄灭、车辆自由通行">红绿灯</button>
@@ -150,11 +152,20 @@ export function transitSubHtml(app) {
   const kinds = [
     ['bus', '公交线', '#f08c00', '公交线：沿道路拖拽画线，巴士在线路上循环运行'],
     ['taxi', '出租车', '#e6b422', '出租车线：沿道路巡游接客，灵活但运力小'],
-    ['metro', '地铁轨', '#8b5cf6', '地铁轨道：站点之间连接，独立地下轨道不堵车'],
-    ['rail', '铁路轨', '#64748b', '铁路轨道：火车站之间连接，火车沿轨道运行'],
+    ['metro', '地铁轨', '#8b5cf6', '地铁轨道：与修路同一套工具铺设（可拖拽/曲线/吸附/高架），独立路权不堵车'],
+    ['rail', '铁路轨', '#64748b', '铁路轨道：与修路同一套工具铺设，连接火车站或修到边界接驳城际'],
     ['freight', '货运线', '#cbd5e1', '货运线：沿道路/设施的物流线，提升工业货物外运'],
   ].map(([k, n, c, tip]) => `<button class="sub-btn tr${app.tool === 'transit' && app.transitKind === k ? ' on' : ''}" data-transit="${k}" title="${esc(tip)}"><span class="ti" style="background:${c}${k === 'freight' ? ';color:#1e293b' : ''}">${iconSvg(TRANSIT_ICON[k] || 'bus', 13)}</span>${n}</button>`).join('');
-  return `<div class="sub-row"><span class="sub-label">线路 / 轨道</span>${kinds}</div><div class="sub-row sub-only" id="transitInfo"></div>`;
+  // 站点线路绘制（天际线式）：地铁线 / 铁路线 / 公交线
+  const rt = app.routeType || 'metro';
+  const routeKinds = [
+    ['metro', '地铁线', '#8b5cf6', '地铁线：依次点击地铁站设站，列车沿地铁轨在线路上往返（需先用地铁轨把站连起来）'],
+    ['rail', '铁路线', '#64748b', '铁路线：依次点击火车站设站，火车沿铁路轨往返'],
+    ['bus', '公交线', '#f08c00', '公交线：依次点击道路设站，巴士沿道路往返'],
+  ].map(([k, n, c, tip]) => `<button class="sub-btn rt${app.tool === 'route' && rt === k ? ' on' : ''}" data-route="${k}" title="${esc(tip)}"><span class="ti" style="background:${c}">${iconSvg(TRANSIT_ICON[k] || 'bus', 13)}</span>${n}</button>`).join('');
+  return `<div class="sub-row"><span class="sub-label">线路 / 轨道</span>${kinds}</div>`
+    + `<div class="sub-row"><span class="sub-label">站点线路</span>${routeKinds}<span class="sub-tip">依次点击站点设线（轨道线需先用轨道把站连起来），右键或再点起点闭合，Enter 完成</span></div>`
+    + `<div class="sub-row sub-only" id="transitInfo"></div>`;
 }
 
 /** 地块大类：购买地块（扩容地图）说明 + 实时摘要（摘要由 UIManager 填充 #landInfo） */
@@ -208,7 +219,7 @@ export function catOf(tool) {
   if (tool === 'zone' || tool === 'dezone') return 'zone';
   if (tool === 'road' || tool === 'signal' || tool === 'oneway' || tool === 'laneedit' || tool === 'nodeedit') return 'road';
   if (tool === 'facility') return 'facility';
-  if (tool === 'transit') return 'transit';
+  if (tool === 'transit' || tool === 'route') return 'transit';
   if (tool === 'land') return 'land';
   if (tool === 'terrain') return 'terrain';
   if (tool === 'demolish') return 'demolish';
