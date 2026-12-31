@@ -6,7 +6,7 @@
 import * as THREE from 'three';
 import {
   GRID, N, CELL, ZONE_DEF, ROAD_DEF, FAC_DEF, BLD_SHAPE, Z_R, Z_C, Z_I, R_NONE, ZGRID, ZN, ZCELL, ZSUB,
-  PARCEL, PARCEL_GRID, PARCEL_COUNT, HOME, roadRank,
+  PARCEL, PARCEL_GRID, PARCEL_COUNT, HOME, roadRank, facStat, facLvOf, FAC_MAX_LV,
 } from '../sim/constants.js';
 import { mulberry32, parcelRect, parcelOfMap, parcelPriceForRing } from '../sim/City.js';
 import { VIEW_BY_KEY } from '../sim/views.js';
@@ -14,6 +14,7 @@ import { VEHICLE_DEF, TRANSIT, LINE_TYPES, MAX_LV, ELEV, SIGNAL } from '../sim/c
 import { getVehicleGeometry, VEH_MODEL_KEYS } from './vehModels.js';
 import { BLD_MODEL_KEYS, BLD_VARIANTS, getBldGeometry, variantsOf, bldModelTop } from './bldModels.js';
 import { growFloors, growDuration, growCap } from './growAnim.js';
+import { getFacilityGeometry, facilityModelTop } from './facModels.js';
 import { buildCraneParts } from './crane.js';
 import { TrafficSystem } from '../sim/traffic.js';
 import { signalCycleAt, signalPlan, SIG_DIRS, SIG_BIT, phaseName } from '../sim/signals.js';
@@ -596,7 +597,13 @@ export class WorldView {
   _initFacilities() {
     this.facGroup = new THREE.Group();
     this.scene.add(this.facGroup);
-    this.facMeshes = []; // {group, x, y, s, type, ring}
+    this.facMeshes = []; // {group, x, y, s, type, lv, ring, model, sel}
+    // 设施模型共用一套带施工裁剪的顶点色材质（与楼体生长动画同一套 shader）：
+    // 新建时按层生长、升级/扩建时从旧高度继续往上长。
+    this._facMat = makeGrowMaterial();
+    this._facDepth = makeGrowDepth();
+    this._facAnim = new Map(); // key `x,y` → { t0, dur, floors, from, top }
+    this._facSel = null;       // 当前选中的设施 { x, y, lv }（用于显示选中框）
   }
 
   _initHover() {
@@ -729,7 +736,7 @@ export class WorldView {
     }
     for (let k = 0; k < c.facilities.length; k++) {
       const f = c.facilities[k];
-      fs = (fs * 31 + f.type * 131 + f.x * 17 + f.y) | 0;
+      fs = (fs * 31 + f.type * 131 + f.x * 17 + f.y + ((f.lv | 0) || 1) * 997) | 0;
     }
     return { roadSig: rs, bldSig: bs, facSig: fs, zoneSig: ls, terrSig: ts, connSig: c._connSig | 0 };
   }
@@ -750,7 +757,7 @@ export class WorldView {
   }
 
   /** 全量重建（载入/撤销/新游戏/预设时调用） */
-  rebuildAll() {
+  rebuildAll(skipGrow = true) {
     if (this.city) this.city._rebuildRoadMasks();
     this._initUnowned();
     this._rebuildOwnedBorder();
@@ -760,7 +767,7 @@ export class WorldView {
     this._lastBldSig = '';
     this._lastFacSig = '';
     this._bldBase = {};
-    this._skipGrow = true;
+    this._skipGrow = !!skipGrow;
     this._grow.clear();
     this._rebuildBlocks();
     this._rebuildRoads();
@@ -1621,65 +1628,175 @@ export class WorldView {
   }
 
   _rebuildFacilities() {
-    // 清空旧设施
+    // 先把旧实例按坐标留档再摘掉旧组；旧组里未被复用的模型/自建几何在此释放（缓存几何不释放）
+    const oldByKey = this._facOld || (this._facOld = new Map());
+    oldByKey.clear();
+    for (const fm of this.facMeshes) oldByKey.set(fm.x + ',' + fm.y, fm);
     for (const fm of this.facMeshes) this.facGroup.remove(fm.group);
     this.facMeshes = [];
     const c = this.city;
+    const now = this._time || 0;
+    const seen = this._facSeen || (this._facSeen = new Set());
+    seen.clear();
     for (const f of c.facilities) {
       const def = FAC_DEF[f.type];
+      if (!def) continue;
+      const lv = Math.max(1, Math.min(FAC_MAX_LV, facLvOf(f)));
+      const st = facStat(def, lv);
+      const key = f.x + ',' + f.y;
+      seen.add(key);
       const g = new THREE.Group();
-      const cx = (f.x + (def.size - 1) / 2 - HALF + 0.5) * CELL; // 注意：(x - HALF + 0.5)*CELL 是格心；多格中心取平均
+      const cx = (f.x + (def.size - 1) / 2 - HALF + 0.5) * CELL;
       const cz = (f.y + (def.size - 1) / 2 - HALF + 0.5) * CELL;
       const gyF = this.groundYF(f.x + (def.size - 1) / 2, f.y + (def.size - 1) / 2);
-      g.position.set(0, gyF, 0);
-      const w = def.size * CELL * 0.86;
-      const h = def.h;
-      const body = new THREE.Mesh(
-        new THREE.BoxGeometry(w, h, w),
-        new THREE.MeshLambertMaterial({ color: 0xf4f2ee })
-      );
-      body.position.set(cx, h / 2 + 0.1, cz);
-      body.castShadow = true; body.receiveShadow = true;
-      g.add(body);
-      // 顶部色条（白模里用一点色彩做语义标识，不背离灰模风格）
-      const cap = new THREE.Mesh(
-        new THREE.BoxGeometry(w * 0.72, 0.5, w * 0.72),
-        new THREE.MeshLambertMaterial({ color: def.accent })
-      );
-      cap.position.set(cx, h + 0.35, cz);
-      cap.castShadow = true;
-      g.add(cap);
-      if (def.key === 'POWER') {
-        // 烟囱
-        for (const dx of [-w * 0.24, w * 0.24]) {
-          const ch = new THREE.Mesh(new THREE.BoxGeometry(1.6, 5.5, 1.6), new THREE.MeshLambertMaterial({ color: 0xd8d9db }));
-          ch.position.set(cx + dx, h + 3.0, cz - w * 0.15);
-          ch.castShadow = true;
-          g.add(ch);
-        }
-      } else if (def.key === 'PARK') {
-        for (const [dx, dz] of [[-1.6, -1.4], [1.5, -1.0], [-0.4, 1.6], [1.9, 1.7]]) {
-          const tree = new THREE.Mesh(new THREE.BoxGeometry(0.9, 1.6, 0.9), new THREE.MeshLambertMaterial({ color: def.accent }));
-          tree.position.set(cx + dx, 1.5, cz + dz);
-          tree.castShadow = true;
-          g.add(tree);
-        }
-      } else if (def.key === 'WATER') {
-        const tank = new THREE.Mesh(new THREE.BoxGeometry(w * 0.4, 1.6, w * 0.4), new THREE.MeshLambertMaterial({ color: def.accent }));
-        tank.position.set(cx + w * 0.2, h + 0.9, cz - w * 0.2);
-        g.add(tank);
+      g.position.set(cx, gyF, cz);
+      // ---- 程序化设施模型（按 设施 key × 等级 取合并几何）----
+      const geo = getFacilityGeometry(def.key, lv);
+      const top = facilityModelTop(def.key, lv);
+      let model = null;
+      const old = oldByKey.get(key);
+      if (old && old.model && old.geoKey === def.key + '@' + lv) {
+        // 同型同等级：复用旧模型（含已有的 aGrow 进度）
+        model = old.model;
+        g.add(model);
+      } else if (geo) {
+        // 克隆一份几何以承载本实例的 aGrow 属性（每个设施独立的施工高度），并清掉旧几何
+        const gg = geo.clone();
+        gg.setAttribute('aGrow', new THREE.InstancedBufferAttribute(new Float32Array([1e6]), 1));
+        model = new THREE.Mesh(gg, this._facMat);
+        model.customDepthMaterial = this._facDepth;
+        model.castShadow = true;
+        model.receiveShadow = true;
+        model.position.set(0, 0, 0);
+        model.userData.grow = gg.attributes.aGrow;
+        model.geometry.userData.own = true; // 自建（可释放）；缓存的共享几何没有这个标记
+        g.add(model);
       }
-      // 覆盖范围环（仅悬停/选中时显示由 App 控制，这里默认隐藏）
+      if (old && old.model && old.model !== model && old.model.geometry && old.model.geometry.userData.own) {
+        old.model.geometry.dispose();
+      }
+      // ---- 施工生长动画：新建从 0 长到 top；升级/扩建从旧等级高度接着往上长 ----
+      let anim = this._facAnim.get(key);
+      const prev = anim ? anim.lv : 0;
+      if (!anim || prev !== lv || (anim.top && anim.top !== top)) {
+        let from = 0;
+        if (anim && prev !== lv && this._skipGrow !== true) {
+          const p = anim.dur > 0 ? Math.min(1, Math.max(0, (now - anim.t0) / anim.dur)) : 1;
+          const already = anim.from + (1 - anim.from) * p;
+          from = Math.min(0.72, (anim.top * already) / Math.max(1, top));
+        }
+        const floors = Math.max(2, Math.min(12, Math.round(top / 2.4)));
+        const dur = Math.max(1.2, Math.min(4.0, 0.9 + floors * 0.26));
+        anim = { lv, t0: this._skipGrow ? -1e9 : now, dur, floors, from, top };
+        this._facAnim.set(key, anim);
+      }
+      if (model) {
+        this._applyFacGrow(model, anim, now);
+      }
+      // ---- 覆盖范围环（仅悬停 / 专题视图时显示，由 _syncFacRings 控制）----
       const ring = new THREE.Mesh(
-        new THREE.RingGeometry(def.radius * CELL - 0.45, def.radius * CELL, 64),
-        new THREE.MeshBasicMaterial({ color: def.accent, transparent: true, opacity: 0.3, side: THREE.DoubleSide, depthWrite: false })
+        new THREE.RingGeometry(Math.max(1, st.radius * CELL - 0.55), st.radius * CELL, 72),
+        new THREE.MeshBasicMaterial({ color: def.accent, transparent: true, opacity: 0.32, side: THREE.DoubleSide, depthWrite: false })
       );
       ring.rotation.x = -Math.PI / 2;
-      ring.position.set(cx, 0.5, cz); // 环随 group 一起抬高
+      ring.position.set(0, 0.42, 0); // 相对设施组（组已抬到地面）
       ring.visible = false;
+      ring.renderOrder = 4;
       g.add(ring);
+      // ---- 选中 / 悬停底座高亮（角标环，不遮挡模型）----
+      const selW = def.size * CELL + 0.6;
+      const sel = new THREE.Group();
+      const selMat = new THREE.MeshBasicMaterial({ color: 0x3ddc84, transparent: true, opacity: 0.85, depthWrite: false });
+      const barT = 0.22, hgt = 0.34;
+      for (const [bx, bz, bw, bd] of [[0, -selW / 2, selW, barT], [0, selW / 2, selW, barT], [-selW / 2, 0, barT, selW], [selW / 2, 0, barT, selW]]) {
+        const m = new THREE.Mesh(new THREE.BoxGeometry(bw, hgt, bd), selMat);
+        m.position.set(bx, 0.32, bz);
+        m.renderOrder = 6;
+        sel.add(m);
+      }
+      sel.visible = false;
+      g.add(sel);
       this.facGroup.add(g);
-      this.facMeshes.push({ group: g, ring, x: f.x, y: f.y, s: def.size, type: f.type, cx, cz });
+      this.facMeshes.push({ group: g, ring, sel, model, anim, x: f.x, y: f.y, s: def.size, type: f.type, lv, cx, cz, top, def, geoKey: def.key + '@' + lv });
+    }
+    // 释放未被复用的旧模型（已拆除 / 已升级换型）与旧 ring / 高亮几何
+    const liveModels = new Set(this.facMeshes.map((m) => m.model).filter(Boolean));
+    for (const [k, fm] of oldByKey) {
+      if (fm.model && !liveModels.has(fm.model) && fm.model.geometry && fm.model.geometry.userData.own) fm.model.geometry.dispose();
+      if (fm.ring && fm.ring.geometry) fm.ring.geometry.dispose();
+      if (fm.sel) for (const ch of fm.sel.children) { ch.geometry && ch.geometry.dispose(); }
+    }
+    // 清理已拆除设施的动画记录
+    for (const k of [...this._facAnim.keys()]) if (!seen.has(k)) this._facAnim.delete(k);
+    this.facAnimActive = true; // 触发下一帧重新检查生长动画
+    this._syncFacSel();
+  }
+
+  /** 立即重建设施层（升级 / 新建后用：不跳过生长动画，从旧高度继续往上长 / 从 0 长起） */
+  refreshFacilities() {
+    this._skipGrow = false;
+    this._lastFacSig = '';
+    this._rebuildFacilities();
+    this._syncFacRings();
+  }
+
+  /** 按动画进度设置某设施模型的施工高度（aGrow） */
+  _applyFacGrow(model, anim, now) {
+    const p = anim.dur > 0 ? Math.min(1, Math.max(0, (now - anim.t0) / anim.dur)) : 1;
+    // p<=0：新建从 0 起、升级保留旧等级高度（from）；p>=1：解除裁剪
+    const h = p >= 1 ? 1e6 : anim.top * (anim.from + (1 - anim.from) * this._easeFac(p, anim.floors));
+    const attr = model.userData.grow;
+    if (attr) { attr.array[0] = h; attr.needsUpdate = true; }
+    return p;
+  }
+
+  /** 设施施工缓动：呈台阶状一层层往上长（每层先停一下再升，h≤0 无台阶） */
+  _easeFac(p, floors) {
+    const fl = Math.max(1, floors | 0);
+    const f = p * fl;
+    const k = Math.floor(f);
+    const sub = f - k;
+    const HOLD = 0.34;
+    const built = sub > HOLD ? k + ((sub - HOLD) / (1 - HOLD)) ** 2 * (3 - 2 * ((sub - HOLD) / (1 - HOLD))) : k;
+    return Math.min(1, Math.max(0, built / fl));
+  }
+
+  /** 每帧推进设施施工生长动画（有进行中的动画时才更新 aGrow） */
+  _updateFacGrow() {
+    if (!this.facAnimActive || !this.facMeshes || !this.facMeshes.length) return;
+    const now = this._time || 0;
+    let active = 0;
+    for (let k = 0; k < this.facMeshes.length; k++) {
+      const fm = this.facMeshes[k];
+      const a = fm.anim;
+      if (!a || !fm.model) continue;
+      const done = a.top <= 0 || (a.dur > 0 && now - a.t0 > a.dur + 0.05);
+      if (done) {
+        const attr = fm.model.userData.grow;
+        if (attr && attr.array[0] < 1e5) { attr.array[0] = 1e6; attr.needsUpdate = true; }
+        continue;
+      }
+      active++;
+      this._applyFacGrow(fm.model, a, now);
+    }
+    this.facAnimActive = active > 0;
+  }
+
+  /** 设置选中设施（高亮底座环 + 上方标记）：cell 为设施任意一格，null 清除 */
+  setFacilitySelected(cell) {
+    const c = this.city;
+    const idx = cell >= 0 ? c.facIdx[cell] : -1;
+    const f = idx >= 0 ? c.facilities[idx] : null;
+    this._facSel = f ? { x: f.x, y: f.y } : null;
+    this._syncFacSel();
+  }
+
+  _syncFacSel() {
+    if (!this.facMeshes) return;
+    const s = this._facSel;
+    for (const fm of this.facMeshes) {
+      const on = !!s && fm.x === s.x && fm.y === s.y;
+      if (fm.sel) fm.sel.visible = on;
     }
   }
 
@@ -2363,6 +2480,16 @@ export class WorldView {
       if (hoverIdx !== undefined) show = k === hoverIdx;
       else if (rings.length) show = rings.includes(fd.cov || '');
       fm.ring.visible = show;
+      if (show) {
+        const st = facStat(fd, fm.lv);
+        const r2 = Math.max(1, st.radius * CELL);
+        // 环半径随等级变化（升级后半径扩大）：重设几何只在半径变化时
+        if (!fm._ringR || Math.abs(fm._ringR - r2) > 0.01) {
+          fm._ringR = r2;
+          fm.ring.geometry.dispose();
+          fm.ring.geometry = new THREE.RingGeometry(r2 - 0.55, r2, 72);
+        }
+      }
     }
   }
 
@@ -2411,8 +2538,9 @@ export class WorldView {
     // 4.5) 红绿灯相位动画（四向独立 + 红/黄/绿三色圆灯）
     this._updateSignals();
 
-    // 4.6) 楼体施工生长动画 + 塔吊作业（每帧推进）
+    // 4.6) 楼体施工生长动画 + 塔吊作业（每帧推进）；设施新建/升级的段状生长动画
     if (this._bldInst.length && (this._growShown > 0 || this._frame % 10 === 0)) this._updateGrow();
+    this._updateFacGrow();
 
     // 4.7) 城市连接口箭头动画（底座呼吸 + 小箭头流动）
     this._updateConnections(dt);

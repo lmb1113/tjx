@@ -363,6 +363,65 @@ for (const f of FAC_LIST) { FAC_DEF[f.id] = f; }
 export const FAC_BY_KEY = {};
 for (const f of FAC_LIST) FAC_BY_KEY[f.key] = f;
 
+// =====================================================================
+// 设施升级 / 扩建（等级 1..FAC_MAX_LV）
+//   - 每座设施建成时为 1 级；可原地升级（占地不变，在场地内扩建附属设施/设备）
+//   - 升级收益：覆盖半径逐级扩大，容量类（电/水/垃圾/医疗/治安/教育）按倍率放大，
+//     污染/噪声/维护费同步增加（更高负荷 = 更贵、更吵）
+//   - 模型按「设施 key × 等级」程序化生成（render/facModels.js），等级越高体量越大、部件越多
+// =====================================================================
+export const FAC_MAX_LV = 3;
+export const FAC_LV_NAME = ['', '1 级', '2 级', '3 级'];
+// 各级相对 1 级的倍率：下标 = 目标等级（0 占位）
+export const FAC_LV_MUL = {
+  capacity: [0, 1, 1.7, 2.6],   // 容量倍率（电/水/垃圾/医疗/治安/教育）
+  radiusAdd: [0, 0, 3, 6],      // 覆盖半径增量（格）
+  upkeep: [0, 1, 1.55, 2.2],    // 维护费倍率
+  pollution: [0, 1, 1.28, 1.58],// 污染倍率
+  noise: [0, 1, 1.22, 1.45],    // 噪声倍率
+  upgradeCost: [0, 0, 0.8, 1.25], // 从 lv-1 升到 lv 的造价（相对建造价）
+  h: [0, 1, 1.3, 1.65],         // 视觉体量倍率（模型另有真实高度）
+};
+
+const _FAC_STAT_CACHE = new Map();
+/**
+ * 某设施在某个等级下的实际生效数值（纯函数 + 缓存）。
+ * 返回 { lv, maxLv, radius, capacity, upkeep, pollution, upgradeCost, maxed, next }：
+ *   - radius / capacity / upkeep / pollution 为该等级的生效值
+ *   - upgradeCost 为升到下一级需要的费用；maxed = 已满级；next 为下一等级的预览（无则 null）
+ */
+export function facStat(defOrId, lv = 1) {
+  const def = typeof defOrId === 'number' ? FAC_DEF[defOrId] : defOrId;
+  if (!def) return null;
+  const maxLv = def.maxLv || FAC_MAX_LV;
+  const L = Math.max(1, Math.min(maxLv, lv | 0 || 1));
+  const key = def.id + ':' + L;
+  let st = _FAC_STAT_CACHE.get(key);
+  if (st) return st;
+  const radius = def.radius + FAC_LV_MUL.radiusAdd[L];
+  const capacity = def.capacity ? Math.round(def.capacity * FAC_LV_MUL.capacity[L]) : 0;
+  const upkeep = Math.round(def.upkeep * FAC_LV_MUL.upkeep[L] * 10) / 10;
+  const pollution = def.pollution ? Math.round(def.pollution * FAC_LV_MUL.pollution[L]) : 0;
+  const maxed = L >= maxLv;
+  const upgradeCost = maxed ? 0 : Math.round((def.cost * FAC_LV_MUL.upgradeCost[L + 1]) / 100) * 100;
+  st = { lv: L, maxLv, radius, capacity, upkeep, pollution, upgradeCost, maxed, next: null };
+  if (!maxed) {
+    const nLv = L + 1;
+    st.next = {
+      lv: nLv,
+      radius: def.radius + FAC_LV_MUL.radiusAdd[nLv],
+      capacity: def.capacity ? Math.round(def.capacity * FAC_LV_MUL.capacity[nLv]) : 0,
+      upkeep: Math.round(def.upkeep * FAC_LV_MUL.upkeep[nLv] * 10) / 10,
+      pollution: def.pollution ? Math.round(def.pollution * FAC_LV_MUL.pollution[nLv]) : 0,
+      cost: upgradeCost,
+    };
+  }
+  _FAC_STAT_CACHE.set(key, st);
+  return st;
+}
+/** 设施实际等级（设施对象没有 lv 字段时视为 1 级） */
+export function facLvOf(f) { return (f && f.lv) | 0 || 1; }
+
 // 需要在 sim 里做覆盖场计算的服务类型
 export const COV_KEYS = ['power', 'water', 'trash', 'health', 'police', 'fire', 'school', 'park', 'leisure', 'edu', 'clean', 'bus', 'rail', 'metro', 'air', 'sea'];
 export const COV_NAME = {

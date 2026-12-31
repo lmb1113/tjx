@@ -3,6 +3,7 @@
 import {
   GRID, N, CELL, ZONE_DEF, ROAD_DEF, FAC_DEF, COV_KEYS, COV_NAME, COV_UNIT, FAC_GROUPS, MILESTONES, SPEEDS, Z_R, Z_C, Z_I, R_LOCAL, R_ARTERIAL, R_HIGHWAY,
   LEVEL_NAMES, LEVEL_TITLES, MAX_LV, ZGRID, ZN, ZCELL, ZONE_DEPTH, ZSUB, PARCEL, PARCEL_COUNT,
+  facStat, FAC_MAX_LV,
 } from '../sim/constants.js';
 import { VIEW_GROUPS, VIEW_BY_KEY, cssGradient } from '../sim/views.js';
 import { parcelPriceForRing, parcelOfMap } from '../sim/City.js';
@@ -172,7 +173,7 @@ export class UIManager {
           <div class="wlist">
             <div class="wi"><b>1. 路网是骨架</b>按住左键拖拽修路（支路 2 车道 / 干道 4 车道 / 高速 6 车道，可斜向、可弯弧），同一路段可用另一等级覆盖切换；按 G 换吸附角度、C 切换曲线/直线 → 分区贴着路生长。</div>
             <div class="wi"><b>2. 分区会生长</b>分区细格 96×96（每模拟格 2×2、每格 4 世界单位）：只能贴着支路/干道两侧、沿街向内最多 4 个分区格深规划，高速两侧不能规划；建筑必须临街（贴路第一排）才可建造，形状随等级与道路限宽变化（1→5 级，沿街宽受车道数限制），环境与服务差会废弃。</div>
-            <div class="wi"><b>3. 服务要配套</b>20 种设施 / 11 类服务：发电有煤电与风电、供水有水厂与水塔、医疗有诊所与医院、教育从小学到大学、还有体育馆/图书馆/中央公园/污水处理厂。各有半径与容量，容量不足会限供。</div>
+            <div class="wi"><b>3. 服务要配套</b>25 种设施 / 16 类服务，建模为程序化白模（电厂有冷却塔/烟囱/煤场，医院有门诊楼与停机坪，机场有跑道/塔台/飞机…）。每种设施都能原地升级 1→3 级（扩建二期/三期设备，占地不变）：覆盖半径 +3/+6 格、容量 ×1.7/×2.6，维护与污染同步上涨；查看模式点选设施 → 面板里点「升级」或按 P。容量不足会限供。</div>
             <div class="wi"><b>4. 需求是信号</b>RCI 需求告诉你缺什么；就业、拥堵、污染、地价与幸福度会反过来影响人口迁移。</div>
             <div class="wi"><b>5. 先接通城市连接口</b>开局必须先有「城市连接口」（已购边界上的道路出口，带绿色箭头与标签）：只有连通连接口，外来人口与车流才能进出、住宅才会迁入、建筑才会生长。把道路继续修到已购范围边界会自动新增连接口（与新的外部城市建立连接）。</div>
             <div class="wi"><b>6. 买地扩容</b>世界 256×256 模拟格 = 16×16 = 256 块 16×16 地块；初始只拥有左上 3×3（48×48）。点底栏「地块」后，左键点击未购买的大格子即可购买（需与已购地块相邻，越外圈越贵），买到 256×256 全图。</div>
@@ -296,6 +297,10 @@ export class UIManager {
       if (!btn) return;
       if (btn.dataset.cat) {
         this._showCat(btn.dataset.cat);
+        return;
+      }
+      if (btn.dataset.facUp !== undefined) {
+        app.upgradeFacilityAt(+btn.dataset.facUp);
         return;
       }
       if (btn.dataset.tool) {
@@ -976,13 +981,29 @@ export class UIManager {
     let badge = '空地', color = '#6f7c8c', title = '未规划地块', rows = [], desc = '';
     if (ft !== 0) {
       const def = FAC_DEF[ft];
-      badge = '设施'; color = '#' + def.accent.toString(16).padStart(6, '0'); title = def.name;
+      const fobj = c.facilityAt ? c.facilityAt(cell) : null;
+      const lv = Math.max(1, Math.min(FAC_MAX_LV, (fobj && fobj.lv) || 1));
+      const st = facStat(def, lv);
+      badge = lv >= FAC_MAX_LV ? '设施 · 满级' : `设施 · ${lv} 级`;
+      color = '#' + def.accent.toString(16).padStart(6, '0'); title = def.name;
       desc = def.desc;
-      rows.push(['等级/半径', '覆盖 ' + def.radius + ' 格']);
+      rows.push(['等级', `${lv} / ${FAC_MAX_LV} 级`]);
+      rows.push(['覆盖半径', `${st.radius} 格` + (st.next ? `（下级 ${st.next.radius} 格）` : '（已满级）')]);
       if (def.capacity) {
         const unit = COV_UNIT[def.cov] || '人';
         const dem = c.util[def.cov] ? c.util[def.cov].dem : 0;
-        rows.push(['容量', `${fmt(def.capacity)} ${unit}（当前负荷 ${fmt(dem)} ${unit} · ${c.util[def.cov] ? Math.round(Math.min(1, c.util[def.cov].eff) * 100) : 100}%）`]);
+        rows.push(['容量', `${fmt(st.capacity)} ${unit}（当前负荷 ${fmt(dem)} ${unit} · ${c.util[def.cov] ? Math.round(Math.min(1, c.util[def.cov].eff) * 100) : 100}%）`]);
+        if (st.next) rows.push(['下级容量', `+${fmt(st.next.capacity - st.capacity)} ${unit} → ${fmt(st.next.capacity)} ${unit}`]);
+      } else if (st.next) {
+        rows.push(['下级覆盖', `半径 +${st.next.radius - st.radius} 格`]);
+      }
+      rows.push(['维护', `$${st.upkeep.toLocaleString('en-US')}/天` + (st.next ? ` → $${st.next.upkeep.toLocaleString('en-US')}/天` : '')]);
+      // 升级 / 扩建操作行（点击读数条按钮或按 P）
+      if (st.maxed) {
+        rows.push(['升级', '已达最高等级（3 级）']);
+      } else {
+        const afford = c.freeMode || c.money >= st.upgradeCost;
+        rows.push(['升级费用', `$${st.upgradeCost.toLocaleString('en-US')}（升至 ${lv + 1} 级${afford ? '' : ' · 资金不足'}）`]);
       }
     } else if (rd !== 0) {
       const def = ROAD_DEF[rd];
@@ -1083,9 +1104,24 @@ export class UIManager {
       rows.push(['分区细格', `${ZGRID}×${ZGRID} 格（每格 ${ZCELL} 世界单位，每模拟格 2×2）`]);
       desc = '空地。分区需贴着支路/干道两侧（纵深最多 ' + ZONE_DEPTH + ' 个分区格）；建筑只能从临街第一排分区格生长。';
     }
+    // 设施升级操作按钮（查看模式下点选设施后出现）
+    let facActions = '';
+    if (ft !== 0) {
+      const def = FAC_DEF[ft];
+      const fobj = c.facilityAt ? c.facilityAt(cell) : null;
+      const lv = Math.max(1, Math.min(FAC_MAX_LV, (fobj && fobj.lv) || 1));
+      const st = facStat(def, lv);
+      if (st.maxed) {
+        facActions = `<div class="fac-act"><button class="btn-mini" id="btnFacUp" disabled>已满级</button><span class="fac-hint">${lv} 级 · 覆盖 ${st.radius} 格 · $${st.upkeep}/天</span></div>`;
+      } else {
+        const afford = c.freeMode || c.money >= st.upgradeCost;
+        facActions = `<div class="fac-act"><button class="btn-mini up${afford ? '' : ' lack'}" id="btnFacUp" data-fac-up="${cell}" title="原地升级 / 扩建（占地不变，覆盖与容量提升，维护增加）">升级到 ${lv + 1} 级 · $${st.upgradeCost.toLocaleString('en-US')}</button><span class="fac-hint">${afford ? '按 P 也可升级' : '资金不足'}</span></div>`;
+      }
+    }
     box.innerHTML = `
       <div class="ih"><span class="badge" style="background:${color};color:#0b1118">${badge}</span><span class="title">${title}</span><span class="coords">(${x}, ${y})</span></div>
       ${rows.map(([k, v]) => `<div class="irow"><span>${k}</span><span>${v}</span></div>`).join('')}
+      ${facActions}
       <div class="idesc">${desc}</div>`;
     box.classList.add('show');
   }

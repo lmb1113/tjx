@@ -5,6 +5,7 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import {
   GRID, N, CELL, DAYS_PER_SECOND, SPEEDS, ZONE_DEF, ROAD_DEF, FAC_DEF, FAC_BY_KEY, MILESTONES, Z_R, Z_C, Z_I,
   TRANSIT, LINE_TYPES, MAX_LV, LOT_SHAPES, ZGRID, ZN, ZCELL, ZSUB, ZONE_DEPTH, PARCEL_COUNT, HOME, PARCEL, PARCEL_GRID, ELEV,
+  facStat, facLvOf, FAC_MAX_LV, COV_UNIT,
 } from '../sim/constants.js';
 import { City, parcelOfMap, parcelRect, parcelPriceForRing } from '../sim/City.js';
 import { applyPreset } from '../sim/preset.js';
@@ -193,7 +194,7 @@ export class App {
   }
 
   _drainEvents() {
-    for (const ev of this.city.events) this.ui.toast(ev.title, ev.text, ev.type === 'connection' ? 'ok' : 'gold', ev.type === 'connection' ? 3200 : undefined);
+    for (const ev of this.city.events) this.ui.toast(ev.title, ev.text, (ev.type === 'connection' || ev.type === 'facility') ? 'ok' : 'gold', ev.type === 'connection' ? 3200 : undefined);
     this.city.events.length = 0;
   }
 
@@ -230,6 +231,7 @@ export class App {
       else if (k === 'u') this.setTool('oneway');
       else if (k === 'j') this.setTool('laneedit');
       else if (k === 'k') this.setTool('nodeedit');
+      else if (k === 'p') this.upgradeSelectedFacility();
       else if (k === '4') this.setTransitTool('bus');
       else if (k === '5') this.setTransitTool('taxi');
       else if (k === '6') this.setTransitTool('metro');
@@ -919,6 +921,7 @@ export class App {
     this.ui.hideRoadReadout();
     if (this.ui.hideNodeMoveReadout) this.ui.hideNodeMoveReadout();
     this.world.setHover(this._hoverCell, this.tool, this._brushInfo());
+    if (this.world.setFacilitySelected) this.world.setFacilitySelected(-1);
     this.ui.syncTool();
     if (this.tool === 'road') this.ui.toast('修路', '按住左键拖拽画线；路线按当前角度吸附栅格化，松开即施工' + (this.roadElev ? `（高架 ${this.roadElev} 级：PageUp/PageDown 调高度）` : '（PageUp/PageDown 调道路高度）'), 'info', 2600);
     if (this.tool === 'demolish') this.ui.toast('拆除', '按住左键拖拽 / 点击推掉建筑、道路与设施（推土机已就位）', 'info', 2400);
@@ -1072,7 +1075,10 @@ export class App {
       const def = FAC_DEF[this.facType];
       const r = this.city.buildFacility(this.facType, cx, cy);
       if (r.ok) {
-        this._changed = true; this.world.onFacilityBuilt(); this.ui.refreshAll();
+        this._changed = true;
+        if (this.world.refreshFacilities) this.world.refreshFacilities(); else this.world.onFacilityBuilt();
+        this.city.markCoverageDirty();
+        this.ui.refreshAll();
         if (r.demolished > 0) this.ui.toast(def.name + ' 已建成', `覆盖并推倒了 ${r.demolished} 栋建筑、清理 ${r.cleared} 格分区`, 'info', 2200);
       } else if (r.reason) this.ui.toast(`${def.name} 无法建造`, r.reason, 'warn');
       return;
@@ -1129,7 +1135,7 @@ export class App {
     const i = y * GRID + x;
     if (this.city.signal[i]) { this.city.setSignal(x, y, false); return { ok: true }; }
     if (this.city.removeLineAt(x, y)) { this.world.rebuildAll(); return { ok: true }; }
-    if (this.city.facType[i] !== 0) { this.city.removeFacilityAt(i); this.world.onFacilityRemoved(); return { ok: true }; }
+    if (this.city.facType[i] !== 0) { this.city.removeFacilityAt(i); if (this.world.refreshFacilities) this.world.refreshFacilities(); else this.world.onFacilityRemoved(); return { ok: true }; }
     if (this.city.road[i] !== 0) return this.city.setRoad(x, y, 0);
     if (this.city.zone[i] !== 0) return this.city.setZone(x, y, 0);
     return { ok: false };
@@ -1145,7 +1151,7 @@ export class App {
     const c = this.city;
     return {
       zone: c.zone.slice(), road: c.road.slice(), roadElev: c.roadElev.slice(), roadDir: c.roadDir.slice(), roadLanes: c.roadLanes.slice(), signal: c.signal.slice(),
-      fac: c.facilities.map((f) => [f.type, f.x, f.y]),
+      fac: c.facilities.map((f) => [f.type, f.x, f.y, facLvOf(f)]),
       lines: c.lines.map((l) => ({ id: l.id, type: l.type, cells: l.cells.map((q) => [q[0], q[1]]) })),
       tracks: c.tracks.map((t) => ({ id: t.id, type: t.type, cells: t.cells.map((q) => [q[0], q[1]]) })),
       strokes: c.roadStrokes.map((st) => ({ t: st.t, p: st.p.map((q) => [q[0], q[1]]), c: st.cells.map((q) => [q[0], q[1]]) })),
@@ -1170,14 +1176,14 @@ export class App {
     // 重建道路图与设施（先重建图，后续地块校验要用到 road）
     c.facilities.length = 0;
     c.facType.fill(0); c.facIdx.fill(-1); c.facCount.fill(0);
-    for (const [t, x, y] of s.fac) {
+    for (const [t, x, y, lv] of s.fac) {
       const def = FAC_DEF[t];
       const idx = c.facilities.length;
       for (let dy = 0; dy < def.size; dy++) for (let dx = 0; dx < def.size; dx++) {
         const i = (y + dy) * GRID + x + dx;
         c.facType[i] = t; c.facIdx[i] = idx;
       }
-      c.facilities.push({ type: t, x, y, idx, s: def.size });
+      c.facilities.push({ type: t, x, y, idx, s: def.size, lv: Math.max(1, Math.min(FAC_MAX_LV, (lv | 0) || 1)) });
       c.facCount[t]++;
     }
     // 恢复线路与轨道
@@ -1318,8 +1324,40 @@ export class App {
     const c = this.city;
     const x = cell % GRID, y = (cell / GRID) | 0;
     this.ui.showInspect(cell, hover);
-    if (!hover) this.world.setSelected(cell);
+    if (!hover) {
+      this.world.setSelected(cell);
+      // 选中的是设施 → 渲染层高亮底座框（便于确认升级对象）
+      if (this.world.setFacilitySelected) this.world.setFacilitySelected(c.facType[cell] ? cell : -1);
+    }
   }
+
+  /** 升级指定格所属的设施（查看模式下点选设施后按 P / 读数条「升级」按钮；可撤销） */
+  upgradeFacilityAt(cell) {
+    const c = this.city;
+    if (cell === undefined || cell < 0 || !c.facType[cell]) {
+      this.ui.toast('设施升级', '先切到「查看」并点选一座设施，再按 P 升级 / 扩建', 'info', 2200);
+      return null;
+    }
+    const preSnap = this._snapshot();
+    const before = c.money;
+    const r = c.upgradeFacility(cell);
+    if (!r.ok) {
+      // 满级：提示但不再刷新的 toast（读数条按钮会禁用）
+      this.ui.toast('无法升级', r.reason || '条件不满足', 'warn', 2000);
+      return r;
+    }
+    c.dirty.coverage = true;
+    c.markCoverageDirty();
+    this._pushUndo({ label: `设施升级 · ${r.title}`, snap: preSnap });
+    // 只刷新设施层：保留生长动画（run 中 _skipGrow 关闭 → 从旧高度往上长）
+    if (this.world.refreshFacilities) this.world.refreshFacilities();
+    else this.world.rebuildAll();
+    this.ui.refreshAll();
+    // 提示由 City 推送的事件统一弹出（含花费与升级前后对比），这里不重复 toast
+    return r;
+  }
+
+  upgradeSelectedFacility() { return this.upgradeFacilityAt(this._inspectCell); }
 
   // =====================================================================
   // 存档 / 新游戏 / 预设

@@ -1,6 +1,6 @@
 // 底部「细类」面板：按当前大类（道路 / 分区 / 设施 / 公共交通）生成按钮 HTML
 // 纯函数（不依赖 DOM），便于测试与在 UIManager 里复用。
-import { FAC_DEF, FAC_GROUPS, ZONE_DEF, Z_R, Z_C, Z_I, ROAD_DEF, ROAD_ORDER, ZGRID, ZCELL, ZONE_DEPTH, PARCEL, PARCEL_COUNT, LAND, COV_UNIT } from '../sim/constants.js';
+import { FAC_DEF, FAC_GROUPS, ZONE_DEF, Z_R, Z_C, Z_I, ROAD_DEF, ROAD_ORDER, ZGRID, ZCELL, ZONE_DEPTH, PARCEL, PARCEL_COUNT, LAND, COV_UNIT, FAC_MAX_LV } from '../sim/constants.js';
 import { iconSvg, TRANSIT_ICON } from './icons.js';
 
 function fmt(n) { return Math.round(n).toLocaleString('en-US'); }
@@ -137,7 +137,7 @@ export function facilitySubHtml(app) {
       const hex = '#' + (def.color || def.accent).toString(16).padStart(6, '0');
       const on = app.tool === 'facility' && app.facType === def.id;
       const unit = COV_UNIT[def.cov] || '人';
-      const tip = `${def.name} · $${fmt(def.cost)} · 维护 $${def.upkeep}/天 · 覆盖半径 ${def.radius} 格${def.capacity ? ` · 容量 ${fmt(def.capacity)} ${unit}` : ''}\n${def.desc}`;
+      const tip = `${def.name} · $${fmt(def.cost)} · 维护 $${def.upkeep}/天 · 覆盖半径 ${def.radius} 格${def.capacity ? ` · 容量 ${fmt(def.capacity)} ${unit}` : ''}\n可原地升级 1→${FAC_MAX_LV} 级（占地不变，每级半径 +3 格、容量 ×1.7/×2.6）\n${def.desc}`;
       const ico = iconSvg(def.key, 13);
       return `<button class="sub-btn fac${on ? ' on' : ''}" data-tool="facility" data-fac="${def.id}" title="${esc(tip)}"><span class="fi" style="background:${hex}">${ico}</span><span class="fnn">${esc(def.short || def.name)}</span><span class="fc">${fmt(def.cost)}</span></button>`;
     }).join('');

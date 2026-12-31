@@ -1,7 +1,7 @@
 // 城市模拟核心：路网图 / 交通分配 / 分区 / 人口 / 需求 / 服务覆盖 / 生长 / 预算
 // 纯逻辑模块：不依赖 DOM 与渲染，可直接在 Node 中跑测试与基准。
 import {
-  GRID, N, Z_NONE, Z_R, Z_C, Z_I, ROAD_DEF, LOT_UNITS, PER_LOT, FAC_DEF, COV_KEYS,
+  GRID, N, Z_NONE, Z_R, Z_C, Z_I, ROAD_DEF, LOT_UNITS, PER_LOT, FAC_DEF, facStat, facLvOf, FAC_LV_MUL, FAC_MAX_LV, COV_UNIT, COV_KEYS,
   TAX_BASE, DEFAULT_TAX, MILESTONES, START_MONEY, TRAFFIC, TRANSIT,
   MAX_LV, LOT_SHAPES, LV_DENSITY, ELEV, roadElevCost, roadUpkeep, SIGNAL, roadRank,
   ZSUB, ZGRID, ZN, ZONE_DEPTH, ZONE_COST,
@@ -613,7 +613,7 @@ export class City {
         this.facIdx[i] = idx;
       }
     }
-    this.facilities.push({ type, x, y, idx, s });
+    this.facilities.push({ type, x, y, idx, s, lv: 1 });
     this.facCount[type]++;
     this.money -= def.cost;
     this.dirty.coverage = true;
@@ -633,6 +633,52 @@ export class City {
     if (demolished > 0) this.dirty.coverage = true;
     if (def.cov === 'rail' || def.cov === 'metro' || def.cov === 'air' || def.cov === 'sea') this.dirty.transit = true;
     return { ok: true, cost: def.cost, cleared, demolished };
+  }
+
+  // =====================================================================
+  // 设施升级 / 扩建
+  //   设施可原地升级（占地不变，场地内扩建二期/三期设备）：
+  //   覆盖半径逐级扩大，容量倍率上涨，维护/污染/噪声提高；模型分等级重建，并带施工生长动画。
+  // =====================================================================
+  /** 某模拟格上的设施对象（无则 null） */
+  facilityAt(cell) {
+    const idx = this.facIdx[cell];
+    if (idx < 0) return null;
+    return this.facilities[idx] || null;
+  }
+
+  /**
+   * 升级指定设施到下一级。
+   * 返回 { ok, lv, prev, cost, title?, text?, reason? }；满级/资金不足/未找到会 ok:false 并带 reason。
+   * 升级会同步：dirty.coverage、公用事业、渲染 facSig（设施对象 lv 变化 → 渲染按新等级重建模型）。
+   */
+  upgradeFacility(cell, free = false) {
+    const f = this.facilityAt(cell);
+    if (!f) return { ok: false, reason: '此处没有可升级的设施' };
+    const def = FAC_DEF[f.type];
+    const st = facStat(def, facLvOf(f));
+    if (st.maxed) return { ok: false, reason: '已达最高等级', maxed: true, lv: st.lv };
+    if (!free && !this.freeMode && this.money < st.upgradeCost) {
+      return { ok: false, reason: `资金不足（需要 $${st.upgradeCost.toLocaleString('en-US')}）`, cost: st.upgradeCost };
+    }
+    const prev = st.lv;
+    f.lv = prev + 1;
+    // 设施类型统计不用改（数量不变）；覆盖场/公用事业需重算
+    if (!free) this.money -= st.upgradeCost;
+    this.dirty.coverage = true;
+    if (def.cov === 'rail' || def.cov === 'metro' || def.cov === 'air' || def.cov === 'sea') this.dirty.transit = true;
+    this._emitEvent({
+      type: 'facility', title: `${def.name} 升级到 ${f.lv} 级`,
+      text: `覆盖半径 ${st.radius} → ${st.next.radius} 格${def.capacity ? `，容量 ${st.capacity.toLocaleString('en-US')} → ${st.next.capacity.toLocaleString('en-US')} ${COV_UNIT[def.cov] || '人'}` : ''}；维护 $${st.upkeep}/天 → $${st.next.upkeep}/天`,
+    });
+    return { ok: true, lv: f.lv, prev, cost: free ? 0 : st.upgradeCost, title: def.name, stat: facStat(def, f.lv) };
+  }
+
+  _emitEvent(ev) {
+    if (!this.events) return;
+    if (ev.day === undefined) ev.day = Math.floor(this.day);
+    this.events.push(ev);
+    if (this.events.length > 120) this.events.shift();
   }
 
   // =====================================================================
@@ -2064,7 +2110,7 @@ export class City {
     buildLaneGraph(this);
     let ms = (ec * 131 + this.network.cells * 7) | 0;
     for (let k = 0; k < ML.length; k++) { const i = ML[k]; if (road[i]) ms = (ms * 31 + i + road[i] * 17 + (this.roadElev ? this.roadElev[i] * 131 : 0) + (this.roadDir ? this.roadDir[i] * 71 : 0) + (this.roadLanes ? this.roadLanes[i] * 43 : 0)) | 0; }
-    for (let k = 0; k < this.facilities.length; k++) { const f = this.facilities[k]; ms = (ms * 31 + f.type * 131 + f.x * 17 + f.y) | 0; }
+    for (let k = 0; k < this.facilities.length; k++) { const f = this.facilities[k]; ms = (ms * 31 + f.type * 131 + f.x * 17 + f.y + ((f.lv | 0) || 1) * 997) | 0; }
     this._roadMetaSigVal = ms;
   }
 
@@ -2081,17 +2127,18 @@ export class City {
     pol.fill(0);
     for (const f of this.facilities) {
       const def = FAC_DEF[f.type];
-      if (!def.pollution) continue;
+      const fst = facStat(def, facLvOf(f));
+      if (!fst.pollution) continue;
       const cx = f.x + (def.size - 1) / 2;
       const cy = f.y + (def.size - 1) / 2;
-      const rad = def.pollutionRadius || (def.key === 'POWER' ? 13 : 6.5);
+      const rad = (def.pollutionRadius || (def.key === 'POWER' ? 13 : 6.5)) * (1 + 0.1 * (fst.lv - 1));
       const x0 = Math.max(0, Math.floor(cx - rad)), x1 = Math.min(GRID - 1, Math.ceil(cx + rad));
       const y0 = Math.max(0, Math.floor(cy - rad)), y1 = Math.min(GRID - 1, Math.ceil(cy + rad));
       for (let y = y0; y <= y1; y++) {
         for (let x = x0; x <= x1; x++) {
           const d = Math.hypot(x - cx, y - cy);
           if (d >= rad) continue;
-          const v = def.pollution * Math.pow(1 - d / rad, 1.7);
+          const v = fst.pollution * Math.pow(1 - d / rad, 1.7);
           const i = y * GRID + x;
           if (v > pol[i]) pol[i] = v;
         }
@@ -2109,7 +2156,7 @@ export class City {
       const def = FAC_DEF[f.type];
       if (!def.cov || def.cov === 'power' || def.cov === 'water') continue;
       const field = this.cov[def.cov];
-      const rad = def.radius;
+      const rad = facStat(def, facLvOf(f)).radius;
       const s = def.size;
       distTmp.fill(-1);
       const bfsQ = [];
@@ -2144,7 +2191,7 @@ export class City {
       const def = FAC_DEF[f.type];
       if (def.cov !== 'power' && def.cov !== 'water') continue;
       const field = this.cov[def.cov];
-      const rad = def.radius;
+      const rad = facStat(def, facLvOf(f)).radius;
       const cx = f.x + (def.size - 1) / 2;
       const cy = f.y + (def.size - 1) / 2;
       for (let y = Math.max(0, Math.floor(cy - rad)); y <= Math.min(GRID - 1, Math.ceil(cy + rad)); y++) {
@@ -2159,10 +2206,11 @@ export class City {
     nf.fill(0);
     for (const f of this.facilities) {
       const def = FAC_DEF[f.type];
-      const lvl = def.key === 'POWER' ? 0.8 : def.key === 'AIRPORT' ? 0.5 : def.key === 'TREATMENT' ? 0.55 : def.key === 'TRASH' ? 0.45
+      const lvF = facLvOf(f);
+      const lvl = (def.key === 'POWER' ? 0.8 : def.key === 'AIRPORT' ? 0.5 : def.key === 'TREATMENT' ? 0.55 : def.key === 'TRASH' ? 0.45
         : def.key === 'PORT' ? 0.35 : def.key === 'TRAIN_STATION' ? 0.3 : def.key === 'METRO_STATION' ? 0.2
-        : def.key === 'BUS_DEPOT' ? 0.25 : (def.key === 'CLEANPOWER' || def.key === 'WATER' || def.key === 'RECYCLE') ? 0.18 : 0.12;
-      const rad = def.key === 'POWER' ? 9 : def.key === 'AIRPORT' ? 11 : def.key === 'PORT' ? 7 : 5.5;
+        : def.key === 'BUS_DEPOT' ? 0.25 : (def.key === 'CLEANPOWER' || def.key === 'WATER' || def.key === 'RECYCLE') ? 0.18 : 0.12) * FAC_LV_MUL.noise[lvF];
+      const rad = (def.key === 'POWER' ? 9 : def.key === 'AIRPORT' ? 11 : def.key === 'PORT' ? 7 : 5.5) * (1 + 0.12 * (lvF - 1));
       const cx = f.x + (def.size - 1) / 2;
       const cy = f.y + (def.size - 1) / 2;
       for (let y = Math.max(0, Math.floor(cy - rad)); y <= Math.min(GRID - 1, Math.ceil(cy + rad)); y++) {
@@ -3017,7 +3065,7 @@ export class City {
     const sup = { power: 0, water: 0, trash: 0, school: 0, health: 0, police: 0 };
     for (const f of this.facilities) {
       const d = FAC_DEF[f.type];
-      if (d.cov in sup) sup[d.cov] += d.capacity;
+      if (d.cov in sup) sup[d.cov] += facStat(d, facLvOf(f)).capacity;
     }
     const setEff = (k, s, dem) => {
       const u = this.util[k];
@@ -3302,7 +3350,7 @@ export class City {
     { const L = this.ownedMapList; for (let k = 0; k < L.length; k++) { const i = L[k]; if (this.road[i]) upRoad += roadUpkeep(this.road[i], this.roadElev[i] | 0); } }
     let upFac = 0;
     { const L = this.ownedMapList; for (let k = 0; k < L.length; k++) { const i = L[k]; if (this.signal[i]) upFac += SIGNAL.upkeep; } }
-    for (const f of this.facilities) upFac += FAC_DEF[f.type].upkeep;
+    for (const f of this.facilities) upFac += facStat(FAC_DEF[f.type], facLvOf(f)).upkeep;
     for (const l of this.lines) upFac += TRANSIT.lineTypes[l.type].upkeep * l.len;
     for (const t of this.tracks) upFac += TRANSIT[t.type].upkeep * t.len;
     const rev = taxR + taxC + taxI;
@@ -3382,7 +3430,7 @@ export class City {
       zone: cutZ(this.zone), road: cutM(this.road), roadLink: cutM(this.roadLink),
       strokes: this.roadStrokes.map((st) => ({ t: st.t, p: st.p, c: st.cells })),
       roadElev: cutM(this.roadElev), roadDir: cutM(this.roadDir), roadLanes: cutM(this.roadLanes), signal: cutM(this.signal),
-      fac: this.facilities.map((f) => ({ t: f.type, x: f.x, y: f.y })),
+      fac: this.facilities.map((f) => ({ t: f.type, x: f.x, y: f.y, lv: facLvOf(f) })),
       lvl: cutZ(this.bldLvl), age: cutZF(this.bldAge), pen: cutZF(this.bldPenalty),
       dwellers: cutZ(this.dwellers),
       root: cutZ(this.lotRoot), unit: cutZ(this.lotUnit), span: cutZ(this.lotSpan), side: cutZ(this.lotSide),
@@ -3505,7 +3553,7 @@ export class City {
         this.facType[i] = f.t;
         this.facIdx[i] = idx;
       }
-      this.facilities.push({ type: f.t, x: f.x, y: f.y, idx, s: def.size });
+      this.facilities.push({ type: f.t, x: f.x, y: f.y, idx, s: def.size, lv: Math.max(1, Math.min(FAC_MAX_LV, (f.lv | 0) || 1)) });
       this.facCount[f.t]++;
     }
     this.money = s.money;

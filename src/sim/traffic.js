@@ -1010,7 +1010,7 @@ export class TrafficSystem {
       const r = c.road[i];
       if (r) s = (s * 31 + i * 7 + r + (c.roadElev ? c.roadElev[i] * 131 : 0) + (c.signal && c.signal[i] ? 17 : 0)) | 0;
     }
-    for (let k = 0; k < c.facilities.length; k++) { const f = c.facilities[k]; s = (s * 31 + f.type * 131 + f.x * 17 + f.y) | 0; }
+    for (let k = 0; k < c.facilities.length; k++) { const f = c.facilities[k]; s = (s * 31 + f.type * 131 + f.x * 17 + f.y + ((f.lv | 0) || 1) * 997) | 0; }
     for (const l of c.lines) s = (s * 31 + l.cells.length * 7 + (l.cells[0] ? l.cells[0][0] : 0)) | 0;
     s = (s * 31 + (c.lines.length * 13 + c.tracks.length * 17)) | 0;
     return s;
