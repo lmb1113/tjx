@@ -192,19 +192,25 @@ export function evaluateRoute(city, cells, type, opts = {}) {
   };
 }
 
-/** 批量施工：对路线上的格子按顺序 setRoad；返回统计（不负责撤销快照，由调用方处理） */
+/**
+ * 批量施工：对路线上的格子按顺序 setRoad；返回统计（不负责撤销快照，由调用方处理）。
+ * changedCells 记录「本次真正改动过（新增/升级/改高度）」的格子 —— 调用方只给这些格登记笔画，
+ * 已存在且同型同级（setRoad 返回 ok:false 且无 reason）的旧格不重复登记，避免同一条路被叠画/重复铺。
+ */
 export function commitRoute(city, cells, type, opts = {}) {
   let changed = 0, added = 0, upgraded = 0, cost = 0, failed = 0, reason = '';
+  const changedCells = [];
   for (const [x, y] of cells) {
     const r = city.setRoad(x, y, type, opts);
     if (r.ok) {
       changed++;
+      changedCells.push([x, y]);
       cost += r.cost || 0;
       if (r.action === 'add') added++;
       else if (r.action === 'upgrade') upgraded++;
     } else if (r.reason) { failed++; reason = r.reason; }
   }
-  return { changed, added, upgraded, cost, failed, reason };
+  return { changed, added, upgraded, cost, failed, reason, changedCells };
 }
 
 // ============================================================================

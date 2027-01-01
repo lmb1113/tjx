@@ -600,6 +600,7 @@ export class City {
     }
     // 道路（含高架 / 红绿灯）
     if (this.road[i]) {
+      if (this.roadStroke[i]) this._dropStrokesAt(i); // 同时把该格从曲线笔画里摘掉，避免笔画把被冲掉的路画回来
       this.road[i] = 0; this.roadElev[i] = 0; this.signal[i] = 0;
       this.roadStroke[i] = 0;
       cleared.road++;
@@ -744,7 +745,9 @@ export class City {
     const old = this.road[i];
     const oldElev = this.roadElev[i] | 0;
     if (old === type && oldElev === elev) return { ok: false, reason: '' };
-    if (this.roadStroke[i] && type === 0) this._dropStrokesAt(i);
+    // 拆掉 / 改等级 / 改高度：该格不再属于旧笔画 → 先从旧笔画摘掉（否则旧笔画仍会把它画回来，
+    // 新笔画再登记一次就叠成两层，表现为「同一条路能重复铺」）。
+    if (this.roadStroke[i]) this._dropStrokesAt(i);
     if (type === 0) {
       this.road[i] = 0;
       this.roadElev[i] = 0;

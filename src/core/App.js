@@ -769,7 +769,8 @@ export class App {
           this._changed = true;
           const pts = route.pts;
           if (pts && pts.length >= 2) {
-            const cells = route.cells.filter(([x, y]) => this.city.road[y * GRID + x] === d.roadType);
+            // 只登记「本次真正改动过」的格：与已有道路重叠的部分不再重复登记笔画（否则同一条路被叠画两次）
+            const cells = (res.changedCells || []).filter(([x, y]) => this.city.road[y * GRID + x] === d.roadType);
             if (cells.length > 0) this.city.addStroke(d.roadType, pts, cells);
           }
         }
@@ -823,7 +824,8 @@ export class App {
         this._changed = true;
         const pts = route.pts;
         if (pts && pts.length >= 2) {
-          const cells = route.cells.filter(([x, y]) => this.city.road[y * GRID + x] === roadType);
+          // 只登记「本次真正改动过」的格：与已有道路重叠的部分不重复登记笔画
+          const cells = (res.changedCells || []).filter(([x, y]) => this.city.road[y * GRID + x] === roadType);
           if (cells.length > 0) this.city.addStroke(roadType, pts, cells);
         }
       }
