@@ -252,9 +252,9 @@ const FAC_LIST = [
     desc: '便宜的大容量电源（半径 30 格，装机 6,000 kW）。居民人均 0.35 kW、每个岗位 0.45 kW；容量不足会限电。污染大（约 13 格），务必远离住宅。',
   },
   {
-    id: 9, key: 'CLEANPOWER', name: '风力发电场', short: '风电', cov: 'power', icon: '风', color: 0x3b82f6,
+    id: 9, key: 'CLEANPOWER', name: '风力发电机', short: '风电', cov: 'power', icon: '风', color: 0x3b82f6,
     cost: 30000, upkeep: 300, radius: 24, capacity: 3200, size: 2, pollution: 0, h: 12, accent: 0x60a5fa,
-    desc: '清洁电源（半径 24 格，装机 3,200 kW）：零污染、维护低，但占地小、单座容量有限，覆盖范围也比煤电小。适合放在住宅上风向或城区边缘。',
+    desc: '单台三叶片风力发电机（2×2 占地，半径 24 格，装机 3,200 kW）：零污染、维护低，但单台容量有限、覆盖范围也比煤电小。适合放在住宅上风向或城区边缘，多建几台叠加装机。',
   },
   {
     id: 2, key: 'WATER', name: '水厂', short: '水厂', cov: 'water', icon: '水', color: 0x2563eb,

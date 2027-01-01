@@ -316,53 +316,116 @@ function mPower(b, S, lv) {
   b.box(0, 0.14, -9.3, S * 1.7, 0.06, 0.3, C.yellow);
 }
 
-/** 风力发电场（2 格）：多台三叶片风机 + 箱变 + 储能 + 维护道路 */
+/**
+ * 风力发电机（单台风机，不是一组风电场）：一座设施 = 一台三叶片水平轴风机。
+ *   - 占地 2 格：中央混凝土基础 + 塔筒（下粗上细）+ 机舱 + 轮毂 + 3 片叶片（静止朝 -z，面向相机可读）
+ *   - 叶轮下方是塔底检修平台与围栏，旁边一座小箱变（升压箱）与接地电缆
+ *   - 升级（2/3 级）是「同一台风机」的加高加长：塔筒更高、叶片更长更宽、基础更厚、机舱更大
+ *     ——保持「单台」形态，不是叠加多台；顶部高度随等级上升（满足升级体量递增）
+ */
 function mCleanpower(b, S, lv) {
   const L = lv - 1;
-  b.box(0, 0, 0, S * 1.94, 0.12, S * 1.94, C.grassD);
-  b.box(0, 0.12, 0, S * 1.6, 0.05, S * 1.6, C.wall3);
-  b.box(0, 0.16, 0, S * 1.56, 0.04, 1.6, C.asphalt);
-  // 风机布点（3 → 5 → 6 台）
-  const sites = [[-4.0, -3.4], [1.8, -4.2], [4.4, 1.6]];
-  if (lv >= 2) sites.push([-4.2, 2.6], [-0.4, 3.6]);
-  if (lv >= 3) sites.push([3.8, 4.6]);
-  const baseH = 8.6 + L * 1.4;
-  for (let i = 0; i < sites.length; i++) {
-    const [tx, tz] = sites[i];
-    const h = baseH - (i % 2) * 0.5;
-    b.box(tx, 0.16, tz, 1.5, 0.3, 1.5, C.concrete);
-    b.frustum(tx, 0.46, tz, 0.4, h, C.wall);
-    b.cyl(tx, 0.46 + h * 0.5, tz, 0.42, 0.2, C.steel);
-    // 机舱 + 轮毂 + 3 叶片（统一朝向 -z，面向相机可读）
-    b.box(tx, 0.46 + h, tz + 0.2, 0.72, 0.62, 1.5, C.wall2);
-    b.box(tx, 0.46 + h + 0.62, tz + 0.2, 0.6, 0.12, 1.2, C.steel);
-    b.sph(tx, 0.46 + h + 0.3, tz - 0.62, 0.62, 0.62, 0.62, C.accent || C.wall);
-    const rot = (i * 1.1) + 0.4;
-    for (let k = 0; k < 3; k++) {
-      const a = rot + (k * Math.PI * 2) / 3;
-      const bx = tx + Math.cos(a) * 1.75, by = 0.46 + h + 0.3 + Math.sin(a) * 1.75;
-      b.rc(bx, by, tz - 0.68, 0.34, 3.3, 0.09, C.white, 0, a - Math.PI / 2);
-      b.rc(tx + Math.cos(a) * 0.55, 0.46 + h + 0.3 + Math.sin(a) * 0.55, tz - 0.68, 0.2, 0.6, 0.11, C.steel, 0, a - Math.PI / 2);
-    }
-    // 箱式变压器
-    b.box(tx + 1.1, 0.16, tz + 0.9, 0.9, 0.7, 0.7, C.box[i % C.box.length]);
-    b.box(tx + 1.1, 0.86, tz + 0.9, 0.96, 0.08, 0.76, C.dark);
+  // 每级加高：塔筒更高、叶片更长（lv1 ≈ 22 / lv2 ≈ 26 / lv3 ≈ 30 世界单位）
+  const hubH = 18.6 + L * 3.8;       // 轮毂中心离地高度
+  const bladeLen = 5.4 + L * 0.9;    // 叶片长度（根在轮毂，叶尖到叶尖约 2×bladeLen）
+  const bladeW = 0.82 + L * 0.06;    // 叶片最大宽度决定（实际用 0.36~0.46 宽）
+  // ---- 占地：草地 + 混凝土硬地 ----
+  b.box(0, 0, 0, S * 1.94, 0.1, S * 1.94, C.grassD);
+  b.box(0, 0.1, 0, S * 1.24, 0.05, S * 1.24, C.concrete);
+  b.box(0, 0.15, 0, S * 1.16, 0.03, 1.5, C.asphalt);         // 检修道路
+  // ---- 塔基：方形承台 + 圆形基础环（加厚随等级）----
+  const bi = 2.5 + L * 0.25;                                   // 承台半边长
+  b.box(0, 0.15, 0, bi * 2, 0.42 + L * 0.1, bi * 2, C.concreteD);
+  b.box(0, 0.57 + L * 0.1, 0, bi * 1.7, 0.14, bi * 1.7, C.wall2);
+  b.cyl(0, 0.71 + L * 0.1, 0, 1.1 + L * 0.05, 0.26, C.steel);  // 基础环
+  // ---- 塔筒：下粗上细的圆锥台，分节（3 节 + 加强环）----
+  const y0 = 0.97 + L * 0.1;
+  const segH = (hubH - y0 - 1.2) / 3;
+  let yy = y0;
+  for (let s = 0; s < 3; s++) {
+    const rBot = (0.96 - s * 0.14) * (1 + L * 0.02);
+    b.frustum(0, yy, 0, rBot, segH, s % 2 === 0 ? C.wall : C.wall2);
+    b.cyl(0, yy + segH - 0.08, 0, rBot * 0.99 + 0.03, 0.14, C.steel); // 节间加强环
+    yy += segH;
   }
+  // 塔筒中上部：检修平台 + 护栏（1 级起；2/3 级加梯子）
+  const py = y0 + (hubH - y0) * 0.56;
+  b.cyl(0, py, 0, 1.5, 0.14, C.steel);
+  for (let k = 0; k < 8; k++) {
+    const a = (k / 8) * Math.PI * 2;
+    b.box(Math.cos(a) * 1.42, py + 0.14, Math.sin(a) * 1.42, 0.08, 0.85, 0.08, C.steel);
+  }
+  b.cyl(0, py + 0.92, 0, 1.44, 0.07, C.steel);
+  // 塔身爬梯（细长条贴在 +z 面）
+  for (let k = 0; k < 6 + L * 2; k++) {
+    const ry = y0 + 0.6 + k * ((hubH - y0 - 1.4) / (6 + L * 2));
+    b.box(0.16, ry, 0.98 - (ry - y0) * 0.014, 0.06, 0.5, 0.06, C.dark);
+  }
+  // ---- 机舱 + 轮毂 + 叶片：叶轮朝「默认相机方向」（+x/+z 偏 45°），这样常规俯视也能看清三片叶片 ----
+  const face = Math.PI / 4;                       // 机舱朝向绕 Y 的偏航角
+  const fx = Math.sin(face), fz = Math.cos(face); // 叶轮法线（朝外）
+  const hx0 = fx * 0.78, hz0 = fz * 0.78;         // 轮毂中心（在塔轴前方，避免叶片扫塔）
+  const ny = hubH - 0.55;
+  // 机舱（沿朝向 f 布置，ry = face 让盒体本地 z 轴对准 f）
+  b.rc(-fx * 0.42, ny, -fz * 0.42, 1.05 + L * 0.06, 1.05 + L * 0.06, 2.25 + L * 0.12, C.wall2, face);
+  b.rc(-fx * 0.42, ny + 0.5, -fz * 0.42, 0.82 + L * 0.05, 0.14, 1.9 + L * 0.1, C.steel, face);
+  b.rc(-fx * 0.42, ny - 0.09, -fz * 0.42, 0.9 + L * 0.05, 0.12, 2.0 + L * 0.1, C.dark, face);
+  // 机舱尾部散热格栅 + 航空障碍灯（顶部小红灯）
+  b.rc(-fx * 1.5, ny + 0.1, -fz * 1.5, 0.62, 0.6, 0.1, C.dark, face);
+  b.cyl(0, ny + 0.64, 0, 0.1, 0.28, C.red, 6);
+  b.sph(0, ny + 0.98, 0, 0.22, 0.22, 0.22, C.red);
+  // 轮毂（球）+ 前锥
+  b.sph(hx0, hubH, hz0, 1.05, 1.05, 1.05, C.accent || C.wall);
+  b.rc(hx0 + fx * 0.52, hubH, hz0 + fz * 0.52, 0.58, 0.58, 0.7, C.steel, face);
+  // 3 片叶片：先在叶轮平面内绕 z 转（rz），再随偏航转（ry = face）
+  const rot0 = L * 0.5 + 0.4;   // 各级静态叶片角度略不同（避免三级一模一样）
+  const cx = Math.cos(face), sx = Math.sin(face);
+  for (let k = 0; k < 3; k++) {
+    const a = rot0 + (k * Math.PI * 2) / 3;
+    const ca = Math.cos(a), sa = Math.sin(a);
+    // 叶轮平面内偏移（局部 x' = (cos face, -sin face)，y 向上）→ 世界坐标
+    const px = (r) => hx0 + ca * r * cx;
+    const py = (r) => hubH + sa * r;
+    const pz = (r) => hz0 - ca * r * sx;
+    // 叶片根段（靠近轮毂的加厚根部）
+    b.rc(px(0.62), py(0.62), pz(0.62), bladeW * 0.72, 1.15, 0.16, C.steel, face, a - Math.PI / 2);
+    // 叶片主体（长条盒体，绕 z 旋转指向叶片方向）
+    const mid = 0.62 + bladeLen * 0.5;
+    b.rc(px(mid), py(mid), pz(mid), 0.44 + L * 0.04, bladeLen, 0.12, C.white, face, a - Math.PI / 2);
+    // 叶尖（略细、略灰）
+    const tip = 0.62 + bladeLen - 0.35;
+    b.rc(px(tip), py(tip), pz(tip), 0.26 + L * 0.03, 0.75, 0.1, C.wall2, face, a - Math.PI / 2);
+  }
+  // ---- 箱式变压器（塔基旁，带散热片与警示牌）----
+  const bx = 2.6 + L * 0.1, bz = 2.4;
+  b.box(bx, 0.15, bz, 1.5, 0.22, 1.3, C.concreteD);
+  b.box(bx, 0.37, bz, 1.25, 1.05, 1.05, C.wall2);
+  b.box(bx, 1.42, bz, 1.33, 0.1, 1.13, C.dark);
+  for (const sx of [-0.68, 0.68]) for (let k = 0; k < 4; k++) b.box(bx + sx, 0.56 + k * 0.2, bz, 0.06, 0.11, 0.85, C.steel);
+  b.box(bx, 0.9, bz - 0.56, 0.52, 0.36, 0.04, C.yellow);      // 警示牌
+  b.box(bx + 0.78, 0.15, bz - 0.2, 0.12, 0.5, 0.12, C.dark);  // 接地极
+  // ---- 检修便道 + 围栏（护栏围住塔基与箱变）----
+  fenceRect(b, -bi - 0.5, -bi - 0.5, bi + 0.5, bi + 0.5, 0.85, C.steel, 1.3, 3);
+  // 2 级起：塔底值班室 + 储能柜；3 级：再加一根小型测风杆（都是单台风机的附属，不增加风机数量）
   if (lv >= 2) {
-    // 储能集装箱 ×2 + 升压舱
-    container(b, 5.4, -2.6, 1, 0.16, 0);
-    container(b, 5.4, 0.6, 2, 0.16, 0);
-    b.box(-6.6, 0.16, 0.6, 1.4, 1.0, 2.2, C.wall2);
-    b.box(-6.6, 1.16, 0.6, 1.5, 0.12, 2.3, C.dark);
+    b.box(-3.6, 0.15, 2.6, 2.4, 1.7, 2.0, C.wall);
+    b.box(-3.6, 1.85, 2.6, 2.52, 0.16, 2.12, C.roofD);
+    b.box(-3.6, 0.95, 1.58, 1.1, 0.7, 0.06, C.glass);
+    b.box(-3.6, 1.0, 3.62, 1.1, 0.7, 0.06, C.glass);
+    container(b, 3.8, -2.8, 1, 0.15, 0);
   }
   if (lv >= 3) {
-    container(b, 5.4, 3.8, 0, 0.16, 0);
-    b.box(-6.4, 0.16, -3.4, 2.4, 1.5, 2.0, C.wall);
-    b.box(-6.4, 1.66, -3.4, 2.5, 0.14, 2.1, C.roofD);
-    b.cyl(-6.4, 1.8, -3.4, 0.24, 2.4, C.steel, 6);
-    b.box(-6.4, 3.9, -3.4, 1.0, 0.1, 0.1, C.steel);
+    container(b, 3.8, -2.8, 2, 1.55, 0);
+    container(b, 5.0, -1.6, 0, 0.15, 0);
+    b.box(-3.6, 0.15, -3.2, 1.9, 1.2, 1.4, C.wall2);
+    b.box(-3.6, 1.35, -3.2, 1.98, 0.1, 1.48, C.dark);
+    // 测风杆（小型，非风机）
+    b.cyl(-5.0, 0.15, 2.2, 0.07, 4.6, C.steel, 6);
+    b.box(-5.0, 4.55, 2.2, 0.9, 0.07, 0.07, C.steel);
   }
-  for (let k = 0; k < 4; k++) tree(b, -6.8, -6.6 + k * 0.01, 0.75, 0, 0.12), tree(b, 6.2 - k * 1.6, -6.4, 0.75, 1, 0.12);
+  // 绿化：四周点缀
+  for (let k = 0; k < 3; k++) tree(b, -6.4 + k * 0.01, -5.8 + k * 1.8, 0.62, k % 2, 0.12);
+  for (let k = 0; k < 2; k++) tree(b, 6.2 - k * 0.3, -6.2 + k * 1.6, 0.62, 1, 0.12);
 }
 
 /** 水厂（2 格）：沉淀池 ×2 + 过滤池 + 泵房 + 水塔 + 管线 */
