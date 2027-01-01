@@ -26,6 +26,15 @@ const fmt = (n, d = 0) => {
 };
 const fmtMoney = (n) => (n < 0 ? '-$' : '$') + fmt(Math.abs(n));
 const pct = (v) => Math.round(v * 100) + '%';
+/** 徽标前景色：按背景亮度选深色/浅色字（深色路面徽标上用浅字，浅色徽标上用深字） */
+const badgeFg = (bg) => {
+  const m = /^#?([0-9a-f]{6})$/i.exec(String(bg || ''));
+  if (!m) return '#0b1118';
+  const n = parseInt(m[1], 16);
+  const r = (n >> 16) & 255, g = (n >> 8) & 255, b = n & 255;
+  const lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+  return lum < 0.5 ? '#f2f6fb' : '#0b1118';
+};
 
 export class UIManager {
   constructor(root, app) {
@@ -1295,7 +1304,7 @@ export class UIManager {
       }
     }
     box.innerHTML = `
-      <div class="ih"><span class="badge" style="background:${color};color:#0b1118">${badge}</span><span class="title">${title}</span><span class="coords">(${x}, ${y})</span></div>
+      <div class="ih"><span class="badge" style="background:${color};color:${badgeFg(color)}">${badge}</span><span class="title">${title}</span><span class="coords">(${x}, ${y})</span></div>
       ${rows.map(([k, v]) => `<div class="irow"><span>${k}</span><span>${v}</span></div>`).join('')}
       ${sigAction}
       ${routeAction}
