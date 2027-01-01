@@ -558,6 +558,11 @@ export class City {
       }
     }
     if (seenFac.size > 0) this._pruneRemovedFacilities();
+    // 被地形冲掉的道路格：清理因此失去临街条件的分区（连带拆掉其上的建筑）
+    if (cleared.roadCells && cleared.roadCells.length) {
+      for (const i of cleared.roadCells) { const n = this._pruneZonesNear(i); if (n) cleared.zone = (cleared.zone || 0) + n; }
+      cleared.roadCells = undefined;
+    }
     if (changed > 0) {
       this.dirty.graph = true;
       this.dirty.coverage = true;
@@ -604,6 +609,9 @@ export class City {
       this.road[i] = 0; this.roadElev[i] = 0; this.signal[i] = 0;
       this.roadStroke[i] = 0;
       cleared.road++;
+      // 记录被冲掉的道路格，稍后在 terrainEdit 收尾统一清理失去临街条件的分区
+      if (!cleared.roadCells) cleared.roadCells = [];
+      cleared.roadCells.push(i);
     }
   }
   /** 清掉被地形淹没的设施列表（terrainEdit 之后由调用方/自己收尾） */
@@ -757,7 +765,9 @@ export class City {
       this.money -= 40;
       // 拆掉道路后，经过它的公交线路（站点线路）可能断开 → 自动作废受影响的线路
       if (this.routes && this.routes.length) { this.pruneRoutes(); this.dirty.transit = true; }
-      return { ok: true, cost: 40, action: 'remove' };
+      // 拆路后不再临街：原本贴着这条路规划的分区跟着清掉（连带拆掉这些格上的建筑）
+      const pruned = this._pruneZonesNear(i);
+      return { ok: true, cost: 40, action: 'remove', zonePruned: pruned };
     }
     const def = ROAD_DEF[type];
     if (this.facType[i] !== 0 && old === 0) return { ok: false, reason: '设施占用的地块不能修路' };
@@ -792,7 +802,10 @@ export class City {
     if (this.roadDir[i] && nd && (nd.lanes <= 1 || nd.track)) this.roadDir[i] = 0;
     if (nd && nd.track) this.signal[i] = 0;
     this.money -= cost;
-    return { ok: true, cost, action: 'upgrade' };
+    // 改成不再临街的道路（高速/快速路/高架/轨道）→ 原本贴着这条路规划的分区跟着清掉
+    const stillFront = elev === 0 && nd && nd.zoning && !nd.track;
+    const zonePruned = stillFront ? 0 : this._pruneZonesNear(i);
+    return { ok: true, cost, action: 'upgrade', zonePruned };
   }
 
   /** 该格的路口类型：返回有路的方向数（0..4）；≥3 即丁字/十字路口（默认配红绿灯） */
@@ -1105,6 +1118,39 @@ export class City {
       }
     }
     return null;
+  }
+
+  /**
+   * 清理「失去临街条件」的分区格：道路被拆除 / 改成不临街的道路（高速、快速路、高架、轨道）后，
+   * 原本贴着这条路规划的分区（按规则必须临街）跟着清掉（连带拆掉这些格上的建筑，与「取消分区」一致）。
+   * 只检查受影响道路格周围 ZONE_DEPTH 范围内的分区格（_zoneDepth 只沿四个正交方向看），避免全图扫描。
+   * 返回清掉的分区格数。
+   */
+  _pruneZonesNear(mi) {
+    if (!this.zone) return 0;
+    const mx = mi % GRID, my = (mi / GRID) | 0;
+    let pruned = 0;
+    const check = (nx, ny) => {
+      if (nx < 0 || ny < 0 || nx >= GRID || ny >= GRID) return;
+      const zx0 = nx * ZSUB, zy0 = ny * ZSUB;
+      for (let qy = 0; qy < ZSUB; qy++) {
+        for (let qx = 0; qx < ZSUB; qx++) {
+          const zi = (zy0 + qy) * ZGRID + (zx0 + qx);
+          if (this.zone[zi] === 0) continue;
+          if (this._zoneDepth(zi) < ZONE_DEPTH) continue; // 仍能临到别的可建道路 → 保留
+          this.zone[zi] = 0;
+          this._removeLotAt(zi);
+          pruned++;
+        }
+      }
+    };
+    check(mx, my);
+    const dirs = [[0, -1], [0, 1], [-1, 0], [1, 0]];
+    for (const [dx, dy] of dirs) {
+      for (let step = 1; step <= ZONE_DEPTH; step++) check(mx + dx * step, my + dy * step);
+    }
+    if (pruned > 0) this.dirty.coverage = true;
+    return pruned;
   }
 
   /** 附近道路情况（用于给出准确拒绝原因）：是否只临高速 / 是否有可建道路 */
