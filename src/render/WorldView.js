@@ -17,7 +17,7 @@ import { BLD_MODEL_KEYS, BLD_VARIANTS, getBldGeometry, variantsOf, bldModelTop }
 import { growFloors, growDuration, growCap } from './growAnim.js';
 import { getFacilityGeometry, facilityModelTop } from './facModels.js';
 import { buildCraneParts } from './crane.js';
-import { TrafficSystem } from '../sim/traffic.js';
+import { TrafficSystem, sampleLanePath } from '../sim/traffic.js';
 import { isLargeVehicle } from '../sim/vehicleInfo.js';
 import { signalCycleAt, signalPlan, SIG_DIRS, SIG_BIT, phaseName, SIGNAL_LAMPS_PER_GROUP } from '../sim/signals.js';
 import { trafficTimeScale } from '../core/timeScale.js';
@@ -724,6 +724,17 @@ export class WorldView {
     this._vehSelTop.renderOrder = 14;
     this.scene.add(this._vehSelTop);
     this._vehProjV = new THREE.Vector3();
+    // 选中车辆的路线叠加：贴在路面上的一整条发光带（已走过=暗、剩余=亮）+ 起终点标记
+    //   在「换车 / 路网重建 / 路径续接」时按需重建（_vehRouteKey 防止每帧重算）
+    this._vehRouteGroup = new THREE.Group();
+    this._vehRouteGroup.visible = false;
+    this._vehRouteGroup.renderOrder = 13;
+    this.scene.add(this._vehRouteGroup);
+    this._vehRouteObjs = [];
+    this._vehRouteKey = null;
+    this._vehRouteV = new THREE.Vector3();
+    this._pathIds = new WeakMap();
+    this._pathIdSeq = 0;
   }
 
   /**
@@ -2340,15 +2351,202 @@ export class WorldView {
         this._vehSelTop.visible = vehVis;
         // 小地图/面板刷新用：选中车辆当前所在格
         this._vehSelCell = sv._cell;
+        // 路线叠加：在路面上把该车「整段路线」画出来（已走段暗、剩余段亮；起点/终点标记）
+        this._updateVehicleRoute(sv, vehVis);
       } else {
         this._vehSelRing.visible = false;
         this._vehSelTop.visible = false;
         this._vehSelCell = -1;
+        this._updateVehicleRoute(null, false);
       }
     } else {
       this._vehSelRing.visible = false;
       this._vehSelTop.visible = false;
       this._vehSel = null;
+      this._updateVehicleRoute(null, false);
+    }
+  }
+
+  // =====================================================================
+  // 选中车辆的路线叠加（点击车 → 在路网上画出它的整条路线）
+  //   - 路线 = 该车 path.pts 的车道中心折线（沿真实车道；环线/往返/续接后的拼接路径都适用）
+  //   - 已走段（弧长 s ≤ 车当前进度 v.s）暗灰蓝；剩余段亮橙黄（与选中环 #ffd23f 同色系）
+  //   - 起点（路线首格）放绿色小环、终点（路线末格）放橙色小环；
+  //     固定线路（公交环线/地铁/铁路/公交线）把整条线路都算作「剩余」之外的线路色叠加
+  //   - 每帧只更新「已走段端点」位置（用 drawRange 截断顶带，不必重建几何）
+  //   - 换车 / 路径续接 / 路网重建 / 车辆消失 → 按 key 变化重建或隐藏
+  // =====================================================================
+  _clearVehicleRoute() {
+    if (!this._vehRouteGroup) return;
+    while (this._vehRouteGroup.children.length) {
+      const o = this._vehRouteGroup.children.pop();
+      o.geometry && o.geometry.dispose && o.geometry.dispose();
+      o.material && o.material.dispose && o.material.dispose();
+    }
+    this._vehRouteObjs = [];
+    this._vehRoutePts = null;
+    this._vehRouteS = null;
+  }
+
+  /** 重建/更新选中车辆路线叠加。v 为车辆对象；null → 隐藏 */
+  _updateVehicleRoute(v, visible = true) {
+    if (!this._vehRouteGroup) return;
+    if (!v || !v.path || !v.path.pts || v.path.pts.length < 2) {
+      this._clearVehicleRoute();
+      this._vehRouteGroup.visible = false;
+      this._vehRouteKey = null;
+      return;
+    }
+    // key：换车 / 路径被续接或重建 / 路网版本变化 → 重新生成几何
+    const path = v.path;
+    //   key 用「车辆 id + 路径对象身份 + 路网签名」：
+    //     · 换车 → id 变；
+    //     · 路径续接/重建（_appendCells 生成新的 path 对象）→ 路径身份变，即使长度凑巧相同也能重建；
+    //     · 路网重建时车辆系统会 rebuild（id 可能复用）→ roadSig 变也会触发重建。
+    if (!this._pathIds) this._pathIds = new WeakMap();
+    let pid = this._pathIds.get(path);
+    if (pid === undefined) { this._pathIdSeq = (this._pathIdSeq || 0) + 1; pid = this._pathIdSeq; this._pathIds.set(path, pid); }
+    const key = `${v.id}|${pid}|${v.loop ? 1 : 0}|${this._lastRoadSig || 0}`;
+    if (this._vehRouteKey !== key || !this._vehRouteObjs.length) {
+      this._vehRouteKey = key;
+      this._buildVehicleRoute(v, path);
+    }
+    this._vehRouteGroup.visible = visible;
+    if (!visible) return;
+    // 每帧更新已走/未走的 drawRange（顶带几何按弧长顺序排，可直接按索引截断）
+    this._syncVehicleRouteProgress(v);
+  }
+
+  /** 生成路线叠加几何：整条路线一段亮色「剩余」带 + 一段暗色「已走」带（共用同一份折线数据） */
+  _buildVehicleRoute(v, path) {
+    this._clearVehicleRoute();
+    const pts = path.pts;
+    const n = pts.length;
+    // 采样密度已经足够（每格 1 点 + 路口贝塞尔 5~6 点）；为了更顺滑按 0.5 格再插值一遍（限制总量）
+    const P = [];
+    for (let k = 0; k < n; k++) {
+      const p = pts[k];
+      P.push({ x: p.x, y: p.y, z: p.z, s: p.s });
+      if (k < n - 1) {
+        const q = pts[k + 1];
+        if (q.s - p.s > 0.35) {
+          const mid = { x: (p.x + q.x) * 0.5, y: (p.y + q.y) * 0.5, z: (p.z + q.z) * 0.5, s: (p.s + q.s) * 0.5 };
+          P.push(mid);
+        }
+      }
+    }
+    this._vehRoutePts = P;
+    const isLoop = !!v.loop;
+    // 路宽：带子比最窄支路（3.0）窄，贴在车道上但不遮太多标线
+    const BAND_W = 1.05, BAND_H = 0.045;
+    const LIFT = ROAD_LIFT + 0.10; // 高于路面一点，压在车道线上方；不遮红绿灯（灯在 2.8+ 高度）
+    // 已走段 / 剩余段：两套几何（同一折线，用 drawRange 分界；为省事直接各自建一份顶点数组）
+    const buildBand = (from, to, rgb, opacity) => {
+      const pos = [], idx = [];
+      const cnt = to - from + 1;
+      if (cnt < 2) return null;
+      for (let k = from; k <= to; k++) {
+        const a = P[Math.max(from, k - 1)], b = P[Math.min(to, k + 1)];
+        let dx = b.x - a.x, dz = b.z - a.z;
+        const d = Math.hypot(dx, dz) || 1; dx /= d; dz /= d;
+        const nx = -dz, nz = dx;
+        const p = P[k];
+        const hw = BAND_W * 0.5;
+        const y = p.y + LIFT;
+        pos.push(p.x + nx * hw, y, p.z + nz * hw, p.x - nx * hw, y, p.z - nz * hw);
+      }
+      for (let q = 0; q < cnt - 1; q++) {
+        const a0 = q * 2, b0 = a0 + 1, c0 = a0 + 2, d0 = a0 + 3;
+        idx.push(a0, b0, c0, b0, d0, c0);
+      }
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+      geo.setIndex(idx);
+      geo.computeVertexNormals();
+      const mat = new THREE.MeshBasicMaterial({
+        color: new THREE.Color(rgb[0], rgb[1], rgb[2]),
+        transparent: true, opacity, depthWrite: false, side: THREE.DoubleSide,
+      });
+      mat.toneMapped = false; // 关闭 ACES 色调映射：否则高饱和橙会被洗成浅黄
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.frustumCulled = false;
+      mesh.renderOrder = 13;
+      return mesh;
+    };
+    // 剩余段 = 亮橙（与选中环同色系，toneMapped 关掉保证不被洗白）；已走段 = 压暗半透明
+    const restBand = buildBand(0, P.length - 1, [1.0, 0.58, 0.08], 0.92);
+    if (restBand) { this._vehRouteGroup.add(restBand); this._vehRouteObjs.push({ mesh: restBand, role: 'rest' }); }
+    const goneBand = buildBand(0, P.length - 1, [0.16, 0.20, 0.27], 0.5);
+    if (goneBand) { this._vehRouteGroup.add(goneBand); this._vehRouteObjs.push({ mesh: goneBand, role: 'gone' }); }
+    // 起点环（绿）/ 终点环（橙，环线不画终点）；环线画「回起点」的小箭头由环本身表达
+    const ringAt = (pt, rgb, r0, r1) => {
+      if (!pt) return;
+      const g = new THREE.RingGeometry(r0, r1, 22);
+      g.rotateX(-Math.PI / 2);
+      const rm = new THREE.MeshBasicMaterial({ color: new THREE.Color(rgb[0], rgb[1], rgb[2]), transparent: true, opacity: 0.95, side: THREE.DoubleSide, depthWrite: false, depthTest: false });
+      rm.toneMapped = false;
+      const m = new THREE.Mesh(g, rm);
+      m.position.set(pt.x, pt.y + LIFT + 0.02, pt.z);
+      m.renderOrder = 14;
+      m.frustumCulled = false;
+      this._vehRouteGroup.add(m);
+      this._vehRouteObjs.push({ mesh: m, role: 'ring' });
+    };
+    ringAt(P[0], [0.22, 0.85, 0.45], 0.75, 1.15);                     // 起点：绿环
+    if (!isLoop) ringAt(P[P.length - 1], [1.0, 0.74, 0.2], 0.75, 1.15); // 终点：橙环（非环线）
+    // 方向小箭头：沿路线每隔若干点放一个（静态摆放，方向即行进方向）
+    {
+      // 方向箭头：沿路线每 ~9 格放一枚（间距按总长自适应，最多 12 枚），贴地亮橙，不影响车道线判读
+      const total = P[P.length - 1].s || 1;
+      const stepS = Math.max(6, total / 12);
+      const arrowMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(1.0, 0.72, 0.16), transparent: true, opacity: 0.95, depthWrite: false, depthTest: false, side: THREE.DoubleSide });
+      arrowMat.toneMapped = false;
+      const shape = new THREE.Shape();
+      shape.moveTo(0, 0.9); shape.lineTo(-0.5, -0.5); shape.lineTo(0, -0.15); shape.lineTo(0.5, -0.5); shape.closePath();
+      let nextS = stepS;
+      for (let k = 1; k < P.length - 1; k++) {
+        if (P[k].s < nextS) continue;
+        nextS += stepS;
+        const a = P[k - 1], b = P[Math.min(P.length - 1, k + 1)];
+        let dx = b.x - a.x, dz = b.z - a.z;
+        const d = Math.hypot(dx, dz) || 1; dx /= d; dz /= d;
+        const g = new THREE.ShapeGeometry(shape);
+        g.rotateX(-Math.PI / 2);
+        const m = new THREE.Mesh(g, arrowMat);
+        m.position.set(P[k].x, P[k].y + LIFT + 0.03, P[k].z);
+        m.rotation.y = Math.atan2(dx, dz);
+        m.renderOrder = 14;
+        m.frustumCulled = false;
+        this._vehRouteGroup.add(m);
+        this._vehRouteObjs.push({ mesh: m, role: 'arrow' });
+      }
+    }
+    // 记录顶点的弧长，供每帧截断
+    this._vehRouteS = P.map((p) => p.s);
+  }
+
+  /** 按车辆进度把「已走段」截断到 v.s（drawRange 按索引前缀截断，零重建） */
+  _syncVehicleRouteProgress(v) {
+    const P = this._vehRoutePts;
+    if (!P || P.length < 2) return;
+    const S = this._vehRouteS || (this._vehRouteS = P.map((p) => p.s));
+    const cur = Math.max(0, Math.min(v.path.len, v.s || 0));
+    // 找第一个 s > cur 的点 idx（点到点之间的第 idx-1 段内）
+    let idx = 0;
+    while (idx < S.length - 1 && S[idx + 1] <= cur) idx++;
+    const segCount = idx; // 已走完整段数 = idx（点 0..idx）
+    for (const o of this._vehRouteObjs || []) {
+      const m = o.mesh;
+      if (o.role === 'gone') {
+        // 已走带：只画 0..idx 段（顶点对 2*idx+2 个 → 三角形 6*idx 个索引）
+        m.geometry.setDrawRange(0, Math.max(0, idx) * 6);
+        m.visible = idx > 0;
+      } else if (o.role === 'rest') {
+        // 剩余带：从 idx 段到最后 → 用 drawRange.start 起跳（几何索引按段顺序连续）
+        const totalSeg = P.length - 1;
+        m.geometry.setDrawRange(idx * 6, Math.max(0, totalSeg - idx) * 6);
+        m.visible = idx < totalSeg;
+      }
     }
   }
 
@@ -2557,7 +2755,7 @@ export class WorldView {
 
   /** 选中某辆车（id 或车辆对象；null/-1 取消）。高亮由 _updateVehicles 每帧跟随。 */
   setSelectedVehicle(v) {
-    if (v == null || v === -1) { this._vehSelId = null; this._vehSel = null; this._vehSelRing.visible = false; this._vehSelTop.visible = false; return; }
+    if (v == null || v === -1) { this._vehSelId = null; this._vehSel = null; this._vehSelRing.visible = false; this._vehSelTop.visible = false; this._updateVehicleRoute(null, false); return; }
     if (typeof v === 'number') { this._vehSelId = v; this._vehSel = null; return; }
     this._vehSelId = v.id;
     this._vehSel = v;

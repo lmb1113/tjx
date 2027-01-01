@@ -5,6 +5,8 @@ import { vehicleInfoModel, vehicleStatus, vehicleSpeedKmh, vehicleRoleName, vehi
 import { City } from '../src/sim/City.js';
 import { applyPreset } from '../src/sim/preset.js';
 import { GRID, VEHICLE_DEF, TRAFFIC_SIM, ELEV } from '../src/sim/constants.js';
+import * as THREE from 'three';
+import { WorldView } from '../src/render/WorldView.js';
 
 const I = (x, y) => y * GRID + x;
 
@@ -111,4 +113,98 @@ test('真实车辆系统：生成的车辆可被信息模型描述（车型/角�
     }
     assert.equal(ids.size, list.length, '车辆 ID 应唯一');
   });
+});
+
+// ---------------------------------------------------------------------------
+// 选中车辆时在路网上叠加绘制它的路线（WorldView 路线带）
+// ---------------------------------------------------------------------------
+
+/** 构造只含车辆与路线叠加所需状态的 WorldView（无需浏览器 renderer） */
+function routeWorld(city) {
+  const w = Object.create(WorldView.prototype);
+  w.scene = new THREE.Scene();
+  w.city = city;
+  w._vehicleMeshesReady = false;
+  w._initVehicles();
+  w._lastRoadSig = 0;
+  return w;
+}
+
+/** 一条简化的车道折线（4 段、每点 1 格弧长，沿 x 正向） */
+function fakeVehicle(id = 7, len = 20) {
+  const pts = [];
+  for (let k = 0; k <= len; k++) pts.push({ x: k * 8, y: 0.4, z: 0, s: k, cell: k, ci: k, elev: 0, rw: 3, dx: 1, dz: 0 });
+  const path = { pts, len, cells: [] };
+  return { id, kind: 'car', path, loop: false, s: 4, v: 1, x: 32, y: 0.4, z: 0, _vis: true };
+}
+
+test('选中车辆路线叠加：点击车 → 在路网上生成整条路线带（剩余段 + 已走段 + 起终点环），取消后清空', () => {
+  const c = new City(1);
+  const w = routeWorld(c);
+  const v = fakeVehicle(7, 20);
+  w._updateVehicleRoute(v, true);
+  assert.equal(w._vehRouteGroup.visible, true, '路线叠加应可见');
+  const roles = w._vehRouteObjs.map((o) => o.role);
+  assert.ok(roles.includes('rest') && roles.includes('gone'), '应有剩余段与已走段两条带');
+  assert.equal(roles.filter((r) => r === 'ring').length, 2, '非环线：起点环 + 终点环 2 个');
+  assert.ok(roles.filter((r) => r === 'arrow').length >= 1, '应沿路线放方向箭头');
+  // 带子顶点应覆盖整条路线（x 从 0 到 20*8）
+  const rest = w._vehRouteObjs.find((o) => o.role === 'rest').mesh;
+  rest.geometry.computeBoundingBox();
+  const bb = rest.geometry.boundingBox;
+  assert.ok(bb.min.x <= 0.1 && bb.max.x >= 20 * 8 - 0.1, '剩余带应覆盖整条路线');
+  // 顶点高度贴着路面（略高于路面）
+  assert.ok(bb.min.y > 0.4 && bb.min.y < 0.6, '路线带应贴在路面上方不远处');
+  // 取消选中 → 清空并隐藏
+  w._updateVehicleRoute(null, false);
+  assert.equal(w._vehRouteGroup.visible, false);
+  assert.equal(w._vehRouteObjs.length, 0);
+});
+
+test('选中车辆路线叠加：已走段/剩余段按车辆进度用 drawRange 截断（零重建）', () => {
+  const c = new City(1);
+  const w = routeWorld(c);
+  const v = fakeVehicle(9, 20);
+  w._updateVehicleRoute(v, true);
+  const rest = w._vehRouteObjs.find((o) => o.role === 'rest');
+  const gone = w._vehRouteObjs.find((o) => o.role === 'gone');
+  v.s = 5;
+  w._syncVehicleRouteProgress(v);
+  const restCount = rest.mesh.geometry.drawRange.count, goneCount = gone.mesh.geometry.drawRange.count;
+  assert.ok(goneCount > 0 && restCount > 0, '已走段与剩余段都应有可见部分');
+  const restStart = rest.mesh.geometry.drawRange.start;
+  assert.ok(restStart > 0, '剩余段应从已走位置之后开始');
+  // 车走到 12 格 → 已走段更长、剩余段更短
+  v.s = 12;
+  w._syncVehicleRouteProgress(v);
+  assert.ok(gone.mesh.geometry.drawRange.count > goneCount, '已走段应随进度变长');
+  assert.ok(rest.mesh.geometry.drawRange.count < restCount, '剩余段应随进度变短');
+  assert.ok(rest.mesh.geometry.drawRange.start > restStart, '剩余段起点应随进度前移');
+  // 走到终点：剩余段隐藏、已走段铺满
+  v.s = 20;
+  w._syncVehicleRouteProgress(v);
+  assert.equal(rest.mesh.visible, false, '到达终点后剩余段应隐藏');
+  assert.equal(gone.mesh.visible, true);
+});
+
+test('选中车辆路线叠加：环线车（公交环线）不画终点环；换车/路径对象变化会重建几何', () => {
+  const c = new City(1);
+  const w = routeWorld(c);
+  const bus = fakeVehicle(3, 30);
+  bus.loop = true;
+  w._updateVehicleRoute(bus, true);
+  const rings = w._vehRouteObjs.filter((o) => o.role === 'ring').length;
+  assert.equal(rings, 1, '环线车只画起点环，不画终点环');
+  const key0 = w._vehRouteKey;
+  // 同一路径、仅进度变化 → 不重建（key 不变）
+  bus.s = 10;
+  w._updateVehicleRoute(bus, true);
+  assert.equal(w._vehRouteKey, key0, '进度变化不重建几何');
+  // 路径续接（新 path 对象）→ 重建（key 变化）
+  const v2 = fakeVehicle(3, 18);
+  w._updateVehicleRoute(v2, true);
+  assert.notEqual(w._vehRouteKey, key0, '路径/车辆变化应重建');
+  const rest = w._vehRouteObjs.find((o) => o.role === 'rest').mesh;
+  rest.geometry.computeBoundingBox();
+  assert.ok(rest.geometry.boundingBox.max.x >= 18 * 8 - 0.1, '新路线带应按新路径长度生成');
 });
