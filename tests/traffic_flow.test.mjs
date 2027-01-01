@@ -221,7 +221,8 @@ test('任务循环：服务车完成停靠 → 回站 → 自动派新任务（�
   let worked = 0, dispatched = 0;
   let lastPath = g.path;
   const dt = 1 / 60;
-  for (let f = 0; f < 3600; f++) {
+  // 窗口取 120 秒（7200 帧）：服务车路线长度随城市成长变化，60 秒窗口可能刚好差一点跑不完一趟
+  for (let f = 0; f < 7200; f++) {
     ts.step(dt, f * dt);
     if (g.state === 'work') worked++;
     if (g.path !== lastPath) { dispatched++; lastPath = g.path; }

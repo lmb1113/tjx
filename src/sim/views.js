@@ -63,6 +63,7 @@ const COL = {
   population: compile([[0, '#eef9ea'], [0.35, '#a8e09b'], [0.7, '#3f9e46'], [1, '#175e24']]),
   happiness: compile([[0, '#e03131'], [0.35, '#f59f00'], [0.65, '#94d82d'], [1, '#2f9e44']]),
   service: compile([[0, '#e05252'], [0.5, '#f0c05a'], [1, '#3fb56b']]),
+  tourism: compile([[0, '#e8e0d0'], [0.35, '#f2c14e'], [0.7, '#f08c00'], [1, '#c2410c']]),
 };
 
 const ramp01 = (stops, t, out) => { ramp(stops, t, out); out[0] /= 255; out[1] /= 255; out[2] /= 255; return out; };
@@ -536,12 +537,43 @@ const serviceView = {
   },
 };
 
+// 旅游（参考《城市：天际线》的 Tourism 视图）：景点/休闲/枢纽/氛围合成的吸引力热力图
+const tourismView = {
+  key: 'tourism', group: 'society', name: '旅游吸引力', short: '旅游', icon: '旅', color: '#f59f00',
+  hint: '旅游吸引力：公园/休闲/高教/枢纽 + 林荫大道·步行街氛围的合成热度；越亮表示越值得逛。',
+  lo: '冷清', hi: '热门',
+  stops: [[0, '#e8e0d0'], [0.35, '#f2c14e'], [0.7, '#f08c00'], [1, '#c2410c']],
+  rings: ['park', 'leisure', 'air', 'sea', 'rail'],
+  sample(c, i, out) {
+    if (c.terrain[i] === 2) return null;
+    // 单格旅游热度：公园/休闲/高教/枢纽覆盖加权 + 道路氛围
+    const cov = c.cov;
+    let t = (cov.park ? cov.park[i] : 0) * 0.9 + (cov.leisure ? cov.leisure[i] : 0) * 0.8
+      + (cov.edu ? cov.edu[i] : 0) * 0.5 + ((cov.air ? cov.air[i] : 0) + (cov.sea ? cov.sea[i] : 0)) * 0.4
+      + (cov.rail ? cov.rail[i] : 0) * 0.25;
+    if (c._roadAmbience) t += c._roadAmbience(i) * 0.12;
+    t = clamp01(t);
+    ramp(COL.tourism, t, out);
+    out[3] = isDev(c, i) ? 70 + 185 * t : 20 + 70 * t;
+    return out;
+  },
+  stats(c) {
+    const t = c.tourism || { score: 0, visitors: 0, revenue: 0 };
+    return [
+      ['吸引力', (t.score || 0).toFixed(2) + ' / 1.5'],
+      ['游客', num(t.visitors || 0) + ' 人/天'],
+      ['旅游收入', '$' + num(t.revenue || 0) + ' / 天'],
+      ['枢纽覆盖', pct(t.hubs || 0)],
+    ];
+  },
+};
+
 export const VIEWS = [
   noneView, zoneView, trafficView, transitView,
   waterView, powerView, garbageView,
   healthView, policeView, fireView, schoolView, leisureView,
   pollutionView, noiseView, landView,
-  populationView, happinessView, serviceView,
+  populationView, happinessView, serviceView, tourismView,
 ];
 
 export const VIEW_GROUPS = [
@@ -550,7 +582,7 @@ export const VIEW_GROUPS = [
   { key: 'util', name: '管网', keys: ['water', 'power', 'garbage'] },
   { key: 'safety', name: '公共服务', keys: ['health', 'police', 'fire', 'school', 'leisure'] },
   { key: 'env', name: '环境', keys: ['pollution', 'noise', 'land'] },
-  { key: 'society', name: '社会', keys: ['population', 'happiness', 'service'] },
+  { key: 'society', name: '社会', keys: ['population', 'happiness', 'service', 'tourism'] },
 ];
 
 export const VIEW_KEYS = VIEWS.map((v) => v.key);

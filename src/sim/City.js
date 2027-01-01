@@ -15,6 +15,7 @@ import { buildLaneGraph } from './traffic.js';
 import { DAY, normHour } from './daytime.js';
 import { POLICY_LIST, POLICY_BY_KEY, defaultPolicies, normalizePolicies, policyEffects, canTogglePolicy } from './policy.js';
 import { FIRE, normalizeFire, fireRisk, fireFightProgress, fireSpreads } from './disaster.js';
+import { TOURISM, tourismModel, tourismHappy } from './tourism.js';
 
 const TAU = TRAFFIC.tau;
 const BPR_K = TRAFFIC.bprK;
@@ -236,7 +237,7 @@ export class City {
     this.day = 0;
     this.clock = DAY.startHour; // 一天内的时刻（0..24 小时）；车流按此分时段生成与退役
     this.milestone = 0;
-    this.finance = { taxR: 0, taxC: 0, taxI: 0, upRoad: 0, upFac: 0, upPol: 0, toll: 0, loan: 0, rev: 0, net: 0 };
+    this.finance = { taxR: 0, taxC: 0, taxI: 0, upRoad: 0, upFac: 0, upPol: 0, toll: 0, loan: 0, tourism: 0, rev: 0, net: 0 };
     this.demand = { R: 30, C: 20, I: 20 };
     this.desiredC = 6;
     this.desiredI = 4;
@@ -2414,6 +2415,8 @@ export class City {
     this.jobCapI[anchor] = 0;
     this.reachCap[anchor] = 0;
     this._bldN = Math.max(0, (this._bldN || 0) - 1);
+    // 清掉该模拟格的逐栋生活指数（否则拆掉/烧掉建筑后 living 会残留，幸福度视图与测试都会看到“鬼影”）
+    this.living[zoneCellToMap(anchor)] = 0;
   }
 
   _removeLotAt(cell) {
@@ -3259,6 +3262,8 @@ export class City {
     }
     this.eduBoost = Math.min(0.12, eduMass / 60);
     this.parkBoost = Math.min(1, lMass / 120);
+    // 旅游：吸引力 → 游客数 → 收入（公园/休闲/高教/枢纽 + 林荫大道/步行街氛围）
+    this.tourism = tourismModel(this);
   }
 
   // =====================================================================
@@ -4034,6 +4039,11 @@ export class City {
     // 政策直接幸福度增减（免费医疗 +3 / 禁烟令 +2 / 夜间经济 0 / 节约用电 −1）
     const pfx = this._polFx || this._syncPolicies();
     if (pfx.happy) this.happiness = clamp(this.happiness + pfx.happy, 0, 100);
+    // 旅游吸引力带来少量幸福度加成（公园/休闲/枢纽越丰富越高）
+    if (this.tourism) {
+      const th = tourismHappy(this.tourism.score);
+      if (th) this.happiness = clamp(this.happiness + th, 0, 100);
+    }
     this.happinessParts = parts;
   }
 
@@ -4331,11 +4341,14 @@ export class City {
     const upPol = pfx.upkeep || 0;
     // 贷款还款：每日等额月供 ÷ 30，计入支出（不修改 money，由 _repayLoans 统一扣除）
     const loanDaily = this.loans && this.loans.length ? this.loanDaily() : 0;
-    const rev = taxR + taxC + taxI + tollRev;
+    // 旅游收入：游客数 × 人均消费（计入预算的营收，同时记 finance.tourism）
+    const tourRev = this.tourism ? (this.tourism.revenue || 0) : 0;
+    const rev = taxR + taxC + taxI + tollRev + tourRev;
     const totUpFac = upFac + upPol;
     this.finance.taxR = taxR; this.finance.taxC = taxC; this.finance.taxI = taxI;
     this.finance.upRoad = upRoad; this.finance.upFac = totUpFac;
     this.finance.upPol = upPol; this.finance.toll = tollRev;
+    this.finance.tourism = tourRev;
     this.finance.loan = loanDaily;
     this.finance.rev = rev; this.finance.net = rev - upRoad - totUpFac - loanDaily;
     this.money += this.finance.net * dt;

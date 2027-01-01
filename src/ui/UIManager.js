@@ -151,6 +151,7 @@ export class UIManager {
             <div class="kv"><span class="k">货运/供给</span><span class="v" id="kvGoods">—</span></div>
             <div class="kv"><span class="k">红绿灯</span><span class="v" id="kvSig">—</span></div>
             <div class="kv"><span class="k">纵坡 / 隧道</span><span class="v" id="kvGrade">—</span></div>
+            <div class="kv"><span class="k">旅游</span><span class="v" id="kvTour">—</span></div>
           </div>
         </div>
         <div class="card">
@@ -1162,6 +1163,7 @@ export class UIManager {
   /** 红绿灯摘要：开启 / 关闭 / 路口总数（路口默认开启，可在「红绿灯」工具或查看面板里关闭） */
   _refreshSigKv() {
     const c = this.app.city;
+    this._refreshTourKv();
     const el = $('#kvSig');
     if (!el) return;
     const on = c.signalCount(), off = c.signalOffCount(), jn = c.junctionCount();
@@ -1186,6 +1188,18 @@ export class UIManager {
     }
     el.textContent = tun > 0 ? `隧道 ${tun} 格 · 削填 ${cut + fill} 格` : (cut + fill > 0 ? `削填 ${cut + fill} 格（削 ${cut} / 填 ${fill}）` : '平缓');
     el.className = 'v ' + (tun > 0 ? 'good' : '');
+  }
+
+  /** 旅游摘要：吸引力 / 游客数 / 旅游收入 */
+  _refreshTourKv() {
+    const c = this.app.city;
+    const el = $('#kvTour');
+    if (!el) return;
+    const t = c.tourism;
+    if (!t) { el.textContent = '—'; el.className = 'v'; return; }
+    el.textContent = `${t.visitors} 游客/天 · $${Math.round(t.revenue)}/天`;
+    el.className = 'v ' + (t.visitors > 0 ? 'good' : '');
+    el.parentElement.title = `旅游吸引力 ${(t.score || 0).toFixed(2)} / 1.5（公园·休闲·高教·枢纽 + 林荫大道/步行街氛围）`;
   }
 
   refreshFinance() {

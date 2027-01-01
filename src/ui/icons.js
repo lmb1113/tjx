@@ -92,6 +92,8 @@ const ICONS = {
   happiness: `${C(12, 12, 8.4)}${C(9, 10, 1.15, f())}${C(15, 10, 1.15, f())}${P('M8.2 14.4 C9.4 16.8 14.6 16.8 15.8 14.4', 'stroke-linecap="round"')}`,
   // 综合服务：盾牌 + 对勾
   service: `${P('M12 3.2 L19.4 6 V11.6 C19.4 16.2 16 19.4 12 21 C8 19.4 4.6 16.2 4.6 11.6 V6 Z', 'stroke-linejoin="round"')}${P('M8.8 12.2 L11.2 14.6 L15.4 10', 'stroke-linecap="round" stroke-linejoin="round"')}`,
+  // 旅游：相机（取景框 + 镜头）
+  tourism: `${R(3.6, 7.4, 16.8, 11.6, 2.4)}${C(12, 13.2, 3.2)}${C(12, 13.2, 1.2, f())}${P('M8.4 7.4 L9.6 5 H14.4 L15.6 7.4', 'stroke-linejoin="round"')}${P('M17.6 10.4 H18.2', 'stroke-linecap="round"')}`,
 
   // -------------------------------------------------------------------------
   // 3) 服务设施（25 种）
@@ -193,7 +195,7 @@ export const VIEW_ICON = {
   water: 'water', power: 'power', garbage: 'trash',
   health: 'health', police: 'police', fire: 'fire', school: 'school', leisure: 'leisure',
   pollution: 'pollution', noise: 'noise', land: 'landprice',
-  population: 'population', happiness: 'happiness', service: 'service',
+  population: 'population', happiness: 'happiness', service: 'service', tourism: 'tourism',
 };
 
 /** 公交线路类型 → 图标名 */
