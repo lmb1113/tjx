@@ -373,7 +373,8 @@ export function buildLanePath(city, cellsIn, kind = 'car', loop = false) {
       if (loop && n >= 3 && cell === cells[0]) {
         const dIn2 = dIn;
         const dOut2 = dirBetween(cells[n - 1], cells[1]);
-        if (dIn2 !== dOut2 && dOut2 !== ((dIn2 + 2) & 3) && degOf(cell) >= 3) {
+        // 环线拐角（含只有两臂的矩形环拐角，不再要求 deg>=3）也画圆弧，回绕处朝向/位置连续
+        if (dIn2 !== dOut2 && dOut2 !== ((dIn2 + 2) & 3)) {
           const R = Math.min(ROAD_TURN[road[cell]] || 0.6, 0.66) * CELL * 0.55;
           const [rix, riz] = rightOf(DX[dIn2], DY[dIn2]);
           const ax = cx + rix * off - DX[dIn2] * R, az = cz + riz * off - DY[dIn2] * R;
@@ -383,7 +384,7 @@ export function buildLanePath(city, cellsIn, kind = 'car', loop = false) {
           const vx = cx2 - ax, vz = cz2 - az;
           const t2 = Math.max(0, vx * DX[dIn2] + vz * DY[dIn2]);
           const bx = ax + DX[dIn2] * t2, bz = az + DY[dIn2] * t2;
-          const SEG = 6;
+          const SEG = 7;
           for (let q = 0; q <= SEG; q++) {
             const u = q / SEG, iu = 1 - u;
             pushPt(iu * iu * ax + 2 * iu * u * bx + u * u * cx2, iu * iu * az + 2 * iu * u * bz + u * u * cz2, cell, k);
@@ -396,23 +397,56 @@ export function buildLanePath(city, cellsIn, kind = 'car', loop = false) {
       pushPt(cx + rx * off, cz + rz * off, cell, k);
       continue;
     }
-    if (dIn !== dOut && dOut !== ((dIn + 2) & 3) && degOf(cell) >= 3) {
-      // 路口内转向（直行/右转/左转）：二次贝塞尔（切线连续）；半径按世界单位。
-      // 注：掉头（dOut 与 dIn 相反）不走贝塞尔——车在格内原地调头，位置与“端点型 waypoint”一致，
-      //     这样行程续接（_extendTrip）时不会有位置跳变。
-      const R = Math.min(ROAD_TURN[road[cell]] || 0.6, 0.72) * CELL * 0.55;
-      const [rix, riz] = rightOf(DX[dIn], DY[dIn]);
-      const [rox, roz] = rightOf(DX[dOut], DY[dOut]);
-      const ax = cx + rix * off - DX[dIn] * R, az = cz + riz * off - DY[dIn] * R;
-      const cx2 = cx + rox * off + DX[dOut] * R, cz2 = cz + roz * off + DY[dOut] * R;
-      // 控制点 = 两条切线交点：A + t*dIn = C - s*dOut → t = dot(C-A, dIn)（垂直单位向量）
-      const vx = cx2 - ax, vz = cz2 - az;
-      const t = vx * DX[dIn] + vz * DY[dIn];
-      const bx = ax + DX[dIn] * t, bz = az + DY[dIn] * t;
-      const SEG = 5;
+    if (dIn !== dOut && dOut === ((dIn + 2) & 3) && dIn >= 0) {
+      // U 形掉头（死胡同折返 / 路口掉头）：半椭圆回环，并按弧长等距重采样（否则切线角度在顶端会挤成一团）。
+      //   横向从 +b 绕到 −b（b = max(车道偏移, 0.19 格)），纵向向前鼓出 a = 0.45 格（不出本格）。
+      //   弧长 ≈ 1.03 格 → 车头在弧上以约 3 rad/s 匀速转完 180°，不再原地翻头。
+      const [ux, uz] = rightOf(DX[dIn], DY[dIn]);
+      const bLat = Math.max(off, 0.19 * CELL);
+      const aLon = 0.45 * CELL;
+      const K = 96;
+      const tmp = [];
+      let alen = 0;
+      for (let q = 0; q <= K; q++) {
+        const ph = Math.PI * (q / K);
+        const px = cx + ux * bLat * Math.cos(ph) + DX[dIn] * aLon * Math.sin(ph);
+        const pz = cz + uz * bLat * Math.cos(ph) + DY[dIn] * aLon * Math.sin(ph);
+        if (q > 0) alen += Math.hypot(px - tmp[q - 1].x, pz - tmp[q - 1].z);
+        tmp.push({ x: px, z: pz, s: alen });
+      }
+      const SEG = 16;
+      let qi = 0;
       for (let q = 0; q <= SEG; q++) {
-        const u = q / SEG, iu = 1 - u;
-        pushPt(iu * iu * ax + 2 * iu * u * bx + u * u * cx2, iu * iu * az + 2 * iu * u * bz + u * u * cz2, cell, k);
+        const target = (q / SEG) * alen;
+        while (qi < K - 1 && tmp[qi + 1].s < target) qi++;
+        const u = tmp[qi].s === tmp[qi + 1].s ? 0 : (target - tmp[qi].s) / (tmp[qi + 1].s - tmp[qi].s);
+        const px = tmp[qi].x + (tmp[qi + 1].x - tmp[qi].x) * Math.max(0, Math.min(1, u));
+        const pz = tmp[qi].z + (tmp[qi + 1].z - tmp[qi].z) * Math.max(0, Math.min(1, u));
+        pushPt(px, pz, cell, k);
+      }
+    } else if (dIn !== dOut && dIn >= 0 && dOut >= 0) {
+      // 路口转向（右转 / 左转，含两臂 L 形拐角与环线拐角）：真正的 90° 圆弧。
+      //   圆心 O 取「同时在入车道右侧（右转）或左侧（左转）R、且在出车道同侧 R」的点：
+      //     O = P_in + σ·R·u_in + t·d_in，由 dot(O − P_out, u_out) = σ·R 解出 t；
+      //   切点 A = O − σ·R·u_in（在入车道上）、C = O − σ·R·u_out（在出车道上），扫过 90° 到 C。
+      //   弧长 = π/2·R（右转 R≈0.42 格 → 0.66 格；左转 R≈0.55 格 → 0.86 格）→ 车头在弧上匀速转完。
+      const rightTurn = dOut === ((dIn + 1) & 3);
+      const R = (rightTurn ? 0.42 : 0.55) * CELL * Math.min(1.15, 0.9 + (ROAD_TURN[road[cell]] || 0.6) * 0.25);
+      const sg = rightTurn ? 1 : -1;
+      const [uix, uiz] = rightOf(DX[dIn], DY[dIn]);
+      const [uox, uoz] = rightOf(DX[dOut], DY[dOut]);
+      const pinx = cx + uix * off, pinz = cz + uiz * off;
+      const poutx = cx + uox * off, poutz = cz + uoz * off;
+      const du = DX[dIn] * uox + DY[dIn] * uoz;
+      const t = (sg * R - ((pinx - poutx) * uox + (pinz - poutz) * uoz)) / (Math.abs(du) > 1e-6 ? du : 1);
+      const ox = pinx + sg * R * uix + t * DX[dIn];
+      const oz = pinz + sg * R * uiz + t * DY[dIn];
+      const a0 = Math.atan2(-sg * uix, -sg * uiz); // 入口切点 A 相对圆心的角度
+      const dir = -sg;                             // 右转顺时针（角度减小）、左转逆时针（角度增大）
+      const SEG = 8;
+      for (let q = 0; q <= SEG; q++) {
+        const aa = a0 + dir * (Math.PI / 2) * (q / SEG);
+        pushPt(ox + Math.sin(aa) * R, oz + Math.cos(aa) * R, cell, k);
       }
     } else {
       // 直行：本格中心靠右车道点
@@ -449,9 +483,13 @@ export function sampleLanePath(path, s) {
   const a = P[lo], b = P[lo + 1];
   const seg = b.s - a.s;
   const t = seg > 1e-6 ? (s - a.s) / seg : 0;
+  // 朝向同样在两点间插值并归一化：段内切线连续变化（不再整段取 a 点朝向、到 waypoint 处硬跳）
+  let dx = a.dx + (b.dx - a.dx) * t, dz = a.dz + (b.dz - a.dz) * t;
+  const dl = Math.hypot(dx, dz) || 1;
+  dx /= dl; dz /= dl;
   return {
     x: a.x + (b.x - a.x) * t, z: a.z + (b.z - a.z) * t, y: a.y + (b.y - a.y) * t,
-    dx: a.dx, dz: a.dz, cell: a.cell, ci: a.ci, s,
+    dx, dz, cell: a.cell, ci: a.ci, s,
   };
 }
 
@@ -1528,9 +1566,9 @@ export class TrafficSystem {
       // 巡航速度（格/秒）：道路限速换算 + 车型限制；服务车（救护/消防/警车）略快
       let vmax = Math.min(v.vmax * spdMul, rdef.speed * sim.speedK * (v.service ? 1.18 : 1) * (v.track ? 2.0 : 1));
       if (v.kind === 'bus') vmax = Math.min(vmax, rdef.speed * sim.speedK * 0.86);
-      // 弯道降速：根据前方 waypoint 的朝向变化率（曲率）提前限速，避免转弯时急转/甩尾
-      const curv = this._curveAhead(v, p0, 1.9);
-      if (curv > 0.05) vmax = Math.min(vmax, Math.sqrt(1.15 / curv));
+      // 弯道降速：按「前方即将进入的转角」提前限速（大角度弯大幅减速），并给刹车留出距离
+      const bend = this._turnAhead(v, p0);
+      if (bend) vmax = Math.min(vmax, bend.vlim);
       // 拥堵：视觉上略减速（平滑，不会突然停）
       const cg = c.congestion ? Math.min(1.4, c.congestion[p0.cell] || 0) : 0;
       if (cg > 0.55) vmax *= Math.max(0.55, 1 - (cg - 0.55) * 0.55);
@@ -1598,7 +1636,7 @@ export class TrafficSystem {
             continue;
           }
         }
-        this._samplePos(v, p0);
+        this._samplePos(v, p0, dt);
         sumV += v.v; nV++;
         continue;
       }
@@ -1658,28 +1696,62 @@ export class TrafficSystem {
     this._avgSpeed = nV ? sumV / nV : 0;
   }
 
-  _samplePos(v, p0) {
-    const p = sampleLanePath(v.path, v.s);
-    v.x = p.x; v.z = p.z; v.y = p.y;
-    const ty = Math.atan2(p.dx, p.dz);
+  _samplePos(v, p0, dt = 1 / 60) {
+    const p = sampleLanePath(v.path, Math.min(v.s, v.path.len));
+    this._glideTo(v, p, dt);
+    v._cell = p.cell;
+    this._steerYaw(v, Math.atan2(p.dx, p.dz), dt, true);
+  }
+
+  /** 平滑滑向路径点：单帧位移限制（避免路径续接/重建后瞬移），仍几乎落在路径上 */
+  _glideTo(v, p, dt, moving = true) {
+    if (v.x === undefined || v.z === undefined) { v.x = p.x; v.z = p.z; v.y = p.y; return; }
+    const dx = p.x - v.x, dz = p.z - v.z;
+    const d = Math.hypot(dx, dz);
+    const lim = moving
+      ? Math.max(0.03 * CELL, Math.abs(v.v || 0) * dt * CELL * 1.6 + 0.015 * CELL)
+      : Math.max(0.03 * CELL, 0.08 * CELL);
+    if (d > lim) {
+      const k = lim / d;
+      v.x += dx * k; v.z += dz * k; v.y = p.y;
+      v._gliding = true;
+    } else {
+      v.x = p.x; v.z = p.z; v.y = p.y;
+      v._gliding = false;
+    }
+  }
+
+  /**
+   * 车头朝向平滑（转向动画）：
+   *   - 目标朝向 = 车道折线在当前位置的切线方向（sampleLanePath 已对切线做段内插值 → 连续）
+   *   - 角速度上限随车速自适应：停着时很慢（原地只能慢慢打方向），行驶中可达 ≈200°/s，
+   *     保证 90° 路口弯能在弯道弧长内（约 0.7~1.2 格）转完，不会「车都进直道了头还歪着」；
+   *   - 低速时用一阶跟随（比例 12/s，约 0.08s 收敛），高速时交给角速度上限，不做二次滞后。
+   * stopped=true：停靠/作业中，只允许极慢地调整朝向。
+   */
+  _steerYaw(v, ty, dt, stopped = false) {
     let d = ty - v.yaw;
     while (d > Math.PI) d -= Math.PI * 2;
     while (d < -Math.PI) d += Math.PI * 2;
-    v.yaw += d * 0.35;
+    if (Math.abs(d) < 1e-4) return;
+    const spd = Math.abs(v.v || 0);
+    // 角速度上限（rad/s）：怠速 1.0 → 行驶 ≈4.0（≈230°/s）；停靠时 0.5
+    // （过弯限速后 1.4~1.5 格/秒、路口弯半径 0.42~0.55 格 → 需要 ≈3 rad/s 才能跟上弧线，上限给足不滞后）
+    const maxW = stopped ? 0.5 : Math.min(5.0, 1.6 + spd * 2.6);
+    // 期望角速度：一阶跟随（低速也能在两三帧内对准），再受上限约束
+    const want = d * (stopped ? 4 : 14);
+    const step = Math.max(-maxW, Math.min(maxW, want)) * dt;
+    v.yaw += Math.abs(step) > Math.abs(d) ? d : step;
   }
 
   _applyMove(v, dt, stopped) {
     const p = sampleLanePath(v.path, Math.min(v.s, v.path.len));
-    v.x = p.x; v.z = p.z; v.y = p.y;
+    // 位移上限保护：路径续接 / 路网重建后，同一弧长在新路径上的位置可能小幅偏移（拐角弧几何变化），
+    //   直接「跳过去」会瞬移一下；_glideTo 把单帧位移限制住，让车 1~3 帧平滑滑到新路径上。
+    this._glideTo(v, p, dt, !stopped);
     v._cell = p.cell;
-    const ty = Math.atan2(p.dx, p.dz);
-    let d = ty - v.yaw;
-    while (d > Math.PI) d -= Math.PI * 2;
-    while (d < -Math.PI) d += Math.PI * 2;
-    // 朝向平滑（转弯时渐进转向，不生硬翻面）；同时限制最大角速度（≈120°/s），避免折点处瞬间甩头
-    const maxTurn = (stopped ? 3 : 7.5) * dt;
-    const lim = 2.1 * dt; // rad/s 上限 ≈ 120°/s
-    v.yaw += Math.max(-lim, Math.min(lim, d * Math.min(1, maxTurn * 2.6)));
+    // 目标朝向 = 当前位置的切线（sampleLanePath 已在 waypoint 之间插值切线 → 连续变化）
+    this._steerYaw(v, Math.atan2(p.dx, p.dz), dt, stopped);
   }
 
   _stepLoop(v, dt, t) {
@@ -1746,25 +1818,52 @@ export class TrafficSystem {
   }
 
   /** 前方曲率（1/格）：沿 waypoints 向前看 dist 格，统计朝向变化总量 / 路程。0 = 直行 */
-  _curveAhead(v, p0, dist) {
+  /**
+   * 前方弯道（转向）探测：沿车道折线向前找「即将进入的转角」（连续弯曲的点簇），返回 { ang, dist, vlim } 或 null。
+   *   - ang  = 这一簇弯的累计转角（弧度）；右/左 90° 弯 ≈ π/2，掉头 ≈ π，缓弧按实际累计
+   *   - vlim = 过弯速度上限（格/秒）：小角度几乎不限速，中等弯轻减速，大角度弯明显减速
+   *     vlim = clamp( (maxRate/ang) * bendFactor ) 形式：以「每秒最多转过的角度」反推速度
+   *       直行/微弯（<12°）→ 不限速；右转 90°（≈1.57rad）→ 限到约 58% 巡航速度；
+   *       掉头 180°（≈3.14rad）→ 限到约 30% 巡航速度。
+   *   - dist = 车辆当前位置到弯起点的弧长；若已在弯中则 dist = 0（弯心前就按上限限速）
+   * 找簇时：把相邻朝向差 > 2° 的点纳入同一簇（路口贝塞尔点、缓弧都会连成一片），
+   *   直到累计转角 > 8° 或遇到连续 n 个直行点（朝向差 < 1.5°）结束。
+   */
+  _turnAhead(v, p0) {
     const P = v.path.pts;
+    const nP = P.length;
+    if (nP < 3) return null;
     const s0 = v.s;
     let idx = 0;
-    for (let k = 0; k < P.length; k++) { if (P[k].s <= s0) idx = k; else break; }
-    let ang = 0, travelled = 0;
-    let pdx = P[idx].dx, pdz = P[idx].dz;
-    for (let k = idx + 1; k < P.length && k < idx + 12; k++) {
-      const ds = P[k].s - P[k - 1].s;
-      travelled += ds;
-      // 夹角（点积）
-      const dot = Math.max(-1, Math.min(1, pdx * P[k].dx + pdz * P[k].dz));
-      ang += Math.acos(dot);
-      pdx = P[k].dx; pdz = P[k].dz;
-      if (travelled >= dist) break;
+    for (let k = 0; k < nP; k++) { if (P[k].s <= s0) idx = k; else break; }
+    const TURN_PT = 0.035; // rad/点：约 2°，超过算弯
+    const STRAIGHT = 0.012; // rad/点：约 0.7°，以下算直行
+    let i = idx;
+    // 找下一个弯的起点（最多往前看 14 格）
+    const lookMax = TRAFFIC_SIM.lookAhead + 6;
+    while (i < nP - 2) {
+      const d1 = Math.acos(Math.max(-1, Math.min(1, P[i].dx * P[i + 1].dx + P[i].dz * P[i + 1].dz)));
+      if (d1 > TURN_PT) break;
+      if (P[i + 1].s - s0 > lookMax) return null;
+      i++;
     }
-    if (travelled < 0.15) return 0;
-    // 曲率 = 转角 / 路程（格），沿整段平均（直行段拉低平均值）
-    return ang / Math.max(travelled, 0.5);
+    if (i >= nP - 2) return null;
+    const bendStartS = P[i].s;
+    let ang = 0, straightRun = 0, k = i;
+    // 累计这一簇弯的转角
+    while (k < nP - 1 && k < i + 60) {
+      const d = Math.acos(Math.max(-1, Math.min(1, P[k].dx * P[k + 1].dx + P[k].dz * P[k + 1].dz)));
+      if (d > TURN_PT) { ang += d; straightRun = 0; }
+      else if (d <= STRAIGHT) { straightRun++; if (straightRun >= 3 && ang > 0.05) break; }
+      else { ang += d; straightRun = 0; }
+      k++;
+    }
+    if (ang < 0.06) return null; // < 3.5° 当作直行
+    // 过弯速度上限（格/秒）：转角越大限速越低（右/左 90° ≈ 1.57 rad → ~1.45；掉头 180° ≈ 3.14 rad → ~1.0；
+    //   缓弧 30° ≈ 0.52 rad → ~2.6，几乎不限）；下限 0.9 保证不掉到蠕行；轨道车另由 track 的 2× 限速覆盖
+    const vlim = Math.max(0.9, Math.min(6.0, 2.05 / Math.max(0.06, ang) + 0.2));
+    const dist = Math.max(0, bendStartS - s0);
+    return { ang, dist, vlim };
   }
 
   /** 前车检测：空间桶 + 前向投影 */
@@ -1941,7 +2040,22 @@ export class TrafficSystem {
     }
     const np = buildLanePath(c, cells, v.kind);
     if (!np) return false;
-    v.path = np; v.cells = np.cells; v.s = Math.min(sKeep, np.len - 0.01);
+    // 位置对齐：续接时原来的「终点格」（端点型车道点）在新路径里可能变成「路口圆弧入口」点
+    //   （两者差 0.1~0.4 格）→ 车身会瞬移一下。在新路径上取离旧位置最近的弧长作为新 s。
+    const oldP = sampleLanePath(v.path, Math.min(v.s, v.path.len));
+    let sNew = Math.min(sKeep, np.len - 0.01);
+    if (oldP) {
+      let bestD = Infinity, bestS = sNew;
+      const lo = Math.max(0, sNew - 1.5), hi = Math.min(np.len - 0.01, sNew + 1.5);
+      for (let q = 0; q <= 60; q++) {
+        const s = lo + (hi - lo) * (q / 60);
+        const p = sampleLanePath(np, s);
+        const d = (p.x - oldP.x) * (p.x - oldP.x) + (p.z - oldP.z) * (p.z - oldP.z);
+        if (d < bestD) { bestD = d; bestS = s; }
+      }
+      if (bestD < 0.25 * 0.25) sNew = bestS; // 只在「确实是同一位置」时对齐（0.25 格内）
+    }
+    v.path = np; v.cells = np.cells; v.s = sNew;
     v.loop = false;
     return true;
   }

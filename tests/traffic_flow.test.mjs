@@ -309,3 +309,138 @@ test('持续车流：不是每天把车清空重建（模拟日推进不重置�
   ts.step(1 / 60, t + 1);
   assert.equal(ts.dirty, false);
 });
+
+
+// ---------------------------------------------------------------------------
+// 转弯动画 + 过弯减速（大角度弯限速）
+// ---------------------------------------------------------------------------
+import { ROAD_DEF as _RD } from '../src/sim/constants.js';
+
+/** 造一个只有道路的干净小城（平地） */
+function cleanCity() {
+  const c = new City(1);
+  c.generateTerrain(1);
+  c.freeMode = true; c.money = 9e9;
+  for (let y = 0; y < 48; y++) for (let x = 0; x < 48; x++) {
+    const i = I(x, y);
+    if (!c._mapOwned(i)) continue;
+    c.terrain[i] = 0; c.hgt[i] = 0.4;
+  }
+  c._gradeNat = null; c._gradeDelta = null; c._gradeIdx = null;
+  return c;
+}
+
+/** 用 TrafficSystem 的 step 驱动一辆给定车道折线的车，记录过弯指标 */
+function drivePath(c, cells, kind = 'car') {
+  const path = buildLanePath(c, cells, kind, false);
+  const ts = new TrafficSystem(c);
+  ts.built = true; ts.dirty = false; ts._flowTick = () => {};
+  c._roadMetaSigVal = c._roadMetaSigVal || 1;
+  ts._netSig = (c._roadMetaSigVal || 0) + '|' + (c.facilities.length * 131 + c.lines.length * 17 + c.tracks.length * 7) + '|0|0|0';
+  const v = {
+    id: 0, kind, path, loop: false, vmax: 7.5, s: 0, v: 2.0, x: path.pts[0].x, z: path.pts[0].z, y: path.pts[0].y,
+    yaw: Math.atan2(path.pts[0].dx, path.pts[0].dz), role: 'npc', service: false, track: false, air: false, sea: false,
+    works: null, _wi: 0, state: 'run', _workT: 0, _dwell: 0, _vis: true, _tint: 0.5, _seed: 0, _maxLeg: 0,
+    _odRef: null, _dir: 1, _retiring: false, _retireAcc: 0, _dead: false, _cell: -1,
+  };
+  ts.list = [v];
+  const dt = 1 / 60;
+  let maxErr = 0, maxStep = 0, minV = 99, cruiseV = 0, prevX = v.x, prevZ = v.z;
+  for (let f = 0; f < 3000; f++) {
+    ts.step(dt, f * dt);
+    if (v._dead) break;
+    const p = sampleLanePath(path, Math.min(v.s, path.len));
+    const ty = Math.atan2(p.dx, p.dz);
+    let d = v.yaw - ty;
+    while (d > Math.PI) d -= Math.PI * 2;
+    while (d < -Math.PI) d += Math.PI * 2;
+    if (Math.abs(d) > Math.abs(maxErr)) maxErr = d;
+    maxStep = Math.max(maxStep, Math.hypot(v.x - prevX, v.z - prevZ));
+    prevX = v.x; prevZ = v.z;
+    if (f > 90 && v.v < minV) minV = v.v;
+    if (f === 120) cruiseV = v.v;
+    if (v.s > path.len - 0.05) break;
+  }
+  return { path, maxErr, maxStep, minV, cruiseV };
+}
+
+test('转弯：路口 90° 弯用圆弧（弧长足够），车头跟踪误差小、不甩头；过弯明显减速', () => {
+  const c = cleanCity();
+  // L 形连续路（两臂拐角，无额外支路）：横向 y=24 x=10..24，纵向 x=24 y=25..40
+  for (let x = 10; x <= 24; x++) c.setRoad(x, 24, 2);
+  for (let y = 25; y <= 40; y++) c.setRoad(24, y, 2);
+  c.dirty.graph = true; c._rebuildGraph();
+  const cells = [];
+  for (let x = 10; x <= 24; x++) cells.push(I(x, 24));
+  for (let y = 25; y <= 40; y++) cells.push(I(24, y));
+  const r = drivePath(c, cells);
+  // 弧长足够：弯道区域内相邻waypoint的朝向变化均匀（不是少数几个点吃满 90°）
+  let arcLen = 0, bigJump = 0;
+  for (let k = 1; k < r.path.pts.length; k++) {
+    const a = r.path.pts[k - 1], b = r.path.pts[k];
+    const dot = Math.max(-1, Math.min(1, a.dx * b.dx + a.dz * b.dz));
+    const ang = Math.acos(dot);
+    if (ang > 0.01) arcLen += b.s - a.s;
+    if (ang > Math.PI / 3) bigJump++;
+  }
+  assert.ok(r.path.len > 20, 'L 形路线存在');
+  assert.ok(bigJump === 0, `相邻点不应出现 >60° 硬折（${bigJump} 处）`);
+  assert.ok(arcLen > 0.4, `转弯弧长应足够（实际 ${arcLen.toFixed(2)} 格）`);
+  // 车头跟踪：全程偏差 ≤ 20°（旧实现是 45~60° 的「先不转、出了弯再补转」）
+  assert.ok(Math.abs(r.maxErr) < 20 * Math.PI / 180, `车头跟踪误差应 ≤20°（实际 ${(r.maxErr * 180 / Math.PI).toFixed(1)}°）`);
+  // 过弯减速：弯中最低速度明显低于直道巡航
+  assert.ok(r.cruiseV > 1.5, `直道巡航速度应正常（${r.cruiseV.toFixed(2)}）`);
+  assert.ok(r.minV < r.cruiseV * 0.8, `大角度弯应明显减速（直道 ${r.cruiseV.toFixed(2)} → 弯中 ${r.minV.toFixed(2)}）`);
+  // 单帧位移仍受限（不瞬移）
+  assert.ok(r.maxStep <= 0.09 * CELL, `单帧位移不应跳变（${r.maxStep.toFixed(2)}）`);
+});
+
+test('转弯：大角度弯（掉头 180°）比小角度弯减速更多；直道不减速', () => {
+  // 直道
+  const c1 = cleanCity();
+  for (let x = 6; x <= 42; x++) c1.setRoad(x, 24, 2);
+  c1.dirty.graph = true; c1._rebuildGraph();
+  const straight = []; for (let x = 10; x <= 36; x++) straight.push(I(x, 24));
+  const rs = drivePath(c1, straight);
+  assert.ok(rs.minV > rs.cruiseV * 0.95, '直道不应减速');
+  // 窄路右转 90°
+  const c2 = cleanCity();
+  for (let x = 10; x <= 30; x++) c2.setRoad(x, 24, 1);
+  for (let y = 25; y <= 40; y++) c2.setRoad(30, y, 1);
+  c2.dirty.graph = true; c2._rebuildGraph();
+  const turn = []; for (let x = 10; x <= 30; x++) turn.push(I(x, 24)); for (let y = 25; y <= 40; y++) turn.push(I(30, y));
+  const rt = drivePath(c2, turn);
+  // 掉头 180°（死胡同往返）
+  const c3 = cleanCity();
+  for (let x = 10; x <= 20; x++) c3.setRoad(x, 24, 1);
+  c3.dirty.graph = true; c3._rebuildGraph();
+  const fwd = []; for (let x = 10; x <= 20; x++) fwd.push(I(x, 24));
+  const ru = drivePath(c3, fwd.concat(fwd.slice(0, -1).reverse()));
+  assert.ok(rt.minV < rs.cruiseV * 0.85, `90° 弯应减速（${rt.minV.toFixed(2)} vs 直道 ${rs.cruiseV.toFixed(2)}）`);
+  assert.ok(ru.minV <= rt.minV + 0.05, `掉头 180° 限速应不高于 90° 弯（掉头 ${ru.minV.toFixed(2)} vs 90° ${rt.minV.toFixed(2)}）`);
+});
+
+test('转弯：掉头用半椭圆回环（弧长足够、朝向连续），不会原地 180° 翻头', () => {
+  const c = cleanCity();
+  for (let x = 10; x <= 20; x++) c.setRoad(x, 24, 1);
+  c.dirty.graph = true; c._rebuildGraph();
+  const fwd = []; for (let x = 10; x <= 20; x++) fwd.push(I(x, 24));
+  const path = buildLanePath(c, fwd.concat(fwd.slice(0, -1).reverse()), 'car', false);
+  // 掉头处（s 在 10 前后）的朝向应连续地 90° → -90°，单点跳变 ≤ 40°
+  let maxJump = 0;
+  for (let k = 1; k < path.pts.length; k++) {
+    const a = path.pts[k - 1], b = path.pts[k];
+    const dot = Math.max(-1, Math.min(1, a.dx * b.dx + a.dz * b.dz));
+    maxJump = Math.max(maxJump, Math.acos(dot));
+  }
+  assert.ok(maxJump < Math.PI * 0.42, `掉头折线相邻点朝向差应平滑（最大 ${(maxJump * 180 / Math.PI).toFixed(1)}°）`);
+  // 掉头回环弧长：从「去程最后一个点」到「回程第一个点」之间的弧长（即转弯段长度）应 ≥ 0.5 格
+  //   在折线里找到朝东（去程）与朝西（回程）切换的位置：取 s 的中点附近连续弯曲的弧长
+  let turnS = 0;
+  for (let k = 1; k < path.pts.length; k++) {
+    const a = path.pts[k - 1], b = path.pts[k];
+    const dot = Math.max(-1, Math.min(1, a.dx * b.dx + a.dz * b.dz));
+    if (Math.acos(dot) > 0.03) turnS += b.s - a.s;
+  }
+  assert.ok(turnS > 0.5, `掉头回环弧长应足够（${turnS.toFixed(2)} 格）`);
+});
