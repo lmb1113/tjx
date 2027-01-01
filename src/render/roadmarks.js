@@ -1,0 +1,325 @@
+// 道路构成要素（车道线 / 中心线 / 边线 / 人行横道 / 停止线 / 导向箭头）的纯逻辑生成。
+// 不依赖 THREE / DOM：输入 city + 路网分析结果，输出平面图元（axis-aligned 矩形 / 三角形），
+// 供 WorldView 拼成合并网格，也供单元测试直接断言。
+//
+// 坐标约定（与 WorldView 一致）：
+//   模拟格 (x, y) 的格心世界坐标 = ((x - GRID/2 + 0.5) * CELL, (y - GRID/2 + 0.5) * CELL)
+//   世界 x 向东、z 向南（y 轴向上）
+import { GRID, CELL, ROAD_DEF, roadRank, isTrackRoad, ELEV } from '../sim/constants.js';
+
+/** 道路格分类 */
+export const KIND = { NONE: 0, END: 1, STRAIGHT: 2, NODE: 3 };
+/** 四向：N/E/S/W（bit 与 roadMask 一致：1=N 2=E 4=S 8=W） */
+export const DIR = [
+  { dx: 0, dy: -1, bit: 1 }, // N
+  { dx: 1, dy: 0, bit: 2 },  // E
+  { dx: 0, dy: 1, bit: 4 },  // S
+  { dx: -1, dy: 0, bit: 8 }, // W
+];
+
+/** 标线颜色（线性 RGB，渲染端配合 toneMapped=false 输出接近 sRGB 的亮白 / 亮黄） */
+export const MARK_COLORS = {
+  white: [0.95, 0.95, 0.93],
+  yellow: [1.0, 0.80, 0.12],
+};
+
+/** 路面抬升（与 WorldView 的 ROAD_LIFT 保持一致）与标线贴面高度 */
+const ROAD_LIFT = 0.05;
+const MARK_DY = 0.02;
+
+/** 标线布局常量（世界单位；1 模拟格 = CELL = 8 世界单位，半格 = 4） */
+export const MARK = {
+  ZEBRA_NEAR: 0.55, // 斑马线靠近路口边界一侧
+  ZEBRA_FAR: 1.40,  // 斑马线远离路口边界一侧
+  STOP_DIST: 1.72,  // 停止线中心距路口边界
+  ARROW_DIST: 2.95, // 导向箭头中心距路口边界
+  ARROW_LEN: 1.8,   // 导向箭头总长
+  CLIP: 3.70,       // 临近路口时车道线/中心线/边线要在距边界多远收住
+  DASH: 1.35,       // 车道虚线线段长
+  GAP: 1.25,        // 车道虚线间隔
+  W_CLIP_DEFAULT: 0.45, // 端点/尽头处标线内缩
+};
+
+/** 该格的可见车道数（车道覆盖优先，否则取道路类型默认） */
+export function effLanes(city, i, def) {
+  const o = city.roadLanes ? (city.roadLanes[i] | 0) : 0;
+  return o > 0 ? o : (def ? def.lanes || 1 : 1);
+}
+
+/** 某道路格的「路面设计高程」（高架 = 地形 + 高度级 × ELEV.height；地面 = roadDeck；否则地形） */
+export function cellSurfY(city, j) {
+  if (city.roadElev && city.roadElev[j]) return (city.hgt ? (city.hgt[j] || 0) : 0) + (city.roadElev[j] | 0) * ELEV.height;
+  if (city.roadDeck && city.roadDeck[j] > -900) return city.roadDeck[j];
+  return city.hgt ? (city.hgt[j] || 0) : 0;
+}
+
+/**
+ * 分析路网：为每个需要按「整格 / 节点」绘制的道路格生成几何分类信息。
+ *   - kind：END（尽头 1 臂）/ STRAIGHT（对向 2 臂直行）/ NODE（拐角、丁字、十字）/ NONE（不画，如轨道/笔画/隧道）
+ *   - axis：STRAIGHT/END 的走廊轴向（0 = 沿 x，1 = 沿 z）
+ *   - armExists / armLvl / armW：四向是否有路臂、路臂的道路类型与宽度
+ *   - boxW：节点格（NODE）的交叉口中心方块边长 = 各方向路臂（含本格）里最大的道路宽度
+ *   - junction：是否真正的路口（≥3 臂；用于斑马线/停止线/导向箭头）
+ *   - disp：显示等级（交叉口取相连道路里等级最高者，与旧「路口取宽」规则一致）
+ */
+export function analyzeRoadNet(city) {
+  const N = GRID * GRID;
+  const road = city.road;
+  const mask = city.roadMask || new Uint8Array(N);
+  const ML = city.ownedMapList || [];
+  const list = [];
+  const kind = new Uint8Array(N), deg = new Uint8Array(N), axis = new Int8Array(N).fill(-1);
+  const boxW = new Float32Array(N);
+  const w = new Float32Array(N), lvl = new Uint8Array(N), disp = new Uint8Array(N), lanes = new Uint8Array(N);
+  const y0 = new Float32Array(N), elev = new Uint8Array(N), junction = new Uint8Array(N);
+  const armLvl = new Uint8Array(N * 4), armW = new Float32Array(N * 4), armExists = new Uint8Array(N * 4);
+
+  for (let q = 0; q < ML.length; q++) {
+    const i = ML[q];
+    const t = road[i];
+    if (!t || isTrackRoad(t)) continue;
+    if (city.roadStroke && city.roadStroke[i]) continue;
+    if (city.roadTunnel && city.roadTunnel[i] && !(city.roadElev && city.roadElev[i])) continue;
+    const def = ROAD_DEF[t];
+    if (!def) continue;
+    const x = i % GRID, y = (i / GRID) | 0;
+    const m = mask[i] || 0;
+    lvl[i] = t; w[i] = def.width; disp[i] = t; lanes[i] = effLanes(city, i, def);
+    elev[i] = city.roadElev ? (city.roadElev[i] | 0) : 0;
+    y0[i] = cellSurfY(city, i);
+    let cnt = 0;
+    for (let d = 0; d < 4; d++) {
+      const D = DIR[d];
+      if (!(m & D.bit)) continue;
+      const nx = x + D.dx, ny = y + D.dy;
+      if (nx < 0 || ny < 0 || nx >= GRID || ny >= GRID) continue;
+      const ni = ny * GRID + nx;
+      const nt = road[ni];
+      if (!nt || isTrackRoad(nt)) continue;
+      const nd = ROAD_DEF[nt];
+      if (!nd) continue;
+      armExists[i * 4 + d] = 1;
+      cnt++;
+      armLvl[i * 4 + d] = nt;
+      armW[i * 4 + d] = nd.width;
+      if (roadRank(nt) > roadRank(disp[i])) disp[i] = nt;
+    }
+    deg[i] = cnt;
+    if (cnt === 0) continue;
+    if (cnt === 1) kind[i] = KIND.END;
+    else if (cnt === 2 && ((armExists[i * 4] && armExists[i * 4 + 2]) || (armExists[i * 4 + 1] && armExists[i * 4 + 3]))) {
+      kind[i] = KIND.STRAIGHT;
+    } else kind[i] = KIND.NODE;
+    if (kind[i] === KIND.STRAIGHT) axis[i] = armExists[i * 4 + 1] ? 0 : 1;
+    else if (kind[i] === KIND.END) axis[i] = (armExists[i * 4 + 1] || armExists[i * 4 + 3]) ? 0 : 1;
+    if (kind[i] === KIND.NODE) {
+      let bw = def.width;
+      for (let d = 0; d < 4; d++) if (armExists[i * 4 + d] && armW[i * 4 + d] > bw) bw = armW[i * 4 + d];
+      boxW[i] = bw;
+    }
+    if (cnt >= 3) junction[i] = 1;
+    list.push(i);
+  }
+  // 相邻节点（两个路口 / 拐角紧挨）取较大的 boxW，保证两侧宽度一致、过渡连续
+  for (let q = 0; q < list.length; q++) {
+    const i = list[q];
+    if (kind[i] !== KIND.NODE) continue;
+    const x = i % GRID, y = (i / GRID) | 0;
+    let bw = boxW[i];
+    for (let d = 0; d < 4; d++) {
+      const D = DIR[d];
+      const nx = x + D.dx, ny = y + D.dy;
+      if (nx < 0 || ny < 0 || nx >= GRID || ny >= GRID) continue;
+      const ni = ny * GRID + nx;
+      if (kind[ni] === KIND.NODE && boxW[ni] > bw) bw = boxW[ni];
+    }
+    boxW[i] = bw;
+  }
+  return { list, kind, deg, axis, boxW, w, lvl, disp, lanes, y0, elev, junction, armLvl, armW, armExists };
+}
+
+/**
+ * 生成全部路面标线图元：
+ *   - rect: { type:'rect', role, i, x, z, len, wid, along:'x'|'z', y, slope, c:[r,g,b] }
+ *       (x,z) = 中心；len 沿 along 轴；wid 横向宽度；y = 中心处标高；slope = 沿 along 轴每单位高度的变化
+ *   - tri:  { type:'tri', role, i, pts:[[x,z,y] ×3], c }
+ *   role: 'center'（中心线）/ 'lane'（车道分隔虚线）/ 'edge'（车行道边缘线）/
+ *         'stop'（停止线）/ 'zebra'（人行横道）/ 'arrow'（导向箭头）
+ *
+ * 规则：
+ *   1) 中心线：双向路 2 车道 = 单黄实线；4+ 车道 = 双黄实线；单行道不画黄线（车道用白虚线分隔）。
+ *   2) 车道线：白虚线（按世界坐标相位排布，跨格连续、不会在格边界重置）；中心线的位置不再重复画白线。
+ *   3) 边线：白色实线，距路缘内侧 0.30。
+ *   4) 交叉口：路口格内部不画任何车道线/中心线；接入路口的直行格在距路口边界 MARK.CLIP 内收住，
+ *      并依次画 导向箭头 → 停止线 → 人行横道（斑马线）。高速公路/快速路、轨道、步行街不画人行道标线。
+ *   5) 弯道（拐角格）内部同样不画车道线，靠路面圆角与路缘过渡。
+ */
+export function buildRoadMarks(city, net) {
+  const marks = [];
+  const WHITE = MARK_COLORS.white, YELLOW = MARK_COLORS.yellow;
+  const HALF = CELL / 2;
+
+  const cxOf = (i) => ((i % GRID) - GRID / 2 + 0.5) * CELL;
+  const czOf = (i) => (((i / GRID) | 0) - GRID / 2 + 0.5) * CELL;
+
+  for (let q = 0; q < net.list.length; q++) {
+    const i = net.list[q];
+    const k = net.kind[i];
+    if (k !== KIND.STRAIGHT && k !== KIND.END) continue;
+    const t = net.lvl[i], def = ROAD_DEF[t];
+    if (!def || def.pedestrian) continue;
+    const w = net.w[i];
+    const n = net.lanes[i];
+    const a = net.axis[i] === 0 ? 'x' : 'z'; // 走廊轴向
+    const cx = cxOf(i), cz = czOf(i);
+    const cAlong = a === 'x' ? cx : cz;
+    const y0 = net.y0[i] + ROAD_LIFT + MARK_DY;
+    const oneWay = !!(city.roadDir && city.roadDir[i]);
+    const x = i % GRID, y = (i / GRID) | 0;
+
+    /** 该格沿轴 ±1 方向的邻格信息（-1 = 无） */
+    const sideInfo = (dirSign) => {
+      let ni = -1;
+      if (a === 'x') ni = dirSign > 0 ? (x < GRID - 1 ? i + 1 : -1) : (x > 0 ? i - 1 : -1);
+      else ni = dirSign > 0 ? (y < GRID - 1 ? i + GRID : -1) : (y > 0 ? i - GRID : -1);
+      const nk = ni >= 0 ? net.kind[ni] : 0;
+      const isNode = nk === KIND.NODE;
+      const isJunction = isNode && net.junction[ni] === 1;
+      const isRoad = ni >= 0 && city.road[ni] && !isTrackRoad(city.road[ni]);
+      const eB = isRoad ? (net.y0[i] + cellSurfY(city, ni)) / 2 : net.y0[i];
+      const yBound = eB + ROAD_LIFT + MARK_DY;
+      // 该侧「车道线/中心线/边线要铺到多靠近边界」（距边界的收口量）
+      let clip = MARK.W_CLIP_DEFAULT;
+      if (isJunction) clip = MARK.CLIP;
+      else if (isNode) clip = 0.9;
+      else if (!isRoad) clip = MARK.W_CLIP_DEFAULT;
+      else if (nk !== 0 && nk !== KIND.STRAIGHT && nk !== KIND.END) clip = MARK.W_CLIP_DEFAULT;
+      else if (isRoad && !(nk === KIND.STRAIGHT || nk === KIND.END)) clip = MARK.W_CLIP_DEFAULT; // 相邻是笔画/轨道等非风格化格
+      else if (nk === KIND.STRAIGHT && net.axis[ni] !== net.axis[i]) clip = MARK.W_CLIP_DEFAULT; // 垂直方向接过来（非节点）
+      else clip = 0.02; // 同轴直行相邻：铺到格边界（±0.02 微重叠，避免发丝缝）
+      return { ni, nk, isNode, isJunction, isRoad, yBound, clip, dirSign };
+    };
+    const A = sideInfo(-1), B = sideInfo(+1);
+    const reachNeg = HALF - A.clip, reachPos = HALF - B.clip; // 从格心向两侧可铺多远
+
+    // 沿轴任一点（世界坐标）的高度：从格心 y0 向两侧边界线性插值到 yBound
+    const yAt = (p) => {
+      const d = p - cAlong;
+      if (d >= 0) { const t2 = Math.min(1, d / HALF); return y0 + (B.yBound - y0) * t2; }
+      const t2 = Math.min(1, -d / HALF); return y0 + (A.yBound - y0) * t2;
+    };
+    const toW = (p, lat) => (a === 'x' ? [p, cz + lat] : [cx + lat, p]);
+    /** 以格心为基准的弧长范围 [pA, pB] 推一条矩形标线 */
+    const pushSpan = (role, pA, pB, lat, wid, color) => {
+      const lo = Math.min(pA, pB), hi = Math.max(pA, pB);
+      if (hi - lo < 0.04) return;
+      const pMid = (lo + hi) / 2;
+      const [wx, wz] = toW(pMid, lat);
+      const yA = yAt(lo), yB = yAt(hi);
+      marks.push({
+        type: 'rect', role, i, x: wx, z: wz, len: hi - lo, wid,
+        along: a, y: (yA + yB) / 2, slope: (yB - yA) / (hi - lo), c: color,
+      });
+    };
+
+    // ============ 线路类标线（每格只铺一次，跨格无缝） ============
+    if (n >= 2) {
+      const segA = cAlong - reachNeg, segB = cAlong + reachPos;
+      // ---- 中心黄线 ----
+      if (!oneWay) {
+        if (n === 2) pushSpan('center', segA, segB, 0, 0.16, YELLOW);
+        else {
+          pushSpan('center', segA, segB, 0.11, 0.13, YELLOW);
+          pushSpan('center', segA, segB, -0.11, 0.13, YELLOW);
+        }
+      }
+      // ---- 车道分隔白虚线（世界坐标相位：跨格连续） ----
+      const laneW = w / n;
+      const offs = [];
+      for (let kk = 1; kk < n; kk++) {
+        if (!oneWay && n % 2 === 0 && kk === n / 2) continue; // 中心已画黄线
+        offs.push(-w / 2 + kk * laneW);
+      }
+      const per = MARK.DASH + MARK.GAP;
+      for (const off of offs) {
+        const first = Math.ceil(segA / per) * per;
+        for (let st = first; st < segB; st += per) {
+          const e0 = Math.max(segA, st), e1 = Math.min(segB, st + MARK.DASH);
+          if (e1 - e0 < 0.35) continue;
+          pushSpan('lane', e0, e1, off, 0.11, WHITE);
+        }
+      }
+      // ---- 车行道边缘线（白色实线，距路缘内侧 0.30） ----
+      const eo = w / 2 - 0.30;
+      pushSpan('edge', segA, segB, eo, 0.10, WHITE);
+      pushSpan('edge', segA, segB, -eo, 0.10, WHITE);
+    }
+
+    // ============ 路口接入设施：斑马线 / 停止线 / 导向箭头（按侧生成） ============
+    for (const sd of [A, B]) {
+      if (!sd.isJunction || !def.zoning || n < 2) continue;
+      const dirSign = sd.dirSign;
+      const pBound = cAlong + dirSign * HALF;
+      const travel = dirSign; // 朝路口行驶的方向
+      const posAt = (dist) => pBound - travel * dist; // 距路口边界 dist 处的纵向坐标（向本格内）
+      const rectDist = (role, distFar, distNear, lat, wid, color) => {
+        const pa = posAt(distFar), pb = posAt(distNear);
+        const lo = Math.min(pa, pb), hi = Math.max(pa, pb);
+        const pMid = (lo + hi) / 2;
+        const [wx, wz] = toW(pMid, lat);
+        const yA = yAt(lo), yB = yAt(hi);
+        marks.push({
+          type: 'rect', role, i, x: wx, z: wz, len: hi - lo, wid,
+          along: a, y: (yA + yB) / 2, slope: (yB - yA) / Math.max(1e-6, hi - lo), c: color,
+        });
+      };
+      // 斑马线（白色条纹，横跨整条车行道）
+      const latMax = w / 2 - 0.32;
+      const stripe = 0.36, gap = 0.34, step = stripe + gap;
+      const cnt = Math.max(1, Math.floor((2 * latMax + gap) / step));
+      const total = cnt * stripe + (cnt - 1) * gap;
+      for (let kk = 0; kk < cnt; kk++) {
+        const off = -total / 2 + kk * step + stripe / 2;
+        rectDist('zebra', MARK.ZEBRA_FAR, MARK.ZEBRA_NEAR, off, stripe, WHITE);
+      }
+      // 停止线：双向路只占来向（右侧）半幅；单行道占整幅
+      const rightSign = a === 'x' ? travel : -travel;
+      if (oneWay) {
+        rectDist('stop', MARK.STOP_DIST + 0.19, MARK.STOP_DIST - 0.19, 0, Math.max(0.4, w - 0.6), WHITE);
+      } else {
+        const inner = 0.24, outer = w / 2 - 0.30;
+        const sw = Math.max(0.4, outer - inner);
+        rectDist('stop', MARK.STOP_DIST + 0.19, MARK.STOP_DIST - 0.19, rightSign * (inner + sw / 2), sw, WHITE);
+      }
+      // 导向箭头（直行）：来向每条车道一枚
+      const laneW = w / n;
+      const laneOffs = [];
+      if (oneWay) {
+        for (let kk = 0; kk < n; kk++) laneOffs.push(-w / 2 + (kk + 0.5) * laneW);
+      } else {
+        const nHalf = Math.floor(n / 2);
+        for (let kk = 0; kk < nHalf; kk++) laneOffs.push(rightSign * ((kk + 0.5) * laneW));
+      }
+      const tipD = MARK.ARROW_DIST - MARK.ARROW_LEN / 2;
+      const baseD = MARK.ARROW_DIST + MARK.ARROW_LEN / 2;
+      const headLen = 0.72;
+      const headBaseD = tipD + headLen;
+      for (const off of laneOffs) {
+        rectDist('arrow', baseD, headBaseD, off, 0.16, WHITE);
+        const pTip = posAt(tipD), pBase = posAt(headBaseD);
+        const [tx, tz] = toW(pTip, off);
+        const [b1x, b1z] = toW(pBase, off - 0.32);
+        const [b2x, b2z] = toW(pBase, off + 0.32);
+        marks.push({
+          type: 'tri', role: 'arrow', i,
+          pts: [[tx, tz, yAt(pTip)], [b1x, b1z, yAt(pBase)], [b2x, b2z, yAt(pBase)]], c: WHITE,
+        });
+      }
+    }
+  }
+  return marks;
+}
+
+export function marksOfCell(marks, i, role) {
+  return marks.filter((m) => m.i === i && (!role || m.role === role));
+}

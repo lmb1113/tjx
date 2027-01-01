@@ -40,18 +40,14 @@ function roadWorld(city) {
   return w;
 }
 
-/** 每个道路实例的顶面高度：几何已 translate(0,0.5,0) → 顶面 = 实例 y + 纵向缩放 */
+/** 每个路面顶点的世界坐标与高度（合并网格：position 属性；颜色属性为 vertexColors） */
 function roadTops(w) {
-  const rm = w.roadMesh, im = rm.instanceMatrix.array;
+  const g = w.roadMesh.geometry;
+  const pos = g.getAttribute('position');
   const out = [];
-  for (let k = 0; k < rm.count; k++) {
-    const o = k * 16;
-    const ty = im[o + 13];
-    const sy = Math.hypot(im[o + 4], im[o + 5], im[o + 6]);
-    const tx = im[o + 12], tz = im[o + 14];
-    // 几何已 translate(0, 0.5, 0)：本地 y∈[0,1] → 顶面世界高度 = ty + 本地方向 y 分量（含纵坡倾斜）
-    const top = ty + im[o + 5];
-    out.push({ tx, ty, tz, sy, top });
+  for (let k = 0; k < pos.count; k++) {
+    const tx = pos.getX(k), ty = pos.getY(k), tz = pos.getZ(k);
+    out.push({ tx, ty, tz, top: ty });
   }
   return out;
 }
@@ -63,15 +59,14 @@ test('路面顶面贴合设计高程（不再高出整块板厚）：平地道�
   c._rebuildGraph();
   const w = roadWorld(c);
   const tops = roadTops(w);
-  assert.ok(tops.length > 20, '应有路面实例');
+  assert.ok(tops.length > 20, '应有路面顶点');
   for (const t of tops) {
-    const deck = c.roadDeck[I(Math.round(t.tx / 8 + 128 - 0.5), Math.round(t.tz / 8 + 128 - 0.5))];
+    const gx = Math.round(t.tx / 8 + 128 - 0.5), gy = Math.round(t.tz / 8 + 128 - 0.5);
+    if (!c.road[I(gx, gy)]) continue;
+    const deck = c.roadDeck[I(gx, gy)];
     const lift = t.top - deck;
     assert.ok(lift > 0 && lift < ROAD_LIFT_MAX, `路面顶面应只高出设计高程 ${ROAD_LIFT_MAX} 以内（实际 ${lift.toFixed(3)}，def.h=${ROAD_DEF[R_ARTERIAL].h}）`);
   }
-  // 板体中心在地面以下：顶面 - 全厚 < 设计高程
-  const t0 = tops[0];
-  assert.ok(t0.top - t0.sy < 0.4, '板厚应埋入地面以下（底面低于设计高程）');
 });
 
 test('不同等级道路的路面顶面都与设计高程齐平（干道 0.42 / 支路 0.22 的板厚不再外露）', () => {
@@ -131,7 +126,7 @@ test('预设小镇：所有路面顶面都贴在设计高程附近（没有整�
   c._rebuildGraph();
   const w = roadWorld(c);
   const tops = roadTops(w);
-  assert.ok(tops.length > 100, '示例小镇应有大量路面实例');
+  assert.ok(tops.length > 100, '示例小镇应有大量路面顶点');
   let sum = 0, checked = 0, worstExcess = 0;
   for (const t of tops) {
     const gx = Math.round(t.tx / 8 + 128 - 0.5), gy = Math.round(t.tz / 8 + 128 - 0.5);
@@ -142,7 +137,7 @@ test('预设小镇：所有路面顶面都贴在设计高程附近（没有整�
     if (c.roadTunnel && c.roadTunnel[i]) continue;
     checked++;
     const lift = t.top - c.roadDeck[i];
-    // 坡道格：带中点按相邻两格平均、会使顶面相对本格设计高程偏移（接缝连续）→ 允许 = 邻格最大高差的一半
+    // 坡道格：边界高度取相邻两格平均，会使顶面相对本格设计高程偏移（接缝连续）→ 允许 = 邻格最大高差的一半
     let nbMax = 0;
     for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
       const j = I(gx + dx, gy + dy);
@@ -155,7 +150,7 @@ test('预设小镇：所有路面顶面都贴在设计高程附近（没有整�
     worstExcess = Math.max(worstExcess, excess);
     sum += lift;
   }
-  assert.ok(checked > 50, '应检查到大量路面实例');
+  assert.ok(checked > 50, '应检查到大量路面顶点');
   // 坡道格顶面相对本格设计高程必然有 = 邻格高差一半的倾斜量（两端取与邻格边界中点）→ 用 <= 0.02 的余量
   const avg = sum / checked;
   assert.ok(avg < 0.15, `平均抬升应很小（实际 ${avg.toFixed(3)}）`);

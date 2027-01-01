@@ -21,6 +21,9 @@ import { TrafficSystem, sampleLanePath } from '../sim/traffic.js';
 import { isLargeVehicle } from '../sim/vehicleInfo.js';
 import { signalCycleAt, signalPlan, SIG_DIRS, SIG_BIT, phaseName, SIGNAL_LAMPS_PER_GROUP } from '../sim/signals.js';
 import { trafficTimeScale } from '../core/timeScale.js';
+import { MeshBuilder } from './roadmesh.js';
+import { analyzeRoadNet, buildRoadMarks, KIND, cellSurfY } from './roadmarks.js';
+import { buildRoadSurface, ROAD_LIFT as RG_LIFT } from './roadgeom.js';
 
 /**
  * 施工裁剪材质：按每实例的施工高度 aGrow 裁掉高于它的片元（世界高度 = 模型本地 y，因为 y 方向不做缩放）。
@@ -532,28 +535,34 @@ export class WorldView {
   }
 
   _initRoads() {
-    // 每条路臂是一个从格心延伸到格边的薄片（高度按等级），相邻路臂首尾相接 → 连成整条路带
-    const geo = new THREE.BoxGeometry(1, 1, 1);
-    geo.translate(0, 0.5, 0.02); // 顶面略高于地面，底面贴地
-    this.roadMesh = new THREE.InstancedMesh(geo, new THREE.MeshLambertMaterial({ color: 0xffffff }), N * 3);
-    this.roadMesh.count = 0;
+    // 路面：合并顶点色网格（直行带 / 路口方块 + 圆角 / 路臂渐变段 / 尽头半圆 / 路缘带 → 一张几何体）
+    //   —— 相比旧的 InstancedMesh 路带，能无缝画出路口圆角与宽度渐变，整张路网仍是一次 draw call。
+    this.roadMesh = new THREE.Mesh(
+      new THREE.BufferGeometry(),
+      new THREE.MeshLambertMaterial({ vertexColors: true })
+    );
     this.roadMesh.castShadow = false;
     this.roadMesh.receiveShadow = true;
     this.roadMesh.frustumCulled = false;
-    this.roadMesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(N * 3 * 3), 3);
+    this.roadMesh.renderOrder = 1;
     this.scene.add(this.roadMesh);
+    this._roadBuilder = new MeshBuilder(16384);
 
     // 曲线笔画路面：每条笔画生成一条连续的“带状网格”（ribbon），无接缝、无锯齿
     this.strokeGroup = new THREE.Group();
     this.scene.add(this.strokeGroup);
     this._strokeObjs = [];
-    // 道路标线（细虚线）：白模风格里用浅色短条表示，同样按臂生成
-    const dashGeo = new THREE.BoxGeometry(1, 1, 1);
-    dashGeo.translate(0, 0.5, 0.03);
-    this.laneMarkMesh = new THREE.InstancedMesh(dashGeo, new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.55 }), N * 8);
-    this.laneMarkMesh.count = 0;
+    // 道路标线（中心黄线 / 车道白虚线 / 边线 / 斑马线 / 停止线 / 导向箭头）：合并顶点色网格
+    //   MeshBasicMaterial + toneMapped=false：自发光平面，不被 ACES 洗白，白线与黄线都清晰可辨。
+    this.laneMarkMesh = new THREE.Mesh(
+      new THREE.BufferGeometry(),
+      new THREE.MeshBasicMaterial({ vertexColors: true, toneMapped: false, side: THREE.DoubleSide, depthWrite: false })
+    );
     this.laneMarkMesh.frustumCulled = false;
+    this.laneMarkMesh.renderOrder = 2;
     this.scene.add(this.laneMarkMesh);
+    this._markBuilder = new MeshBuilder(8192);
+    this._markObjs = [];
     // 单行道方向箭头（每个单行格 1 枚三角箭头，贴路面；颜色亮黄，俯视清晰）
     const owGeo = new THREE.ConeGeometry(0.62, 1.5, 3);
     owGeo.rotateX(Math.PI / 2); // 圆锥顶点朝 +z（本地前进方向）
@@ -1083,186 +1092,115 @@ export class WorldView {
   }
 
   /**
-   * 道路渲染（整格路带模型）：
-   *   每个道路格渲染成一条沿走廊方向的“整格长”路带 + 一块正方形中心盖片（路口/拐角处）。
-   *   → 路带在格边界处无缝拼接，没有间隔；干道/高速穿支路十字口时按走廊等级保持宽度与颜色不变。
-   *   标线：等级 ≥ 干道的格子在路带中线两侧画短虚线。
+   * 道路渲染：按「直行带 / 路口节点 / 尽头格」三类骨架生成整张路面的合并网格（roadgeom.js 出几何）。
+   *   - 直行带：整格长条带，两端宽度按相邻同类格平均 → 不同等级道路衔接处宽度连续渐变（不再硬台阶）。
+   *   - 路口节点（拐角 / 丁字 / 十字）：圆角交叉口方块（四角四分之一圆弧）+ 各方向路臂渐变段
+   *     （交叉口宽 → 路臂宽，梯形平滑收窄）。
+   *   - 尽头格：半圆端头。
+   *   - 路缘带（路肩）：条带两侧各一条略深细边，贴着路缘。
+   *   - 标线（中心黄线 / 车道白虚线 / 边线 / 斑马线 / 停止线 / 导向箭头）：由 roadmarks.js 生成图元，
+   *     按纵坡贴面合并进 laneMarkMesh（MeshBasicMaterial + toneMapped=false，不被 ACES 洗白）。
+   *   - 高架桥墩 / 引桥坡道、单行道箭头、道路装饰（绿化带 / 铺装边带）仍用独立的实例化网格。
    */
   _rebuildRoads(rebuildMarks = true) {
     const c = this.city;
     this._roadSpans();
     const d = new THREE.Object3D();
-    const colors = this.roadMesh.instanceColor.array;
-    const con = c.congestion;
-    const wide = this._wide, corner = this._corner, hSegId = this._hSegId, vSegId = this._vSegId;
+    const rb = this._roadBuilder || (this._roadBuilder = new MeshBuilder(16384));
+    const mb = this._markBuilder || (this._markBuilder = new MeshBuilder(8192));
+    rb.reset(); mb.reset();
     const trafficView = this._roadMode() === 'traffic';
-    let k = 0, mk = 0;
+    const net = analyzeRoadNet(c);
+    this._roadNet = net;
     const colorOf = (i, lvl) => this._roadColor(i, lvl);
+    const elevOf = (j) => (c.roadElev ? (c.roadElev[j] | 0) : 0);
+    const isTunCell = (i) => !elevOf(i) && c.roadTunnel && c.roadTunnel[i];
+
+    // ---- 1) 路面：直行带 / 路口方块 / 渐变段 / 尽头半圆 / 路缘带（几何由 roadgeom.js 生成）----
+    const prims = buildRoadSurface(c, net, { colorOf, lift: RG_LIFT });
+    const roadPrims = this._roadPrims || (this._roadPrims = []);
+    roadPrims.length = 0;
+    let polyV = 0, polyI = 0;
+    for (let q = 0; q < prims.length; q++) {
+      const p = prims[q];
+      if (p.i >= 0 && isTunCell(p.i)) continue;
+      const pts = p.pts, m = pts.length;
+      if (m < 3) continue;
+      const v0 = rb.v; const c0 = p.c[0], c1 = p.c[1], c2 = p.c[2];
+      for (let k = 0; k < m; k++) rb.vert(pts[k][0], pts[k][1], pts[k][2], c0, c1, c2);
+      // 凸多边形：扇形三角化；绕序由 triFlat 的判定逻辑保证（叉积 y<0 翻转）
+      for (let k = 1; k < m - 1; k++) {
+        const A = pts[0], B = pts[k], C = pts[k + 1];
+        const ny = (B[2] - A[2]) * (C[0] - A[0]) - (B[0] - A[0]) * (C[2] - A[2]);
+        if (ny < 0) rb.tri(v0, v0 + k + 1, v0 + k); else rb.tri(v0, v0 + k, v0 + k + 1);
+      }
+      roadPrims.push({ i: p.i, lvl: p.lvl, curb: !!p.curb, vStart: v0, vc: m, iStart: polyI, ic: (m - 2) * 3 });
+      polyV += m; polyI += (m - 2) * 3;
+    }
+    this._roadPrimVerts = polyV;
+    this._roadPrimIdx = polyI;
+
+    // ---- 2) 高架桥墩 / 引桥坡道 ----
     const ML = c.ownedMapList || [];
     for (let q = 0; q < ML.length; q++) {
-        const i = ML[q];
-        const x = i % GRID, y = (i / GRID) | 0;
-        const t = c.road[i];
-        if (!t || c.roadStroke[i] || isTrackRoad(t)) continue; // 轨道单独渲染（道床+钢轨）
-        const lvl = wide[i] || t;
-        const def = ROAD_DEF[lvl];
-        const px = wx(x), pz = wz(y);
-        const m = c.roadMask[i];
-        const inH = hSegId[i] >= 0, inV = vSegId[i] >= 0;
-        // 有横向路臂/属于水平走廊 → 横带；有纵向路臂/属于垂直走廊 → 竖带（十字口两者都铺，无缺口）
-        // 若相邻格是曲线笔画的格子，则不画整格路带（改由曲线收口圆片对接），避免出现方形补丁
-        const nStrokeE = (m & 2) && c.roadStroke[i + 1];
-        const nStrokeW = (m & 8) && c.roadStroke[i - 1];
-        const nStrokeS = (m & 4) && c.roadStroke[i + GRID];
-        const nStrokeN = (m & 1) && c.roadStroke[i - GRID];
-        const horiz = ((m & 2) || (m & 8) || inH || !(m & 5)) && !(nStrokeE && nStrokeW);
-        const vert = ((m & 1) || (m & 4) || inV) && !(nStrokeS && nStrokeN);
-        if ((nStrokeE || nStrokeW || nStrokeS || nStrokeN)) {
-          // 用路臂朝向笔画延伸，保证对接
-        }
-        const col = colorOf(i, lvl);
-        const elevLv = c.roadElev ? (c.roadElev[i] | 0) : 0; // 高度级别 0..ELEV.levels
-        const onBridge = elevLv > 0;
-        const gy = this.groundY(i);
-        const bridgeH = elevLv * ELEV_H; // 该格桥面离地高度（按级别叠加）
-        // 隧道格：山体保留、路面埋在山下 → 不画地表板（由地形盖住），只在洞口衔接
-        const isTun = !onBridge && c.roadTunnel && c.roadTunnel[i];
-        // 路面高程：地面路用纵断面设计高程 roadDeck（削/填之后），高架用 地形+桥高
-        const deckOfCell = (j) => {
-          if (j < 0 || j >= N) return NaN;
-          if (c.roadElev && c.roadElev[j]) return this.groundY(j) + (c.roadElev[j] | 0) * ELEV_H;
-          if (c.roadDeck && c.roadDeck[j] > -900) return c.roadDeck[j];
-          return this.groundY(j);
-        };
-        const y0 = onBridge ? gy + bridgeH : (c.roadDeck && c.roadDeck[i] > -900 ? c.roadDeck[i] : gy);
-        // 连续纵坡：路带两端的高度 = 与邻格的「边界中点高度」（两侧共用同一值 → 接缝严丝合缝）
-        const yW = (m & 8) ? deckOfCell(i - 1) : NaN, yE = (m & 2) ? deckOfCell(i + 1) : NaN;
-        const yN = (m & 1) ? deckOfCell(i - GRID) : NaN, yS = (m & 4) ? deckOfCell(i + GRID) : NaN;
-        const eL = Number.isFinite(yW) ? (y0 + yW) * 0.5 : y0;
-        const eR = Number.isFinite(yE) ? (y0 + yE) * 0.5 : y0;
-        const eU = Number.isFinite(yN) ? (y0 + yN) * 0.5 : y0;
-        const eD = Number.isFinite(yS) ? (y0 + yS) * 0.5 : y0;
-        const ycH = (eL + eR) * 0.5, ycV = (eU + eD) * 0.5;
-        const tiltX = onBridge ? 0 : Math.atan2(eR - eL, CELL);   // 横向带：绕 Z（+x 端抬高）
-        const tiltZ = onBridge ? 0 : -Math.atan2(eD - eU, CELL);  // 纵向带：绕 X（+z 端抬高）
-        // 高架桥：桥面颜色略深（与地面路区分）；桥墩落在格心
-        const bc = onBridge ? [col[0] * (0.86 - 0.05 * (elevLv - 1)), col[1] * (0.86 - 0.05 * (elevLv - 1)), col[2] * (0.9 - 0.04 * (elevLv - 1))] : col;
-        if (onBridge) {
-          const pm = this.elevPierMesh;
-          const pk = this._pierK || (this._pierK = { v: 0 });
-          // 桥墩：在格中心放一根柱子（宽 0.9，高 = 该格桥面离地高度）
-          d.position.set(px, gy, pz);
-          d.rotation.set(0, 0, 0);
-          d.scale.set(0.9, Math.max(0.4, bridgeH - 0.05), 0.9);
-          d.updateMatrix();
-          if (pk.v < pm.instanceMatrix.count) { pm.setMatrixAt(pk.v++, d.matrix); }
-          // 引桥坡道：若相邻格高度不同（地面或更低/更高一级）→ 在这侧放斜板补高差
-          const adjs2 = [];
-          if (m & 2) adjs2.push([x + 1, y, 1, 0]);
-          if (m & 8) adjs2.push([x - 1, y, -1, 0]);
-          if (m & 1) adjs2.push([x, y - 1, 0, -1]);
-          if (m & 4) adjs2.push([x, y + 1, 0, 1]);
-          const rk = this._rampK || (this._rampK = { v: 0 });
-          const rm = this.elevRampMesh;
-          const rw = ROAD_DEF[lvl].width;
-          for (const [nx, ny, dx, dz] of adjs2) {
-            if (nx < 0 || ny < 0 || nx >= GRID || ny >= GRID) continue;
-            const ni = ny * GRID + nx;
-            if (!c.road[ni]) continue;
-            const nh = (c.roadElev ? (c.roadElev[ni] | 0) : 0) * ELEV_H;
-            const dh = bridgeH - nh; // 邻格相对高度差（正 = 本格更高，需向下过渡）
-            if (Math.abs(dh) < 0.05) continue;
-            if (rk.v >= rm.instanceMatrix.count) continue;
-            const len = Math.hypot(CELL, Math.abs(dh));
-            const slope = Math.atan2(Math.abs(dh), CELL);
-            d.position.set(px + dx * CELL * 0.5, gy + nh + dh * 0.5 - 0.05, pz + dz * CELL * 0.5);
-            if (dx !== 0) d.rotation.set(0, 0, -dx * slope * Math.sign(dh));
-            else d.rotation.set(dz * slope * Math.sign(dh), 0, 0);
-            d.scale.set(dx !== 0 ? len : rw, 0.2, dz !== 0 ? len : rw);
-            d.updateMatrix();
-            rm.setMatrixAt(rk.v++, d.matrix);
-          }
-        }
-        if (isTun) {
-          // 隧道格：路面埋在山体下，地表不铺路面板（由地形/山体盖住，洞口处另行衔接）
-        } else if (horiz) {
-          // 端头对齐：相邻格是曲线笔画或不同等级 → 在本格边界处收口，不让路带“戳进”邻格形成方形补丁
-          const hasL = (m & 8) && (wide[i - 1] || c.road[i - 1]) >= lvl && !c.roadStroke[i - 1];
-          const hasR = (m & 2) && (wide[i + 1] || c.road[i + 1]) >= lvl && !c.roadStroke[i + 1];
-          const lenX = CELL + (hasL ? 0.02 : 0) + (hasR ? 0.02 : 0);
-          const shift = (hasL ? -0.01 : 0) + (hasR ? 0.01 : 0);
-          d.position.set(px + shift, ycH + ROAD_LIFT - def.h, pz);
-          // 横向路带沿 X 方向倾斜 → 绕 Z 轴（两端高度 eL / eR 与邻格无缝对接）
-          d.rotation.set(0, 0, tiltX);
-          d.scale.set(lenX, def.h, def.width);
-          d.updateMatrix();
-          this.roadMesh.setMatrixAt(k, d.matrix);
-          colors[k * 3] = bc[0]; colors[k * 3 + 1] = bc[1]; colors[k * 3 + 2] = bc[2];
-          k++;
-        }
-        if (vert && !isTun) {
-          const hasU = (m & 1) && (wide[i - GRID] || c.road[i - GRID]) >= lvl && !c.roadStroke[i - GRID];
-          const hasD = (m & 4) && (wide[i + GRID] || c.road[i + GRID]) >= lvl && !c.roadStroke[i + GRID];
-          const lenZ = CELL + (hasU ? 0.02 : 0) + (hasD ? 0.02 : 0);
-          const shift = (hasU ? -0.01 : 0) + (hasD ? 0.01 : 0);
-          d.position.set(px, ycV + ROAD_LIFT - def.h, pz + shift);
-          d.rotation.set(tiltZ, 0, 0); // 纵向路带沿 Z 方向倾斜 → 绕 X 轴（两端 eU / eD 对接）
-          d.scale.set(def.width, def.h, lenZ);
-          d.updateMatrix();
-          this.roadMesh.setMatrixAt(k, d.matrix);
-          colors[k * 3] = bc[0]; colors[k * 3 + 1] = bc[1]; colors[k * 3 + 2] = bc[2];
-          k++;
-        }
-        // 恢复旋转（后面的标线/装饰共用 d，需要重置）
-        d.rotation.set(0, 0, 0);
-        // 拐角/路口处：两带交叉已经很密实，不需要额外盖片
-        // 车道线：按道路类型 lanes 数量画车道分隔虚线（2 车道 1 条中线；4 车道 3 条；6 车道 5 条）；
-        // 步行街不画车道线（改为两侧绿篱/铺装边带），小巷只有 1 车道不画
-        const effLanes = c.roadLanes && c.roadLanes[i] ? c.roadLanes[i] : def.lanes;
-        if (rebuildMarks && effLanes >= 2 && !def.pedestrian) {
-          const alongX = horiz && (!vert || inH);
-          const nLines = effLanes - 1;
-          const lw = def.width;
-          for (let li = 0; li < nLines; li++) {
-            if (mk >= this.laneMarkMesh.instanceMatrix.count) break;
-            const off = -lw / 2 + (li + 1) * (lw / effLanes);
-            // 中线（正中间那条）用更长的连续白线，其余用短虚线
-            const isCenter = (effLanes % 2 === 0) && li === nLines / 2 - 1;
-            const lenSeg = isCenter ? 1.6 : 1.1;
-            // 标线贴合纵坡：横向（alongX）随 tiltX 绕 Z；纵向随 tiltZ 绕 X
-            d.position.set(px + (alongX ? off : 0), (alongX ? ycH : ycV) + ROAD_LIFT + 0.004, pz + (alongX ? 0 : off));
-            d.rotation.set(alongX ? 0 : tiltZ, 0, alongX ? tiltX : 0);
-            d.scale.set(alongX ? lenSeg : 0.12, 0.03, alongX ? 0.12 : lenSeg);
-            d.updateMatrix();
-            this.laneMarkMesh.setMatrixAt(mk, d.matrix);
-            mk++;
-          }
-        }
-        // 道路装饰：林荫大道中央绿化带 / 步行街两侧铺装边带
-        if (rebuildMarks && (def.landmark || def.pedestrian)) {
-          const dm = this.roadDecorMesh;
-          const dk = this._decorK || (this._decorK = { v: 0 });
-          const alongX = horiz && (!vert || inH);
-          const lw = def.width;
-          const addStrip = (off, wWide, hgt, rgb) => {
-            if (dk.v >= dm.instanceMatrix.count) return;
-            d.position.set(px + (alongX ? off : 0), (alongX ? ycH : ycV) + ROAD_LIFT + hgt * 0.5, pz + (alongX ? 0 : off));
-            d.rotation.set(alongX ? 0 : tiltZ, 0, alongX ? tiltX : 0);
-            d.scale.set(alongX ? CELL : wWide, hgt, alongX ? wWide : CELL);
-            d.updateMatrix();
-            dm.setMatrixAt(dk.v, d.matrix);
-            const c3 = dm.instanceColor.array;
-            c3[dk.v * 3] = rgb[0]; c3[dk.v * 3 + 1] = rgb[1]; c3[dk.v * 3 + 2] = rgb[2];
-            dk.v++;
-          };
-          if (def.landmark) addStrip(0, Math.min(1.0, lw * 0.18), 0.10, [0.46, 0.62, 0.36]); // 中央绿化带
-          else if (def.pedestrian) {
-            addStrip(lw * 0.34, lw * 0.12, 0.06, [0.80, 0.70, 0.55]); // 两侧铺装边带
-            addStrip(-lw * 0.34, lw * 0.12, 0.06, [0.80, 0.70, 0.55]);
-          }
-        }
+      const i = ML[q];
+      if (!elevOf(i)) continue;
+      const x = i % GRID, y = (i / GRID) | 0;
+      const lvl = net.disp[i] || c.road[i];
+      const def = ROAD_DEF[lvl] || ROAD_DEF[c.road[i]] || ROAD_DEF[1];
+      const px = wx(x), pz = wz(y), gy = this.groundY(i);
+      const bridgeH = elevOf(i) * ELEV_H;
+      const pm = this.elevPierMesh;
+      const pk = this._pierK || (this._pierK = { v: 0 });
+      d.position.set(px, gy, pz);
+      d.rotation.set(0, 0, 0);
+      d.scale.set(0.9, Math.max(0.4, bridgeH - 0.05), 0.9);
+      d.updateMatrix();
+      if (pk.v < pm.instanceMatrix.count) pm.setMatrixAt(pk.v++, d.matrix);
+      const rk = this._rampK || (this._rampK = { v: 0 });
+      const rm = this.elevRampMesh;
+      const rw = def.width;
+      for (const [dx, dz] of [[1, 0], [-1, 0], [0, -1], [0, 1]]) {
+        const nx = x + dx, ny = y + dz;
+        if (nx < 0 || ny < 0 || nx >= GRID || ny >= GRID) continue;
+        const ni = ny * GRID + nx;
+        if (!c.road[ni]) continue;
+        const nh = elevOf(ni) * ELEV_H;
+        const dh = bridgeH - nh;
+        if (Math.abs(dh) < 0.05) continue;
+        if (rk.v >= rm.instanceMatrix.count) continue;
+        const len = Math.hypot(CELL, Math.abs(dh));
+        const slope = Math.atan2(Math.abs(dh), CELL);
+        d.position.set(px + dx * CELL * 0.5, gy + nh + dh * 0.5 - 0.05, pz + dz * CELL * 0.5);
+        if (dx !== 0) d.rotation.set(0, 0, -dx * slope * Math.sign(dh));
+        else d.rotation.set(dz * slope * Math.sign(dh), 0, 0);
+        d.scale.set(dx !== 0 ? len : rw, 0.2, dz !== 0 ? len : rw);
+        d.updateMatrix();
+        rm.setMatrixAt(rk.v++, d.matrix);
+      }
     }
-    // 单行道方向箭头：单独遍历（曲线笔画的格子也在里面），每格沿单行方向放一枚
+
+    // ---- 3) 标线：roadmarks.js 生成图元 → 合并进 laneMarkMesh ----
+    let mk = 0;
+    if (rebuildMarks) {
+      const marks = buildRoadMarks(c, net);
+      this._markObjs = marks;
+    }
+    {
+      const marks = this._markObjs || [];
+      for (let mi = 0; mi < marks.length; mi++) {
+        const m = marks[mi];
+        if (m.type === 'rect') {
+          mb.rectSlab(m.x, m.z, m.len, m.wid, m.along === 'x', m.y, m.slope, m.c[0], m.c[1], m.c[2]);
+          mk++;
+        } else if (m.type === 'tri') {
+          mb.triFlat(m.pts[0], m.pts[1], m.pts[2], m.c[0], m.c[1], m.c[2]);
+          mk++;
+        }
+      }
+    }
+
+    // ---- 4) 单行道方向箭头（沿用实例化网格）----
     if (rebuildMarks && c.roadDir) {
       const om = this.oneWayMesh;
       const okK = this._oneWayK || (this._oneWayK = { v: 0 });
@@ -1272,9 +1210,8 @@ export class WorldView {
         const od = c.roadDir[i];
         if (!od || !c.road[i]) continue;
         const x = i % GRID, y = (i / GRID) | 0;
-        const def = ROAD_DEF[c.road[i]] || ROAD_DEF[1];
         const yaw = od === 1 ? Math.PI : od === 2 ? Math.PI / 2 : od === 4 ? 0 : -Math.PI / 2;
-        const elevLv = c.roadElev ? (c.roadElev[i] | 0) : 0;
+        const elevLv = elevOf(i);
         const y0 = elevLv ? this.groundY(i) + elevLv * ELEV_H : (c.roadDeck && c.roadDeck[i] > -900 ? c.roadDeck[i] : this.groundY(i));
         if (okK.v >= om.instanceMatrix.count) break;
         d.position.set(wx(x), y0 + ROAD_LIFT + 0.12, wz(y));
@@ -1284,18 +1221,60 @@ export class WorldView {
         om.setMatrixAt(okK.v++, d.matrix);
       }
     }
-    this.roadMesh.count = k;
-    this.roadMesh.instanceMatrix.needsUpdate = true;
-    this.roadMesh.instanceColor.needsUpdate = true;
-    { const dk2 = this._decorK || (this._decorK = { v: 0 });
-      this.roadDecorMesh.count = dk2.v;
-      this.roadDecorMesh.instanceMatrix.needsUpdate = true;
-      this.roadDecorMesh.instanceColor.needsUpdate = true;
-      dk2.v = 0; }
-    { const ok2 = this._oneWayK || (this._oneWayK = { v: 0 });
-      this.oneWayMesh.count = ok2.v;
-      this.oneWayMesh.instanceMatrix.needsUpdate = true;
-      ok2.v = 0; }
+
+    // ---- 5) 道路装饰：林荫大道中央绿化带 / 步行街两侧铺装边带 ----
+    if (rebuildMarks) {
+      const dm = this.roadDecorMesh;
+      const dk = this._decorK || (this._decorK = { v: 0 });
+      for (let q = 0; q < net.list.length; q++) {
+        const i = net.list[q];
+        if (isTunCell(i)) continue;
+        const lvl = net.disp[i] || net.lvl[i];
+        const def = ROAD_DEF[lvl];
+        if (!def || (!def.landmark && !def.pedestrian)) continue;
+        const x = i % GRID, y = (i / GRID) | 0;
+        const px = wx(x), pz = wz(y);
+        const w = net.w[i];
+        const yc = cellSurfY(c, i) + ROAD_LIFT;
+        const kind = net.kind[i];
+        let alongX;
+        if (kind === KIND.STRAIGHT || kind === KIND.END) alongX = net.axis[i] === 0;
+        else alongX = (net.armExists[i * 4 + 1] || net.armExists[i * 4 + 3]) === 1;
+        const addStrip = (off, wWide, hgt, rgb) => {
+          if (dk.v >= dm.instanceMatrix.count) return;
+          d.position.set(px + (alongX ? off : 0), yc + hgt * 0.5, pz + (alongX ? 0 : off));
+          d.rotation.set(0, 0, 0);
+          d.scale.set(alongX ? CELL : wWide, hgt, alongX ? wWide : CELL);
+          d.updateMatrix();
+          dm.setMatrixAt(dk.v, d.matrix);
+          const c3 = dm.instanceColor.array;
+          c3[dk.v * 3] = rgb[0]; c3[dk.v * 3 + 1] = rgb[1]; c3[dk.v * 3 + 2] = rgb[2];
+          dk.v++;
+        };
+        if (def.landmark) addStrip(0, Math.min(1.0, w * 0.18), 0.10, [0.46, 0.62, 0.36]);
+        else if (def.pedestrian) {
+          addStrip(w * 0.34, w * 0.12, 0.06, [0.80, 0.70, 0.55]);
+          addStrip(-w * 0.34, w * 0.12, 0.06, [0.80, 0.70, 0.55]);
+        }
+      }
+    }
+
+    // ---- 6) 写回几何体 ----
+    rb.build(this.roadMesh.geometry);
+    mb.build(this.laneMarkMesh.geometry);
+    if (rebuildMarks) {
+      const dm = this.roadDecorMesh;
+      const dk2 = this._decorK || (this._decorK = { v: 0 });
+      dm.count = dk2.v;
+      dm.instanceMatrix.needsUpdate = true;
+      dm.instanceColor.needsUpdate = true;
+      dk2.v = 0;
+      const om = this.oneWayMesh;
+      const ok2 = this._oneWayK || (this._oneWayK = { v: 0 });
+      om.count = ok2.v;
+      om.instanceMatrix.needsUpdate = true;
+      ok2.v = 0;
+    }
     const pk2 = this._pierK || (this._pierK = { v: 0 });
     this.elevPierMesh.count = pk2.v;
     this.elevPierMesh.instanceMatrix.needsUpdate = true;
@@ -1304,11 +1283,8 @@ export class WorldView {
     this.elevRampMesh.count = rk2.v;
     this.elevRampMesh.instanceMatrix.needsUpdate = true;
     rk2.v = 0;
-    if (rebuildMarks) {
-      this.laneMarkMesh.count = mk;
-      this.laneMarkMesh.instanceMatrix.needsUpdate = true;
-    }
     this._roadColorMode = trafficView ? 1 : 0;
+    this._lastMarkCount = mk;
     this._rebuildStrokes(rebuildMarks);
   }
 
@@ -1504,36 +1480,28 @@ export class WorldView {
     }
   }
 
-  /** 仅更新道路颜色（视图切换 / 拥堵变化），不重建矩阵与标线 */
+  /** 仅更新道路颜色（视图切换 / 拥堵变化），不重建几何：直接改合并网格的顶点色 */
   _recolorRoads() {
     const c = this.city;
-    const colors = this.roadMesh.instanceColor.array;
-    const wide = this._wide, hSegId = this._hSegId, vSegId = this._vSegId;
-    let k = 0;
-    const ML = c.ownedMapList || [];
-    for (let q = 0; q < ML.length; q++) {
-      const i = ML[q];
-      const t = c.road[i];
-      if (!t || c.roadStroke[i] || isTrackRoad(t)) continue;
-      if (c.roadTunnel && c.roadTunnel[i] && !(c.roadElev && c.roadElev[i])) continue; // 隧道格不画路面板（与 _rebuildRoads 一致）
-      const lvl = wide[i] || t;
-      const col = this._roadColor(i, lvl);
-      const m = c.roadMask[i];
-      const inH = hSegId[i] >= 0, inV = vSegId[i] >= 0;
-      const nStrokeE = (m & 2) && c.roadStroke[i + 1];
-      const nStrokeW = (m & 8) && c.roadStroke[i - 1];
-      const nStrokeS = (m & 4) && c.roadStroke[i + GRID];
-      const nStrokeN = (m & 1) && c.roadStroke[i - GRID];
-      const horiz = ((m & 2) || (m & 8) || inH || !(m & 5)) && !(nStrokeE && nStrokeW);
-      const vert = ((m & 1) || (m & 4) || inV) && !(nStrokeS && nStrokeN);
-      const cnt = (horiz ? 1 : 0) + (vert ? 1 : 0);
-      for (let q = 0; q < cnt; q++) { colors[k * 3] = col[0]; colors[k * 3 + 1] = col[1]; colors[k * 3 + 2] = col[2]; k++; }
+    const geo = this.roadMesh.geometry;
+    const colAttr = geo && geo.getAttribute && geo.getAttribute('color');
+    const prims = this._roadPrims || [];
+    if (!colAttr || !prims.length) { this._rebuildRoads(true); return; }
+    const carr = colAttr.array;
+    const elevOf = (j) => (c.roadElev ? (c.roadElev[j] | 0) : 0);
+    for (let q = 0; q < prims.length; q++) {
+      const p = prims[q];
+      const col = this._roadColor(p.i, p.lvl);
+      const eLv = elevOf(p.i);
+      const f = (eLv > 0 ? (0.86 - 0.05 * (eLv - 1)) : 1) * (p.curb ? 0.86 : 1);
+      const r = col[0] * f, g = col[1] * f, b = col[2] * (eLv > 0 ? f - 0.02 : 1);
+      const o0 = p.vStart * 3, o1 = Math.min(carr.length, (p.vStart + p.vc) * 3);
+      for (let o = o0; o + 2 < o1; o += 3) { carr[o] = r; carr[o + 1] = g; carr[o + 2] = b; }
     }
-    this.roadMesh.instanceColor.needsUpdate = true;
+    colAttr.needsUpdate = true;
     this._roadColorMode = this._roadMode() === 'traffic' ? 1 : 0;
     if (c.roadStrokes.length) this._rebuildStrokes(false);
   }
-
   /** 只更新曲线笔画颜色（交通视图每 6 帧刷新时重建网格，量小可接受） */
   _recolorStrokes() { this._rebuildStrokes(false); }
 
