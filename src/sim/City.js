@@ -6,12 +6,14 @@ import {
   MAX_LV, LOT_SHAPES, LV_DENSITY, ELEV, roadElevCost, roadUpkeep, SIGNAL, roadRank, isTrackRoad, trackKindOf, GRADE,
   ZSUB, ZGRID, ZN, ZONE_DEPTH, ZONE_COST,
   PARCEL, PARCEL_GRID, PARCEL_COUNT, PARCEL_ZONE, HOME_PARCELS, HOME, LAND,
+  LOAN_PLANS, LOAN_BY_KEY, loanCapacity, loanMonthly, BUDGET_KEYS, BUDGET_NAME, BUDGET_MIN, BUDGET_MAX, BUDGET_DEFAULT, budgetEffect, normalizeBudget,
 } from './constants.js';
 import { MinHeap } from './heap.js';
 import { generateHeight, fillTerrainTypes, heightAt, terrainTypeOf } from './terrain.js';
 import { buildRoadGrade, ungradeRoads, roadDeckAt, isTunnel } from './roadgrade.js';
 import { buildLaneGraph } from './traffic.js';
 import { DAY, normHour } from './daytime.js';
+import { POLICY_LIST, POLICY_BY_KEY, defaultPolicies, normalizePolicies, policyEffects, canTogglePolicy } from './policy.js';
 
 const TAU = TRAFFIC.tau;
 const BPR_K = TRAFFIC.bprK;
@@ -219,10 +221,17 @@ export class City {
     // ---- 预算 / 时间 ----
     this.money = START_MONEY;
     this.tax = { ...DEFAULT_TAX };
+    // 城市政策（全城级开关）：默认全关；开启/关闭见 togglePolicy
+    this.policies = defaultPolicies();
+    this._polFx = policyEffects(null);
+    // 贷款 / 债券：已借款项列表 [{ key, amount, rate, months, left, monthly, paid }]
+    this.loans = [];
+    // 部门预算：各服务部门的拨款倍率（0.5~1.5），影响产能与维护费
+    this.budget = normalizeBudget(null);
     this.day = 0;
     this.clock = DAY.startHour; // 一天内的时刻（0..24 小时）；车流按此分时段生成与退役
     this.milestone = 0;
-    this.finance = { taxR: 0, taxC: 0, taxI: 0, upRoad: 0, upFac: 0, rev: 0, net: 0 };
+    this.finance = { taxR: 0, taxC: 0, taxI: 0, upRoad: 0, upFac: 0, upPol: 0, toll: 0, loan: 0, rev: 0, net: 0 };
     this.demand = { R: 30, C: 20, I: 20 };
     this.desiredC = 6;
     this.desiredI = 4;
@@ -327,7 +336,7 @@ export class City {
 
   _newMonth() {
     return {
-      taxR: 0, taxC: 0, taxI: 0, upkeepRoad: 0, upkeepFac: 0, inflow: 0, outflow: 0,
+      taxR: 0, taxC: 0, taxI: 0, upkeepRoad: 0, upkeepFac: 0, upPol: 0, toll: 0, inflow: 0, outflow: 0,
       trips: 0, tripTime: 0, extTrips: 0, unempSum: 0, happySum: 0, days: 0, maxVT: 0, jamDays: 0,
       goods: 0,
     };
@@ -1720,8 +1729,9 @@ export class City {
     rates.metro = Math.min(0.55, metroShare / Math.max(1, popSum) * 0.8) * (hasMetroNet ? 1 : 0);
     rates.rail = Math.min(0.45, railShare / Math.max(1, popSum) * 0.7) * (hasRailNet ? 1 : 0);
     rates.air = Math.min(0.3, airShare / Math.max(1, popSum) * 0.6);
-    // 总分担率（不会超过 0.7，保证小汽车仍是主体）
-    const total = Math.min(0.7, rates.bus + rates.metro + rates.rail + rates.air);
+    // 总分担率（不会超过 0.7，保证小汽车仍是主体）；政策「绿色出行」放大分担率
+    const pfx = this._polFx || this._syncPolicies();
+    const total = Math.min(0.7, (rates.bus + rates.metro + rates.rail + rates.air) * (pfx.transitShare || 1));
     tr.transitShare = total;
     tr.busRiders = Math.round(popSum * 0.55 * rates.bus);
     tr.metroRiders = Math.round(popSum * 0.55 * rates.metro);
@@ -1786,8 +1796,8 @@ export class City {
     tr.airTrips = airCount > 0 ? Math.round(airCount * 12 + this.tot.pop * 0.01 * Math.min(1, tr.airCover)) : 0;
     tr.shipTrips = seaCount > 0 ? Math.round(seaCount * 8 + this.tot.jobsI * 0.05) : 0;
 
-    // 航空/港口带来的外部岗位与货物外运加成
-    const hubJob = Math.min(0.25, tr.airCover * 0.18 + tr.seaCover * 0.1);
+    // 航空/港口带来的外部岗位与货物外运加成；政策「旅游推广」放大枢纽岗位
+    const hubJob = Math.min(0.25, (tr.airCover * 0.18 + tr.seaCover * 0.1) * (pfx.hubBonus || 1));
     this.tot.hubBonus = { jobs: hubJob, goods: Math.min(0.3, tr.seaCover * 0.22 + (seaCount > 0 ? 0.05 : 0)) };
 
     // 水上航线（货轮/轮船）：沿河道连通分量，在港口之间选择航路
@@ -1880,6 +1890,159 @@ export class City {
   setTax(zone, pct) {
     const v = clamp(Math.round(pct), 3, 20);
     if (zone === 'R' || zone === 'C' || zone === 'I') this.tax[zone] = v;
+  }
+
+  // =====================================================================
+  // 城市政策（参考《城市：天际线》的 Policies）
+  //   全城级开关：开启按定义扣开启费 + 每日维护；关闭免费。
+  //   政策只改「系数」，关掉即完全回退 → 存档只需存 policies 布尔表。
+  // =====================================================================
+  /** 刷新政策系数缓存（togglePolicy / 读档后调用；也很轻，可在 tick 开头幂等调用） */
+  _syncPolicies() {
+    this._polFx = policyEffects(this.policies);
+    return this._polFx;
+  }
+
+  /**
+   * 切换某条政策。
+   * 返回 { ok, key, on, cost, reason? }：成功时已扣费（开启）并刷新系数缓存；
+   * 失败时不改状态、不扣费，reason 给出原因（资金不足/未知政策/重复切换）。
+   */
+  togglePolicy(key, on, free = false) {
+    const next = on === undefined ? !(this.policies && this.policies[key]) : !!on;
+    const chk = canTogglePolicy(this, key, next);
+    if (!chk.ok) {
+      // 重复切换视为幂等（不是错误，也不算成功）
+      if (chk.reason === '已经开启' || chk.reason === '本来就未开启') {
+        return { ok: false, key, on: !!(this.policies && this.policies[key]), reason: chk.reason, noop: true };
+      }
+      return { ok: false, key, on: !!(this.policies && this.policies[key]), reason: chk.reason };
+    }
+    const def = POLICY_BY_KEY[key];
+    const cost = next && !free && !this.freeMode ? def.cost : 0;
+    this.policies[key] = next;
+    if (cost > 0) this.money -= cost;
+    this._syncPolicies();
+    this.dirty.coverage = true; // 政策的覆盖/污染系数变化 → 下一 tick 重算
+    this._emitEvent({
+      type: 'policy', title: `政策 · ${def.name} ${next ? '已开启' : '已关闭'}`,
+      text: next ? `${def.desc}（开启费 $${def.cost.toLocaleString('en-US')}，维护 $${def.upkeep}/天）` : '已停止执行，相关效果立即回退',
+    });
+    return { ok: true, key, on: next, cost };
+  }
+
+  /** 当前生效的政策列表（面板/摘要用） */
+  activePolicies() {
+    return POLICY_LIST.filter((p) => this.policies && this.policies[p.key]);
+  }
+
+  /** 已开启政策每日维护费合计 */
+  policyUpkeep() {
+    let s = 0;
+    for (const p of POLICY_LIST) if (this.policies && this.policies[p.key]) s += p.upkeep;
+    return s;
+  }
+
+  /**
+   * 设置某服务部门的预算倍率（0.5 ~ 1.5，夹取）。
+   * 拨款越高：该部门设施产能/覆盖按 budgetEffect 放大，但维护费同比增加；月底/每天结算即时生效。
+   * 返回 { ok, key, prev, mul, effect }。
+   */
+  setBudget(key, mul) {
+    if (!BUDGET_KEYS.includes(key)) return { ok: false, reason: '未知部门' };
+    const prev = this.budget[key];
+    const v = Math.max(BUDGET_MIN, Math.min(BUDGET_MAX, Math.round((Number.isFinite(mul) ? mul : 1) * 100) / 100));
+    this.budget[key] = v;
+    this.dirty.coverage = true;
+    return { ok: true, key, prev, mul: v, effect: budgetEffect(v) };
+  }
+
+  /** 全部部门预算倍率的合计维护相对系数（面板展示用：等于 1 表示默认拨款） */
+  budgetSummary() {
+    const b = this.budget || normalizeBudget(null);
+    return BUDGET_KEYS.map((k) => ({ key: k, name: BUDGET_NAME[k], mul: b[k], effect: budgetEffect(b[k]) }));
+  }
+
+  // =====================================================================
+  // 贷款 / 债券（参考《城市：天际线》的 Loans）
+  //   借款立即到账；每天按「等额月供 ÷ 30」从预算里扣，30 天为一期、扣完 months 期为止。
+  //   债务上限 = loanCapacity(milestone)（随里程碑解锁更多额度）。
+  // =====================================================================
+  /** 当前债务余额（未还本金） */
+  loanDebt() {
+    let s = 0;
+    if (this.loans) for (const l of this.loans) s += Math.max(0, l.amount - (l.paid || 0));
+    return s;
+  }
+
+  /** 每日需还的贷款额（等额月供 ÷ 30 天，按在贷笔数累加） */
+  loanDaily() {
+    let s = 0;
+    if (this.loans) for (const l of this.loans) if (l.left > 0) s += l.monthly / 30;
+    return s;
+  }
+
+  /** 剩余可借额度（上限 − 当前在贷本金） */
+  loanAvailable() {
+    const cap = loanCapacity(this.milestone);
+    const used = (this.loans || []).reduce((s, l) => s + (l.amount - l.paid), 0);
+    return Math.max(0, cap - used);
+  }
+
+  /**
+   * 借一笔贷款。planKey 见 LOAN_PLANS。
+   * 返回 { ok, amount, monthly, reason? }：成功时立刻加钱；失败不改状态。
+   */
+  takeLoan(planKey) {
+    const plan = LOAN_BY_KEY[planKey];
+    if (!plan) return { ok: false, reason: '未知的贷款方案' };
+    if (this.milestone < (plan.minMilestone | 0)) {
+      const need = MILESTONES[plan.minMilestone | 0];
+      return { ok: false, reason: `需要里程碑「${need ? need.name : plan.minMilestone}」（人口 ${need ? need.pop : 0}）才能解锁` };
+    }
+    const avail = this.loanAvailable();
+    if (plan.amount > avail) {
+      return { ok: false, reason: `可用额度不足（还差 $${Math.ceil(plan.amount - avail).toLocaleString('en-US')}，债务上限 $${loanCapacity(this.milestone).toLocaleString('en-US')}）` };
+    }
+    const monthly = loanMonthly(plan.amount, plan.rate, plan.months);
+    this.loans.push({ key: plan.key, amount: plan.amount, rate: plan.rate, months: plan.months, left: plan.months, monthly, paid: 0 });
+    this.money += plan.amount;
+    this._emitEvent({ type: 'loan', title: `已借款：${plan.name}`, text: `到账 $${plan.amount.toLocaleString('en-US')} · 年息 ${(plan.rate * 100).toFixed(1)}% · 分 ${plan.months} 个月偿还（月供 $${Math.round(monthly).toLocaleString('en-US')}）` });
+    return { ok: true, amount: plan.amount, monthly, plan };
+  }
+
+  /** 提前一次性还清全部贷款（按剩余本金，不 Calvin 加利息） */
+  repayAllLoans() {
+    if (!this.loans || !this.loans.length) return { ok: false, reason: '没有未还的贷款' };
+    let owe = 0;
+    for (const l of this.loans) owe += Math.max(0, l.amount - l.paid);
+    if (!this.freeMode && this.money < owe) return { ok: false, reason: `资金不足（需 $${Math.ceil(owe).toLocaleString('en-US')}）`, owe };
+    if (!this.freeMode) this.money -= owe;
+    this.loans.length = 0;
+    this._emitEvent({ type: 'loan', title: '已还清全部贷款', text: `共偿还 $${Math.ceil(owe).toLocaleString('en-US')}，不再有每日还款` });
+    return { ok: true, owe };
+  }
+
+  /**
+   * 每日还款分摊：只推进还款计划（每满 30 天算一期、left--），不直接改 money ——
+   * 还款金额通过 finance.loan 计入 _budget 的净结余（money 由 _budget 统一增减，避免重复扣）。
+   * 返回当天应还金额。
+   */
+  _repayLoans(dt) {
+    let pay = 0;
+    if (!this.loans || !this.loans.length) return 0;
+    for (const l of this.loans) {
+      if (l.left <= 0) continue;
+      pay += (l.monthly / 30) * dt;
+      l._acc = (l._acc || 0) + dt;
+      if (l._acc >= 30) {
+        l._acc -= 30;
+        l.left = Math.max(0, l.left - 1);
+        l.paid = Math.min(l.amount, l.paid + l.amount / l.months);
+      }
+    }
+    for (let k = this.loans.length - 1; k >= 0; k--) if (this.loans[k].left <= 0) this.loans.splice(k, 1);
+    return pay;
   }
 
   // =====================================================================
@@ -3017,8 +3180,12 @@ export class City {
     const access = this.access;
     const noise = this.noise;
     const zone = this.zone;
+    // 政策：免费医疗（医疗覆盖 +15%） / 教育普及（教育覆盖 +20%） / 旅游推广（地价 +4）
+    const pfx = this._polFx || this._syncPolicies();
+    // 部门预算：消防（覆盖类）按拨款倍率折算；其余容量类已在 _computeUtilityEff 里进 eff
+    const budFx = this.budget ? (this.budget.fire || 1) : 1;
     const ePower = util.power.eff, eWater = util.water.eff, eTrash = util.trash.eff, eHealth = util.health.eff,
-      ePolice = util.police.eff, eFire = util.fire.eff, eSchool = util.school.eff;
+      ePolice = util.police.eff, eFire = util.fire.eff * budgetEffect(budFx), eSchool = util.school.eff;
     const cP = cov.park;
     const cClean0 = cov.clean, cLeisure0 = cov.leisure, cEdu0 = cov.edu;
     const ML = this.ownedMapList;
@@ -3045,10 +3212,10 @@ export class City {
       const cPower = cov.power[i] * ePower;
       const cWater = cov.water[i] * eWater;
       const cTrash = this._covAt(cov.trash, i) * eTrash;
-      const cHealth = this._covAt(cov.health, i) * eHealth;
+      const cHealth = this._covAt(cov.health, i) * eHealth * pfx.healthEff;
       const cPolice = this._covAt(cov.police, i) * ePolice;
       const cFire = this._covAt(cov.fire, i) * eFire;
-      const cSchool = this._covAt(cov.school, i) * eSchool;
+      const cSchool = this._covAt(cov.school, i) * eSchool * pfx.eduEff;
       const cPark = this._covAt(cP, i);
       const z = this.zoneAtMap(i);
       let s;
@@ -3073,6 +3240,8 @@ export class City {
       }
       if (z === Z_R && noise[i] > 0.3) v -= 20 * (noise[i] - 0.3);
       if (z === Z_C) v += 6 * access[i];
+      // 旅游推广：全城地价加成
+      if (pfx.landBonus) v += pfx.landBonus;
       lv[i] = Math.min(100, Math.max(1, v));
     }
     // 高教增强：高教覆盖的“总量”决定岗位效率加成（有 1 所大学覆盖片区时就有明显效果）
@@ -3382,14 +3551,15 @@ export class City {
       if (this.signal[sRep] === 1 && con[i] > SIGNAL.capC) con[i] = SIGNAL.capC;
       if (con[i] > 1.6) con[i] = 1.6;
     }
-    // 道路格的行程时间系数（1 = 畅通）
+    // 道路格的行程时间系数（1 = 畅通）；政策「绿色出行 / 道路收费」调整通勤倍数
     const tt = this.travelTime;
     tt.fill(0);
+    const polCommute = this._polFx ? this._polFx.commute : 1;
     for (let k = 0; k < MLc.length; k++) {
       const i = MLc[k];
       if (!this.road[i]) continue;
       const c = con[i];
-      tt[i] = 1 + Math.pow(c, 2.6) * 7;
+      tt[i] = (1 + Math.pow(c, 2.6) * 7) * polCommute;
     }
     let avgT = 0, avgN = 0;
     for (let k = 0; k < MLc.length; k++) {
@@ -3496,6 +3666,7 @@ export class City {
   tickDay(dt = 1) {
     if (this.dirty.graph) this._rebuildGraph();
     if (this.dirty.coverage) this._rebuildCoverage();
+    this._syncPolicies(); // 政策系数（全城开关；幂等且极轻，避免外部直接改 policies 后不同步）
 
     this._syncPop();
     this._computeJobs();
@@ -3513,6 +3684,7 @@ export class City {
     // 人口/岗位容量变化后重新匹配一次就业：让 transit/commuters 与当天最终 workers 保持一致，
     // 这样存档后再读档（loadJSON 末尾会按同样公式重算）不会与连续模拟产生漂移。
     this._matchLabor();
+    this._repayLoans(dt); // 贷款还款计划推进（金额通过 finance.loan 计入 _budget 的净结余）
     this._budget(dt);
     this._stats(dt);
     this.day += dt;
@@ -3556,7 +3728,7 @@ export class City {
         pop += d;
         const edu = this._covAt(covSchool, mi) * eSchool;
         const higher = this._covAt(this.cov.edu, mi);
-        const share = 0.4 + 0.12 * edu + 0.06 * higher + 0.04 * Math.min(1, this.happiness / 100);
+        const share = 0.4 + 0.12 * edu + 0.06 * higher + 0.04 * Math.min(1, this.happiness / 100) + ((this._polFx && this._polFx.laborShare) || 0);
         this.workers[i] = d * share;
         workers += this.workers[i];
       } else if (z === Z_C) {
@@ -3674,6 +3846,9 @@ export class City {
   _computeDemand() {
     const t = this.tot;
     const happy = this.happiness;
+    // 政策附加需求（夜经济 / 大企业优惠 / 禁烟令 等）
+    const pfx = this._polFx || this._syncPolicies();
+    const pR = pfx.demandR, pC = pfx.demandC, pI = pfx.demandI;
     // 城市起步阶段（人口 < 150）：外部市场驱动的起步需求，让玩家先把小镇建起来
     //   住宅需求看「外部岗位吸收率 + 本地岗位」，产业需求按人口消费/供给缺口
     const starter = clamp(1 - (t.pop - 30) / 140, 0, 1); // 30 人时 1，170 人时 0
@@ -3694,6 +3869,7 @@ export class City {
     r += starter * 14;
     r -= 52 * (1 - starter) * clamp((t.vacancy - 0.24) / 0.5, 0, 1);
     r -= (this.tax.R - 9) * 2.4;
+    r += pR;
     this.demand.R = clamp(r, -100, 100);
 
     // ---- 商业需求：居民消费（人口 × 0.17 个岗位）与已建商业容量 ----
@@ -3701,6 +3877,8 @@ export class City {
     let c = 58 * (cNeed - t.cCapacity) / Math.max(cNeed * 0.4, 7);
     c -= 50 * clamp(t.unempRate - 0.05, 0, 1);
     c -= (this.tax.C - 9) * 2.4;
+    c += pC;
+    c += pR * 0.25; // 住宅政策（目前无）+ 保守留位
     this.demand.C = clamp(c, -100, 100);
 
     // ---- 工业需求：产业岗位目标（人口 × 0.24 + 商业带动）与已建工业容量 ----
@@ -3709,6 +3887,7 @@ export class City {
     if (t.goodsRatio < 1) i += (1 - t.goodsRatio) * 22;
     else i -= Math.min(12, (t.goodsRatio - 1) * 16);
     i -= (this.tax.I - 9) * 2.4;
+    i += pI;
     this.demand.I = clamp(i, -100, 100);
 
     this.tot.jobSignal = W >= 2 ? clamp((offered - W) / Math.max(W * 0.4, 20), -1.2, 1.2) : 0;
@@ -3729,15 +3908,20 @@ export class City {
       const d = FAC_DEF[f.type];
       if (d.cov in sup) sup[d.cov] += facStat(d, facLvOf(f)).capacity;
     }
+    // 部门预算：拨款倍率 → 产能倍率（0.5→0.62、1→1、1.5→1.42）
+    const bud = this.budget || normalizeBudget(null);
+    for (const k of Object.keys(sup)) sup[k] *= budgetEffect(bud[k]);
     const setEff = (k, s, dem) => {
       const u = this.util[k];
       u.sup = s; u.dem = dem;
       // 有需求没设施 → 0；有需求有设施 → 容量比（<1 时限电/限水）
       u.eff = dem <= 0.001 ? 1 : s <= 0 ? 0 : Math.min(1, s / dem);
     };
+    // 政策：节约用电（−10% 电力需求） / 垃圾分类回收（−20% 垃圾产生量）
+    const pfx = this._polFx || this._syncPolicies();
     setEff('water', sup.water, pop * 1.0 + jobs * 0.7);
-    setEff('power', sup.power, pop * 0.35 + jobs * 0.45);
-    setEff('trash', sup.trash, pop * 0.5 + jobs * 0.55);
+    setEff('power', sup.power, (pop * 0.35 + jobs * 0.45) * pfx.powerDem);
+    setEff('trash', sup.trash, (pop * 0.5 + jobs * 0.55) * pfx.trashGen);
     setEff('school', sup.school, pop * 0.55 + jobs * 0.12);
     setEff('health', sup.health, pop * 0.75 + jobs * 0.08);
     setEff('police', sup.police, pop * 0.5 + jobs * 0.12);
@@ -3841,6 +4025,9 @@ export class City {
       parts.leisure = clamp(parts.leisure + 0.25 * (this.parkBoost || 0), 0, 1);
       this.happiness = clamp(100 * (0.29 * parts.service + 0.18 * parts.traffic + 0.14 * parts.rent + 0.13 * parts.env + 0.14 * parts.jobs + 0.12 * parts.leisure), 0, 100);
     }
+    // 政策直接幸福度增减（免费医疗 +3 / 禁烟令 +2 / 夜间经济 0 / 节约用电 −1）
+    const pfx = this._polFx || this._syncPolicies();
+    if (pfx.happy) this.happiness = clamp(this.happiness + pfx.happy, 0, 100);
     this.happinessParts = parts;
   }
 
@@ -4005,25 +4192,42 @@ export class City {
   _budget(dt) {
     const t = this.tot;
     const m = this.month;
+    const pfx = this._polFx || this._syncPolicies();
+    // 政策：大企业优惠（工商业税收 −6%）、垃圾分类回收（税基 +2%）
     const taxR = t.pop * TAX_BASE.R * this.tax.R / 100;
-    const taxC = t.jobsC * TAX_BASE.C * this.tax.C / 100;
-    const taxI = t.jobsI * TAX_BASE.I * this.tax.I / 100;
+    const taxC = t.jobsC * TAX_BASE.C * this.tax.C / 100 * pfx.taxMulC;
+    const taxI = t.jobsI * TAX_BASE.I * this.tax.I / 100 * pfx.taxMulI;
     let upRoad = 0;
-    { const L = this.ownedMapList; for (let k = 0; k < L.length; k++) { const i = L[k]; if (this.road[i]) { upRoad += roadUpkeep(this.road[i], this.roadElev[i] | 0); if (this.roadTunnel[i]) upRoad += GRADE.tunnelUpkeep; } } }
+    let tollCells = 0;
+    { const L = this.ownedMapList; for (let k = 0; k < L.length; k++) { const i = L[k]; if (this.road[i]) { upRoad += roadUpkeep(this.road[i], this.roadElev[i] | 0); if (this.roadTunnel[i]) upRoad += GRADE.tunnelUpkeep; const rk2 = roadRank(this.road[i]); if (rk2 >= 7) tollCells++; } } }
     let upFac = 0;
     { const L = this.ownedMapList; for (let k = 0; k < L.length; k++) { const i = L[k]; if (this.signal[i] === 1) upFac += SIGNAL.upkeep; } }
-    for (const f of this.facilities) upFac += facStat(FAC_DEF[f.type], facLvOf(f)).upkeep;
+    // 部门预算：拨款倍率同时缩放该部门的设施维护费（省预算 = 少花钱但服务打折）
+    const bud2 = this.budget || normalizeBudget(null);
+    for (const f of this.facilities) {
+      const d = FAC_DEF[f.type];
+      const bm = BUDGET_KEYS.includes(d.cov) ? (bud2[d.cov] || 1) : 1;
+      upFac += facStat(d, facLvOf(f)).upkeep * bm;
+    }
     for (const l of this.lines) upFac += (TRANSIT.lineTypes[l.type] ? TRANSIT.lineTypes[l.type].upkeep : 1) * l.len;
     // 站点线路（公交环线/地铁线/铁路线）：按线路长度计维护费
     for (const r of this.routes) { const ld = TRANSIT.lineTypes[r.type]; if (ld) upFac += ld.upkeep * r.len; }
     for (const t of this.tracks) upFac += TRANSIT[t.type].upkeep * t.len; // 旧版独立轨道（仅旧存档迁移前存在）
-    const rev = taxR + taxC + taxI;
+    // 政策：道路收费（高速/快速路每格每天小额收入）、政策维护费（记入 upFac）
+    const tollRev = pfx.tollPerCell ? tollCells * pfx.tollPerCell : 0;
+    const upPol = pfx.upkeep || 0;
+    // 贷款还款：每日等额月供 ÷ 30，计入支出（不修改 money，由 _repayLoans 统一扣除）
+    const loanDaily = this.loans && this.loans.length ? this.loanDaily() : 0;
+    const rev = taxR + taxC + taxI + tollRev;
+    const totUpFac = upFac + upPol;
     this.finance.taxR = taxR; this.finance.taxC = taxC; this.finance.taxI = taxI;
-    this.finance.upRoad = upRoad; this.finance.upFac = upFac;
-    this.finance.rev = rev; this.finance.net = rev - upRoad - upFac;
+    this.finance.upRoad = upRoad; this.finance.upFac = totUpFac;
+    this.finance.upPol = upPol; this.finance.toll = tollRev;
+    this.finance.loan = loanDaily;
+    this.finance.rev = rev; this.finance.net = rev - upRoad - totUpFac - loanDaily;
     this.money += this.finance.net * dt;
     m.taxR += taxR * dt; m.taxC += taxC * dt; m.taxI += taxI * dt;
-    m.upkeepRoad += upRoad * dt; m.upkeepFac += upFac * dt;
+    m.upkeepRoad += upRoad * dt; m.upkeepFac += totUpFac * dt;
   }
 
   _stats(dt) {
@@ -4105,7 +4309,7 @@ export class City {
       depth: cutZ(this.lotDepth), style: cutZ(this.bldStyle),
       lx0: cutZ(this.lotX0), ly0: cutZ(this.lotY0),
       jobsC: cutZF(this.jobsC), jobsI: cutZF(this.jobsI), reach: cutZF(this.reachCap), transit: cutZF(this.transit),
-      money: this.money, tax: this.tax, day: this.day, clock: this.clock, milestone: this.milestone, history: this.history,
+      money: this.money, tax: this.tax, policies: { ...this.policies }, loans: this.loans.map((l) => ({ key: l.key, amount: l.amount, rate: l.rate, months: l.months, left: l.left, monthly: l.monthly, paid: l.paid, acc: l._acc || 0 })), budget: { ...this.budget }, day: this.day, clock: this.clock, milestone: this.milestone, history: this.history,
       rngState: this.rng.s,
       happiness: this.happiness,
       demandR: this.demand.R, demandC: this.demand.C, demandI: this.demand.I,
@@ -4248,6 +4452,10 @@ export class City {
     }
     this.money = s.money;
     this.tax = { ...s.tax };
+    this.policies = normalizePolicies(s.policies);
+    this._syncPolicies();
+    this.loans = (s.loans || []).map((l) => ({ key: l.key, amount: l.amount, rate: l.rate, months: l.months, left: l.left, monthly: l.monthly, paid: l.paid || 0, _acc: l.acc || 0 }));
+    this.budget = normalizeBudget(s.budget);
     this.day = s.day || 0;
     this.clock = (typeof s.clock === 'number' && isFinite(s.clock)) ? normHour(s.clock) : DAY.startHour;
     this.milestone = s.milestone || 0;

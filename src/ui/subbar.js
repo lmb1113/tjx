@@ -1,6 +1,7 @@
 // 底部「细类」面板：按当前大类（道路 / 分区 / 设施 / 公共交通）生成按钮 HTML
 // 纯函数（不依赖 DOM），便于测试与在 UIManager 里复用。
 import { FAC_DEF, FAC_GROUPS, ZONE_DEF, Z_R, Z_C, Z_I, ROAD_DEF, ROAD_ORDER, ZGRID, ZCELL, ZONE_DEPTH, PARCEL, PARCEL_COUNT, LAND, COV_UNIT, FAC_MAX_LV } from '../sim/constants.js';
+import { POLICY_LIST } from '../sim/policy.js';
 import { iconSvg, TRANSIT_ICON } from './icons.js';
 
 function fmt(n) { return Math.round(n).toLocaleString('en-US'); }
@@ -229,6 +230,28 @@ export function landSubHtml(app) {
     <div class="sub-row sub-only" id="landInfo"></div>`;
 }
 
+/** 城市政策大类：全城级开关（开启扣开启费 + 每日维护；关闭免费且效果完全回退） */
+export function policySubHtml(app) {
+  const pol = app.policies || {};
+  const city = app.city || {};
+  const cur = city.policies || {};
+  const card = (p) => {
+    const on = !!cur[p.key];
+    const afford = city.freeMode || (city.money || 0) >= p.cost;
+    return `<button class="sub-btn pol${on ? ' on' : ''}" data-policy="${p.key}" title="${esc(p.desc + '\n开启：$' + p.cost + '，维护 $' + p.upkeep + '/天\n' + (p.tip || ''))}">`
+      + `<span class="pi" style="background:${p.color}">${esc(p.icon)}</span>`
+      + `<span class="pn">${esc(p.name)}</span>`
+      + `<span class="pc">${on ? '开' : '$' + p.cost}</span>`
+      + `</button>`;
+  };
+  const groups = [...new Set(POLICY_LIST.map((p) => p.group))];
+  const rows = groups.map((g) => `<div class="sub-row"><span class="sub-label">${esc(g)}</span>${POLICY_LIST.filter((p) => p.group === g).map(card).join('')}</div>`).join('');
+  const nOn = POLICY_LIST.filter((p) => cur[p.key]).length;
+  const up = POLICY_LIST.reduce((s, p) => s + (cur[p.key] ? p.upkeep : 0), 0);
+  return rows
+    + `<div class="sub-row sub-note"><span class="sub-tip">城市政策按全城生效：开启扣开启费（资金不足时不可开启），每天计入维护费；关闭免费且效果立刻回退。当前已开启 ${nOn} 条 · 维护 $${up}/天</span></div>`;
+}
+
 /** 地形编辑大类：抬高/降低/整平 + 笔刷半径 + 强度 */
 export function terrainSubHtml(app) {
   const bold = app.tool === 'terrain';
@@ -263,6 +286,7 @@ export function subHtmlFor(cat, app, tab = 'road') {
   if (cat === 'transit') return transitSubHtml(app);
   if (cat === 'land') return landSubHtml(app);
   if (cat === 'terrain') return terrainSubHtml(app);
+  if (cat === 'policy') return policySubHtml(app);
   return '';
 }
 
@@ -274,6 +298,7 @@ export function catOf(tool) {
   if (tool === 'transit' || tool === 'route') return 'transit';
   if (tool === 'land') return 'land';
   if (tool === 'terrain') return 'terrain';
+  if (tool === 'policy') return 'policy';
   if (tool === 'demolish') return 'demolish';
   return 'inspect';
 }

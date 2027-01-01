@@ -16,6 +16,8 @@ import { iconSvg, CAT_ICON, VIEW_ICON, TRANSIT_ICON, MENU_ICON } from './icons.j
 import { utilText } from '../sim/units.js';
 import { vehicleInfoModel } from '../sim/vehicleInfo.js';
 import { FpsMeter, fpsText, fpsLevel } from './fps.js';
+import { POLICY_LIST, POLICY_BY_KEY } from '../sim/policy.js';
+import { LOAN_PLANS, LOAN_BY_KEY, loanCapacity, loanMonthly, BUDGET_KEYS, BUDGET_NAME, BUDGET_MIN, BUDGET_MAX, budgetEffect } from '../sim/constants.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const CITY_NAME_KEY = 'modelforge-city-name-v1';
@@ -111,6 +113,7 @@ export class UIManager {
           <button class="cat" data-cat="transit" title="公共交通（4/5/6/7/8）"><span class="ci">${iconSvg(CAT_ICON.transit, 16)}</span><span class="cn">公交</span><span class="ck">4-8</span></button>
           <button class="cat" data-cat="land" title="购买地块 / 扩容地图"><span class="ci">${iconSvg(CAT_ICON.land, 16)}</span><span class="cn">地块</span><span class="ck"></span></button>
           <button class="cat" data-cat="terrain" title="地形编辑：抬高 / 降低 / 整平"><span class="ci">${iconSvg(CAT_ICON.terrain, 16)}</span><span class="cn">地形</span><span class="ck"></span></button>
+          <button class="cat" data-cat="policy" title="城市政策：全城级开关（税收/环境/发展）"><span class="ci">${iconSvg(CAT_ICON.policy, 16)}</span><span class="cn">政策</span><span class="ck"></span></button>
           <button class="cat" data-cat="demolish" title="拆除（推土机）"><span class="ci">${iconSvg(CAT_ICON.demolish, 16)}</span><span class="cn">拆除</span><span class="ck"></span></button>
         </div>
       </div>
@@ -166,7 +169,16 @@ export class UIManager {
           <div class="kv-grid" style="margin-top:4px">
             <div class="kv"><span class="k">日收入</span><span class="v good" id="finRev">$0</span></div>
             <div class="kv"><span class="k">日维护</span><span class="v bad" id="finCost">$0</span></div>
+            <div class="kv"><span class="k">政策维护</span><span class="v" id="finPol">$0</span></div>
+            <div class="kv"><span class="k">道路收费</span><span class="v" id="finToll">$0</span></div>
+            <div class="kv"><span class="k">贷款还款</span><span class="v" id="finLoan">$0</span></div>
+            <div class="kv"><span class="k">债务 / 上限</span><span class="v" id="finDebt">—</span></div>
           </div>
+          <div class="loan-box" id="loanBox"></div>
+        </div>
+        <div class="card">
+          <h3><span>部门预算</span><span class="hint">50% ~ 150% · 影响产能与维护</span></h3>
+          <div id="budBox"></div>
         </div>
         <div class="card">
           <h3><span>人口与幸福度历史</span><span class="hint">每 30 天</span></h3>
@@ -361,6 +373,42 @@ export class UIManager {
         app.ui.toast('站点线路已删除', `#${id}（${r.stops.length} 站）已删除 · 轨道保留`, 'ok', 2000);
         return;
       }
+      if (btn.dataset.loan !== undefined) {
+        const c = app.city;
+        const preSnap = app._snapshot();
+        const r = c.takeLoan(btn.dataset.loan);
+        if (r.ok) {
+          app._pushUndo({ label: `借款 · ${r.plan.name}`, snap: preSnap });
+          this.refreshAll();
+          this.toast(`已借款：${r.plan.name}`, `到账 $${r.amount.toLocaleString('en-US')} · 月供 $${Math.round(r.monthly).toLocaleString('en-US')} × ${r.plan.months} 个月`, 'ok', 2800);
+        } else {
+          this.toast('无法借款', r.reason || '条件不满足', 'warn', 2200);
+        }
+        return;
+      }
+      if (btn.dataset.loanRepay !== undefined) {
+        const c = app.city;
+        const r = c.repayAllLoans();
+        if (r.ok) { this.refreshAll(); this.toast('已还清贷款', `共偿还 $${Math.ceil(r.owe).toLocaleString('en-US')}`, 'ok', 2400); }
+        else this.toast('还款失败', r.reason || '条件不满足', 'warn', 2200);
+        return;
+      }
+      if (btn.dataset.policy !== undefined) {
+        const key = btn.dataset.policy;
+        const c = app.city;
+        const r = c.togglePolicy(key, !(c.policies && c.policies[key]));
+        if (r.ok) {
+          c.markCoverageDirty();
+          this.refreshAll();
+          this.syncTool();
+          this._renderSubbar();
+          const def = POLICY_LIST.find((p) => p.key === key);
+          this.toast(`政策 · ${def.name}`, r.on ? `已开启（花费 $${r.cost.toLocaleString('en-US')}，维护 $${def.upkeep}/天）` : '已关闭，效果回退', r.on ? 'ok' : 'info', 2400);
+        } else if (r.reason && !r.noop) {
+          this.toast('无法切换政策', r.reason, 'warn', 2000);
+        }
+        return;
+      }
       if (btn.dataset.tool) {
         const tool = btn.dataset.tool;
         if (tool === 'road') app.setTool('road', { roadType: +btn.dataset.road });
@@ -459,6 +507,17 @@ export class UIManager {
     // 历史曲线：点击切换？保持简单
     this._mmCtx = mm.getContext('2d');
     this._histCtx = $('#histChart').getContext('2d');
+    // 部件预算滑条（事件委托：滑条在 refreshAll 时动态生成）
+    this.root.addEventListener('input', (e) => {
+      const el = e.target;
+      if (!el || !el.dataset || el.dataset.budget === undefined) return;
+      const k = el.dataset.budget;
+      const r = app.city.setBudget(k, +el.value);
+      if (r.ok) {
+        const v = $(`#bval_${k}`);
+        if (v) v.textContent = `${Math.round(r.mul * 100)}%（产能 ${(r.effect * 100).toFixed(0)}%）`;
+      }
+    });
     // 拖放导入存档
     this._bindSaveDrop();
   }
@@ -603,6 +662,7 @@ export class UIManager {
     else if (cat === 'transit') { app.setTool('transit'); this._subOpen = 'transit'; }
     else if (cat === 'land') { app.setTool('land'); this._subOpen = 'land'; }
     else if (cat === 'terrain') { app.setTool('terrain'); this._subOpen = 'terrain'; }
+    else if (cat === 'policy') { app.setTool('policy'); this._subOpen = 'policy'; }
     this._renderSubbar();
     this.syncTool();
   }
@@ -668,6 +728,7 @@ export class UIManager {
       else if (b.dataset.terrainMode !== undefined) on = (app.terrainMode || 'raise') === b.dataset.terrainMode;
       else if (b.dataset.terrainRadius !== undefined) on = +b.dataset.terrainRadius === (app.terrainRadius || 3);
       else if (b.dataset.terrainStrength !== undefined) on = +b.dataset.terrainStrength === (app.terrainStrength || 1);
+      else if (b.dataset.policy !== undefined) on = !!(app.city && app.city.policies && app.city.policies[b.dataset.policy]);
       b.classList.toggle('on', on);
     });
   }
@@ -837,7 +898,56 @@ export class UIManager {
     if (this._inspectVehicleId >= 0) this._refreshVehicleInspect();
     else if (this._inspectCell >= 0) this.showInspect(this._inspectCell, false);
     if (this._subOpen === 'land') this._refreshLandInfo();
+    this._refreshLoanBox();
+    this._refreshBudgetBox();
     this._refreshSigKv();
+  }
+
+  /** 部门预算面板：7 个部门的滑条（50%~150%），实时显示产能系数 */
+  _refreshBudgetBox() {
+    const el = $('#budBox');
+    if (!el) return;
+    const c = this.app.city;
+    if (el.children.length !== BUDGET_KEYS.length) {
+      el.innerHTML = BUDGET_KEYS.map((k) => (
+        `<div class="bud-row"><span class="n">${BUDGET_NAME[k] || k}</span>`
+        + `<input type="range" data-budget="${k}" min="${BUDGET_MIN * 100}" max="${BUDGET_MAX * 100}" step="5" value="100">`
+        + `<span class="v" id="bval_${k}">100%（产能 100%）</span></div>`
+      )).join('');
+    }
+    for (const k of BUDGET_KEYS) {
+      const inp = el.querySelector(`input[data-budget="${k}"]`);
+      const v = $(`#bval_${k}`);
+      const mul = (c.budget && c.budget[k]) || 1;
+      if (inp && document.activeElement !== inp) inp.value = Math.round(mul * 100);
+      if (v) {
+        v.textContent = `${Math.round(mul * 100)}%（产能 ${(budgetEffect(mul) * 100).toFixed(0)}%）`;
+        v.className = 'v' + (mul > 1.001 ? ' up' : mul < 0.999 ? ' down' : '');
+      }
+    }
+  }
+
+  /** 贷款面板：可用额度与三档借款按钮（未解锁 / 额度不足禁用），有贷款时显示「提前还清」 */
+  _refreshLoanBox() {
+    const el = $('#loanBox');
+    if (!el) return;
+    const c = this.app.city;
+    const avail = c.loanAvailable();
+    const cap = loanCapacity(c.milestone);
+    const used = cap - avail;
+    const plans = LOAN_PLANS.map((p) => {
+      const unlocked = c.milestone >= (p.minMilestone | 0);
+      const can = unlocked && p.amount <= avail;
+      const m = loanMonthly(p.amount, p.rate, p.months);
+      const tip = `${p.desc}\n月供 $${Math.round(m).toLocaleString('en-US')} × ${p.months} 个月` + (unlocked ? '' : `\n未解锁：需要里程碑「${(MILESTONES[p.minMilestone] || {}).name || p.minMilestone}」`);
+      return `<button class="btn small${can ? '' : ' off'}" data-loan="${p.key}" title="${tip}"${can ? '' : ' disabled'}>${p.name}<small>$${(p.amount / 1000)}k</small></button>`;
+    }).join('');
+    const has = c.loans && c.loans.length > 0;
+    el.innerHTML = `<div class="loan-head"><span>可用额度 <b>$${Math.round(avail).toLocaleString('en-US')}</b> / $${cap.toLocaleString('en-US')}</span>`
+      + (has ? `<button class="btn small" data-loan-repay="1" title="按剩余本金一次性还清全部贷款">还清</button>` : '')
+      + `</div>`
+      + `<div class="btn-row">${plans}</div>`
+      + (has ? `<div class="loan-list">${c.loans.map((l) => { const p = LOAN_BY_KEY[l.key]; return `${p ? p.name : l.key} · 剩 ${l.left} 期 · 月供 $${Math.round(l.monthly).toLocaleString('en-US')}`; }).join('<br>')}</div>` : '');
   }
 
   frameUpdate() {
@@ -1082,6 +1192,18 @@ export class UIManager {
     const c = this.app.city, f = c.finance;
     $('#finRev').textContent = fmtMoney(f.rev);
     $('#finCost').textContent = fmtMoney(f.upRoad + f.upFac);
+    const fp = $('#finPol'), ft = $('#finToll');
+    if (fp) { fp.textContent = fmtMoney(f.upPol || 0) + ' / 天'; fp.className = 'v ' + ((f.upPol || 0) > 0 ? 'warn' : ''); }
+    if (ft) { ft.textContent = fmtMoney(f.toll || 0) + ' / 天'; ft.className = 'v ' + ((f.toll || 0) > 0 ? 'good' : ''); }
+    const fl = $('#finLoan'), fd = $('#finDebt');
+    const loanDay = this.app.city.loanDaily ? this.app.city.loanDaily() : (f.loan || 0);
+    if (fl) { fl.textContent = fmtMoney(loanDay) + ' / 天'; fl.className = 'v ' + (loanDay > 0 ? 'bad' : ''); }
+    if (fd) {
+      const debt = this.app.city.loanDebt ? this.app.city.loanDebt() : 0;
+      const cap = loanCapacity(this.app.city.milestone);
+      fd.textContent = debt > 0.5 ? `${fmtMoney(debt)} / ${fmtMoney(cap)}` : `0 / ${fmtMoney(cap)}`;
+      fd.className = 'v ' + (debt > cap * 0.8 ? 'warn' : debt > 0.5 ? '' : '');
+    }
     const net = $('#finNet');
     net.textContent = (f.net >= 0 ? '净 +' : '净 ') + fmtMoney(f.net) + ' / 天';
     net.style.color = f.net >= 0 ? 'var(--good)' : 'var(--bad)';

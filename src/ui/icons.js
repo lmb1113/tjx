@@ -29,6 +29,8 @@ const ICONS = {
   terrain: `${P('M2.8 19.4 L9.2 8.6 L13.2 15 L15.8 11 L21.2 19.4 Z')}${P('M8.4 15.6 L10.6 13.2 L12.8 15.8', 'stroke-linecap="round"')}${P('M4.6 21.4 H19.4', 'stroke-linecap="round"')}`,
   // 拆除：推土机（侧视：履带 + 驾驶室 + 推臂 + 铲刀）
   demolish: `${R(3.4, 16.4, 13.2, 4.4, 2.2)}${C(6.6, 18.6, 1.2, f())}${C(10.2, 18.6, 1.2, f())}${C(13.8, 18.6, 1.2, f())}${R(5.6, 10.6, 7.6, 5.8, 1.2)}${P('M7 10.6 V7.6 H11.4 V10.6', 'stroke-linejoin="round"')}${P('M13.2 12.6 L17.6 14.6', 'stroke-linecap="round"')}${P('M17.2 7.6 V19.4', 'stroke-linecap="round"')}${R(16.2, 12.2, 2.6, 7.2, 1)}`,
+  // 政策：卷轴文书 + 印章（全城级法规/政策）
+  policy: `${P('M5.4 4.4 H17.6 A1.6 1.6 0 0 1 19.2 6 V18.6 H6.8 A1.4 1.4 0 0 1 5.4 17.2 Z', 'stroke-linejoin="round"')}${P('M5.4 4.4 V17.2', 'stroke-linecap="round"')}${P('M8.6 8.4 H15.8 M8.6 11.4 H15.8 M8.6 14.4 H12.6', 'stroke-linecap="round"')}${C(15.6, 16.2, 1.6, f())}`,
   // 暂停 / 播放
   pause: `${R(7, 5, 3.6, 14, 1.2, f())}${R(13.4, 5, 3.6, 14, 1.2, f())}`,
   play: `${P('M8 5.2 L19 12 L8 18.8 Z', f())}`,
@@ -182,7 +184,7 @@ const ALIAS = {
 /** 顶栏大类 → 图标名 */
 export const CAT_ICON = {
   inspect: 'inspect', road: 'road', zone: 'zone', facility: 'facility',
-  transit: 'transit', land: 'land', terrain: 'terrain', demolish: 'demolish',
+  transit: 'transit', land: 'land', terrain: 'terrain', policy: 'policy', demolish: 'demolish',
 };
 
 /** 数据视图 key → 图标名 */

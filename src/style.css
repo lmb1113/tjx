@@ -180,6 +180,13 @@ button { font-family: inherit; color: inherit; cursor: pointer; border: none; ba
 /* 公交按钮 */
 #subbar .sub-btn.tr .ti { width: 20px; height: 20px; border-radius: 5px; display: grid; place-items: center; color: #fff; }
 #subbar .sub-btn.tr .ti .ic { width: 13px; height: 13px; }
+/* 城市政策按钮：彩色小徽标 + 名称 + 状态（开 / 开启费） */
+#subbar .sub-btn.pol { flex-direction: column; align-items: center; gap: 1px; padding: 5px 6px 4px; min-width: 64px; }
+#subbar .sub-btn.pol .pi { width: 22px; height: 22px; border-radius: 6px; display: grid; place-items: center; color: #fff; font-size: 12px; font-weight: 800; }
+#subbar .sub-btn.pol .pn { font-size: 10.5px; line-height: 1.15; }
+#subbar .sub-btn.pol .pc { font-size: 9px; color: var(--dim); font-family: var(--font-mono); font-weight: 500; }
+#subbar .sub-btn.pol.on { background: rgba(88, 201, 138, 0.22); border-color: rgba(88, 201, 138, 0.7); }
+#subbar .sub-btn.pol.on .pc { color: var(--good); font-weight: 700; }
 /* 公交摘要行（复用 transit-info 的 ts-row） */
 #subbar .sub-only { border-top: 1px dashed var(--line); margin-top: 4px; padding-top: 6px; }
 #subbar .transit-info { display: flex; flex-wrap: wrap; gap: 4px 16px; padding-top: 0; border-top: none; margin-top: 0; }
@@ -216,10 +223,25 @@ button { font-family: inherit; color: inherit; cursor: pointer; border: none; ba
 .meter i { display: block; height: 100%; border-radius: 3px; background: var(--accent); transition: width 0.3s; }
 .meter.warn i { background: var(--warn); } .meter.bad i { background: var(--bad); } .meter.good i { background: var(--good); }
 
+/* 贷款面板：额度 + 三档借款按钮 + 在贷列表 */
+.loan-box { margin-top: 8px; padding-top: 7px; border-top: 1px dashed var(--line); }
+.loan-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11px; color: var(--dim); margin-bottom: 6px; }
+.loan-head b { color: var(--text); font-family: var(--mono); }
+.loan-box .btn-row { display: flex; gap: 5px; }
+.loan-box .btn.small { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 1px; padding: 5px 4px; font-size: 10.5px; line-height: 1.2; }
+.loan-box .btn.small small { font-family: var(--font-mono); font-size: 9px; color: var(--dim); font-weight: 500; }
+.loan-box .btn.off { opacity: 0.42; cursor: not-allowed; }
+.loan-list { margin-top: 6px; font-size: 10.5px; color: var(--muted); line-height: 1.55; }
+
 .util-row { display: grid; grid-template-columns: 56px 1fr 128px; align-items: center; gap: 8px; font-size: 11.5px; padding: 3px 0; }
 .util-row .n { color: var(--muted); } .util-row .val { font-family: var(--mono); text-align: right; font-size: 11px; color: var(--muted); }
 .util-row .val.warn { color: var(--warn); } .util-row .val.bad { color: var(--bad); }
 
+/* 部门预算行：名称 + 滑条 + 倍率/产能读数 */
+.bud-row { display: grid; grid-template-columns: 44px 1fr 116px; align-items: center; gap: 8px; font-size: 11.5px; margin: 4px 0; }
+.bud-row .n { color: var(--muted); font-weight: 600; }
+.bud-row .v { font-family: var(--font-mono); text-align: right; color: var(--dim); font-size: 10.5px; white-space: nowrap; }
+.bud-row .v.up { color: var(--good); } .bud-row .v.down { color: var(--warn); }
 .tax-row { display: grid; grid-template-columns: 46px 1fr 42px; align-items: center; gap: 8px; font-size: 12px; margin: 5px 0; }
 .tax-row .n { color: var(--muted); font-weight: 600; } .tax-row .v { font-family: var(--mono); text-align: right; color: var(--text); }
 input[type=range] { -webkit-appearance: none; appearance: none; width: 100%; height: 4px; border-radius: 3px; background: rgba(255, 255, 255, 0.14); outline: none; cursor: pointer; }

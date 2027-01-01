@@ -492,6 +492,57 @@ export const MILESTONES = [
 export const START_MONEY = 160000;
 
 // =====================================================================
+// 部门预算（参考《城市：天际线》的 Budget：按服务部门调节拨款比例）
+//   每个部门 0.5x ~ 1.5x：拨款越高 → 该部门设施产能/覆盖按比例放大、维护费同比例增加；
+//   拨款越低 → 省钱但服务打折（低于 1 会降低覆盖效果）。每天按预算倍率结算维护费。
+// =====================================================================
+export const BUDGET_KEYS = ['power', 'water', 'trash', 'health', 'police', 'fire', 'school'];
+export const BUDGET_NAME = { power: '电力', water: '供水', trash: '垃圾', health: '医疗', police: '治安', fire: '消防', school: '教育' };
+export const BUDGET_MIN = 0.5;
+export const BUDGET_MAX = 1.5;
+export const BUDGET_DEFAULT = 1;
+/** 预算倍率 → 产能/覆盖倍率（0.5→0.62、1→1、1.5→1.42：次线性，避免极值失衡） */
+export function budgetEffect(mul) {
+  const m = Math.max(BUDGET_MIN, Math.min(BUDGET_MAX, Number.isFinite(mul) ? mul : 1));
+  return 1 + (m - 1) * 0.84;
+}
+/** 规范化预算表（缺省补 1、夹在 0.5..1.5） */
+export function normalizeBudget(src) {
+  const out = {};
+  for (const k of BUDGET_KEYS) {
+    const v = src && Number.isFinite(src[k]) ? src[k] : BUDGET_DEFAULT;
+    out[k] = Math.max(BUDGET_MIN, Math.min(BUDGET_MAX, Math.round(v * 100) / 100));
+  }
+  return out;
+}
+
+// =====================================================================
+// 贷款 / 债券（参考《城市：天际线》的 Loans）
+//   - 贷款利率与额度随里程碑（人口）解锁：小城市只能借小额高息，大城可借长期低息债券
+//   - 每笔贷款按「等额月供」偿还（月供 = 本金 × 月供系数），每天扣 1/30，30 天计一次利息
+//   - 债务上限 = 基础额度 + 里程碑加成；超过上限时不能再借
+// =====================================================================
+export const LOAN_PLANS = [
+  { key: 'small', name: '小额贷款', amount: 50000, rate: 0.09, months: 12, minMilestone: 0, desc: '额度 $50,000 · 年息 9% · 12 个月偿还；起步阶段周转用。' },
+  { key: 'medium', name: '中期贷款', amount: 150000, rate: 0.07, months: 24, minMilestone: 1, desc: '额度 $150,000 · 年息 7% · 24 个月；需要里程碑「拓荒聚落」以上。' },
+  { key: 'large', name: '长期债券', amount: 400000, rate: 0.055, months: 36, minMilestone: 3, desc: '额度 $400,000 · 年息 5.5% · 36 个月；需要里程碑「新兴城镇」以上。' },
+];
+export const LOAN_BY_KEY = {};
+for (const l of LOAN_PLANS) LOAN_BY_KEY[l.key] = l;
+/** 债务上限：基础 20 万 + 每级里程碑 +15 万 */
+export function loanCapacity(milestone) {
+  return 200000 + Math.max(0, milestone | 0) * 150000;
+}
+/** 等额月供（纯函数）：P 本金、年利率 r、n 个月 */
+export function loanMonthly(P, r, n) {
+  if (!(P > 0) || !(n > 0)) return 0;
+  const i = r / 12;
+  if (i <= 0) return P / n;
+  const k = Math.pow(1 + i, n);
+  return (P * i * k) / (k - 1);
+}
+
+// =====================================================================
 // 公共交通运输：线路类型 / 交通工具 / 轨道交通（地铁与火车）
 // =====================================================================
 // 线路类型（玩家铺设的公共交通/物流线路）

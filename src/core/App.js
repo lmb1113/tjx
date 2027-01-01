@@ -1177,6 +1177,9 @@ export class App {
       this._lastTerrainCell = -1;
       this.ui.toast('地形编辑', '按住左键涂抹：抬高 / 降低 / 整平；笔刷半径与强度在底部细类里调（被明显改动的道路/设施/建筑会拆除）', 'info', 3000);
     }
+    if (this.tool === 'policy') {
+      this.ui.toast('城市政策', '全城级开关：点底部细类里的政策卡片开启 / 关闭（开启扣开启费、每天计维护；关闭免费且效果完全回退）', 'info', 3200);
+    }
     if (this.tool === 'transit') {
       const kind = this.transitKind;
       const track = kind === 'metro' || kind === 'rail';
@@ -1238,6 +1241,7 @@ export class App {
 
   _paint(cell, zoneHit = null) {
     if (this.tool === 'land') return;
+    if (this.tool === 'policy') return;
     if (this.tool === 'terrain') {
       if (cell === this._lastTerrainCell) return;
       this._lastTerrainCell = cell;
