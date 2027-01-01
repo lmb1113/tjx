@@ -17,7 +17,7 @@
 // 4) 车辆生成（buildVehicles）：OD 通勤与货运、随机 NPC、特殊服务车辆（垃圾车沿路清运→回垃圾站/回收中心、
 //    救护车诊所/医院→病患、消防车消防站→火警点、警车巡逻）、公交/出租线路、轨道、航空、水运。
 import {
-  GRID, N, CELL, ROAD_DEF, ROAD_TURN, ELEV, VEHICLE_DEF, TRAFFIC_SIM, FAC_DEF, SPEEDS, isTrackRoad, trackKindOf,
+  GRID, N, CELL, ROAD_DEF, ROAD_TURN, ELEV, VEHICLE_DEF, TRAFFIC_SIM, FAC_DEF, SPEEDS, isTrackRoad, trackKindOf, ZGRID, ZSUB,
 } from './constants.js';
 import { signalStateAt } from './signals.js';
 import { DAY, levelOf, commuteSplit, advanceClock } from './daytime.js';
@@ -624,10 +624,28 @@ function makeServiceMission(city, kind, role, rng) {
       targets = [pool[Math.floor(rng() * pool.length)]];
       visits = 1; work = 1.1 + rng() * 0.4;
     } else if (role === 'fire') {
-      const pool = serviceTargets(city, [2, 3]).filter((c) => laneOkFor(city, c, kind));
-      if (!pool.length) return null;
-      targets = [pool[Math.floor(rng() * pool.length)]];
-      visits = 1; work = 1.2 + rng() * 0.5;
+      // 有火点时优先出警到火点（取离基地最近的火点），否则随机巡检
+      const fires = (city.fires || []).filter((f) => city.bldLvl[f.anchor] > 0);
+      if (fires.length) {
+        let best = -1, bd = Infinity;
+        for (const f of fires) {
+          const a = f.anchor;
+          const zx = a % ZGRID, zy = (a / ZGRID) | 0;
+          const mx = Math.floor(zx / ZSUB), my = Math.floor(zy / ZSUB);
+          const adj = city._adjRoadCellOf(a);
+          const cell = adj >= 0 ? adj : (my * GRID + mx);
+          if (!laneOkFor(city, cell, kind)) continue;
+          const d = Math.abs((cell % GRID) - (base % GRID)) + Math.abs(((cell / GRID) | 0) - ((base / GRID) | 0));
+          if (d < bd) { bd = d; best = cell; }
+        }
+        if (best >= 0) { targets = [best]; visits = 1; work = 1.6 + rng() * 0.8; }
+      }
+      if (!targets.length) {
+        const pool = serviceTargets(city, [2, 3]).filter((c) => laneOkFor(city, c, kind));
+        if (!pool.length) return null;
+        targets = [pool[Math.floor(rng() * pool.length)]];
+        visits = 1; work = 1.2 + rng() * 0.5;
+      }
     } else {
       // 巡逻：随机 1~2 个巡逻点
       visits = 1 + (rng() < 0.5 ? 1 : 0);

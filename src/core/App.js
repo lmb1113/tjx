@@ -198,7 +198,13 @@ export class App {
   }
 
   _drainEvents() {
-    for (const ev of this.city.events) this.ui.toast(ev.title, ev.text, (ev.type === 'connection' || ev.type === 'facility') ? 'ok' : 'gold', ev.type === 'connection' ? 3200 : undefined);
+    for (const ev of this.city.events) {
+      let tone = 'gold';
+      if (ev.type === 'connection' || ev.type === 'facility' || ev.type === 'loan') tone = 'ok';
+      else if (ev.type === 'fire') tone = 'warn';
+      else if (ev.type === 'policy') tone = 'info';
+      this.ui.toast(ev.title, ev.text, tone, ev.type === 'connection' || ev.type === 'fire' ? 3600 : undefined);
+    }
     this.city.events.length = 0;
   }
 

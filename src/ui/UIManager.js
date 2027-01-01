@@ -1447,6 +1447,9 @@ export class UIManager {
         const front = c._anchorOnStreet(a) ? '临街有效' : '临街失效（道路不足）';
         rows.push(['地块', `沿街 ${ad.a} × 进深 ${ad.d} 分区格 = ${cells} 格（${(ad.a * ZCELL)}×${(ad.d * ZCELL)} 世界单位）· ${front}`]);
         rows.push(['年龄', c.bldAge[a].toFixed(0) + ' 天']);
+        // 火灾状态：该建筑是否正在着火（火苗标记 + 查看面板双重可见）
+        const fire = (c.fires || []).find((f) => f.anchor === a);
+        if (fire) rows.unshift(['火情', `⚠ 火灾中 · 火势 ${Math.round(fire.grow * 100)}% · 已持续 ${fire.age.toFixed(1)} 天（消防覆盖内会被扑灭，否则会蔓延烧毁）`]);
       } else {
         // 未建成：给出该模拟格内各分区细格的“临街深度”提示
         let best = 255, frontN = 0;

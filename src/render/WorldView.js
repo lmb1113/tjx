@@ -579,6 +579,14 @@ export class WorldView {
     this.nodeMarkMesh.frustumCulled = false;
     this.nodeMarkMesh.renderOrder = 9;
     this.scene.add(this.nodeMarkMesh);
+    // 火灾标记（火苗锥体 InstancedMesh）：着火建筑上方显示，随火势变大
+    const fireGeo = new THREE.ConeGeometry(1.0, 3.0, 8);
+    fireGeo.translate(0, 1.5, 0);
+    this.fireMarkMesh = new THREE.InstancedMesh(fireGeo, new THREE.MeshBasicMaterial({ color: 0xff6a00, transparent: true, opacity: 0.92, depthWrite: false }), 32);
+    this.fireMarkMesh.count = 0;
+    this.fireMarkMesh.frustumCulled = false;
+    this.fireMarkMesh.renderOrder = 10;
+    this.scene.add(this.fireMarkMesh);
     // 道路装饰：林荫大道中央绿化带（绿色）+ 步行街两侧铺装边带（暖色）
     this.roadDecorMesh = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1),
       new THREE.MeshLambertMaterial({ color: 0xffffff }), N * 4);
@@ -2941,6 +2949,45 @@ export class WorldView {
    *   items: [{ x, y, color?: 0x.., r?: 1 }]（格坐标浮点；x,y 为格心坐标，世界坐标换算与道路一致）
    * 传空数组清除。注意与 nodeMarkMesh（InstancedMesh，容量 256）共用。
    */
+  /**
+   * 火灾标记：把 city.fires[] 画成着火建筑上方的火苗锥体（随火势变大、颜色由黄到橙红）。
+   * 每帧由 frameUpdate 按签名节流调用；返回绘制的标记数。
+   */
+  setFireMarks(fires) {
+    const fm = this.fireMarkMesh;
+    if (!fm) return 0;
+    if (!fires || !fires.length) { fm.count = 0; return 0; }
+    const c = this.city;
+    const d = this._sigDummy || (this._sigDummy = new THREE.Object3D());
+    const col = this._nodeMarkCol || (this._nodeMarkCol = new THREE.Color());
+    let k = 0;
+    for (const f of fires) {
+      if (k >= fm.instanceMatrix.count) break;
+      const a = f.anchor;
+      if (!(a >= 0) || c.bldLvl[a] === 0) continue;
+      const zx = a % ZGRID, zy = (a / ZGRID) | 0;
+      const wx0 = this._zxw(zx + 0.5), wz0 = this._zyw(zy + 0.5);
+      // 分区格 → 模拟格坐标（世界坐标 / CELL + GRID/2 − 0.5），再取地面高度
+      const gy = this._zGround(zx + 0.5, zy + 0.5);
+      const grow = Math.max(0, Math.min(1, f.grow || 0));
+      const sc = 0.55 + grow * 0.9;
+      d.position.set(wx0, gy + 2.2 + grow * 1.2, wz0);
+      d.rotation.set(0, 0, 0);
+      d.scale.set(sc, sc, sc);
+      d.updateMatrix();
+      fm.setMatrixAt(k, d.matrix);
+      if (!fm.instanceColor) fm.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(fm.instanceMatrix.count * 3), 3);
+      // 颜色：火势小 = 亮黄，火势大 = 橙红
+      col.setRGB(1.0, 0.78 - grow * 0.45, 0.12 + grow * 0.05);
+      fm.instanceColor.setXYZ(k, col.r, col.g, col.b);
+      k++;
+    }
+    fm.count = k;
+    fm.instanceMatrix.needsUpdate = true;
+    if (fm.instanceColor) fm.instanceColor.needsUpdate = true;
+    return k;
+  }
+
   setNodeMarks(items) {
     const nm = this.nodeMarkMesh;
     if (!nm) return;
@@ -3314,6 +3361,8 @@ export class WorldView {
 
     // 4.5) 红绿灯相位动画（四向独立 + 红/黄/绿三色圆灯）
     this._updateSignals();
+    // 4.55) 火灾标记（火苗锥体，随火势变大；每帧重建很轻）
+    this.setFireMarks(city ? city.fires : (this.city ? this.city.fires : null));
 
     // 4.6) 楼体施工生长动画 + 塔吊作业（每帧推进）；设施新建/升级的段状生长动画
     if (this._bldInst.length && (this._growShown > 0 || this._frame % 10 === 0)) this._updateGrow();

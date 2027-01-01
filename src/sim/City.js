@@ -14,6 +14,7 @@ import { buildRoadGrade, ungradeRoads, roadDeckAt, isTunnel } from './roadgrade.
 import { buildLaneGraph } from './traffic.js';
 import { DAY, normHour } from './daytime.js';
 import { POLICY_LIST, POLICY_BY_KEY, defaultPolicies, normalizePolicies, policyEffects, canTogglePolicy } from './policy.js';
+import { FIRE, normalizeFire, fireRisk, fireFightProgress, fireSpreads } from './disaster.js';
 
 const TAU = TRAFFIC.tau;
 const BPR_K = TRAFFIC.bprK;
@@ -228,6 +229,10 @@ export class City {
     this.loans = [];
     // 部门预算：各服务部门的拨款倍率（0.5~1.5），影响产能与维护费
     this.budget = normalizeBudget(null);
+    // 火灾（灾害事件）：进行中的火点 [{ anchor, age, grow, ext, lastSpread }]
+    this.fires = [];
+    // 火灾专用随机数发生器：与主 rng 分开，避免灾害判定扰动既有模拟的随机序列（存档确定性/既有测试）
+    this._fireRng = makeRng((seed ^ 0x5bd1e995) >>> 0);
     this.day = 0;
     this.clock = DAY.startHour; // 一天内的时刻（0..24 小时）；车流按此分时段生成与退役
     this.milestone = 0;
@@ -3680,6 +3685,7 @@ export class City {
     this._migrate(dt);
     this._updateHappiness();
     this._grow(dt);
+    this._disasterTick(dt); // 火灾：起火 / 扑救 / 蔓延 / 烧毁
     this._syncPop(); // 生长/升级当天就有容量（避免刚建好的楼当天容量为 0）
     // 人口/岗位容量变化后重新匹配一次就业：让 transit/commuters 与当天最终 workers 保持一致，
     // 这样存档后再读档（loadJSON 末尾会按同样公式重算）不会与连续模拟产生漂移。
@@ -4038,6 +4044,113 @@ export class City {
    *   - 形状从该分区该等级允许的 LOT_SHAPES 里按 4 个朝向寻找合法矩形（_lotPlan 校验）
    *   - 已有建筑：临街条件失效（道路被拆/改成高速/缩窄到不够宽）时不再升级；其余按吸引力升级
    */
+  // =====================================================================
+  // 灾害事件：火灾（参考《城市：天际线》的火灾 / 消防）
+  //   - 每天：随机建筑可能起火（有消防覆盖则概率大幅降低）
+  //   - 火势每天增长；有消防覆盖按覆盖强度扑救，无覆盖只是慢慢自燃
+  //   - 火势超过阈值会向邻近建筑蔓延；火势烧满 1 则建筑被烧毁（连带清掉该地块）
+  //   - 全部火点存在 this.fires[]，渲染层用 setFireMarks 显示火苗标记
+  // =====================================================================
+  /** 点燃一栋建筑（返回火点对象；已在该建筑上的火不会重复点燃） */
+  igniteBuilding(anchor) {
+    if (!(anchor >= 0) || this.bldLvl[anchor] === 0) return null;
+    if (this.fires.some((f) => f.anchor === anchor)) return null;
+    if (this.fires.length >= FIRE.maxFires) return null;
+    const f = { anchor, age: 0, grow: 0, ext: 0, lastSpread: 0 };
+    this.fires.push(f);
+    const def = FAC_DEF[this.facType[anchor]] || null;
+    void def;
+    this._emitEvent({ type: 'fire', title: '发生火灾', text: `建筑起火（分区格 ${anchor % ZGRID},${(anchor / ZGRID) | 0}）：消防覆盖内可自动扑灭，否则火势会蔓延烧毁建筑` });
+    return f;
+  }
+
+  /** 手动扑灭某处火点（供测试/调试/将来的手动灭火工具） */
+  extinguishFire(anchor) {
+    const k = this.fires.findIndex((f) => f.anchor === anchor);
+    if (k < 0) return false;
+    this.fires.splice(k, 1);
+    return true;
+  }
+
+  /** 每天推进火灾：自然熄灭 / 火势增长 / 蔓延 / 烧毁；dt 为天数 */
+  _disasterTick(dt) {
+    if (this.fires.length === 0 && this.tot.pop < FIRE.minPop) return;
+    const cov = this.cov ? this.cov.fire : null;
+    const eFire = this.util && this.util.fire ? this.util.fire.eff : 1;
+    // ---- 1) 可能引发新火 ----
+    //   每栋建筑每天的真实起火概率 = fireRisk(covFire, fireEff)（与抽样次数无关）：
+    //   先按「当前建筑数 × 平均起火概率」定出当天候选次数，再随机抽一栋建筑判定，
+    //   这样既避免逐栋全扫（O(建筑数)），期望起火数也与概率严格一致。
+    if (this.tot.pop >= FIRE.minPop && this._bldN > 0) {
+      const ZL = this.ownedZoneList;
+      const nb = this._bldN;
+      const risk0 = fireRisk(0, eFire); // 上界（无消防覆盖时的概率），实际按被抽中建筑的覆盖再算一次
+      const exp = nb * risk0 * dt;
+      const tries = Math.max(1, Math.floor(exp + this._fireRng()));
+      for (let t = 0; t < tries; t++) {
+        let a = -1;
+        for (let g = 0; g < 8; g++) { const q = ZL[Math.floor(this._fireRng() * ZL.length)]; if (q >= 0 && this.bldLvl[q] > 0) { a = q; break; } }
+        if (a < 0) continue;
+        if (this.fires.some((f) => f.anchor === a)) continue;
+        const im = zoneCellToMap(a);
+        const risk = fireRisk(cov ? cov[im] : 0, eFire);
+        // 以「无消防覆盖概率」为抽样基准：实际概率 / 基准 = 消防带来的下降比例
+        if (this._fireRng() < risk / Math.max(risk0, 1e-9)) this.igniteBuilding(a);
+      }
+    }
+    // ---- 2) 逐个火点推进 ----
+    for (let k = this.fires.length - 1; k >= 0; k--) {
+      const f = this.fires[k];
+      const a = f.anchor;
+      if (!(a >= 0) || this.bldLvl[a] === 0) { this.fires.splice(k, 1); continue; } // 建筑没了（被拆/已烧毁）
+      const im = zoneCellToMap(a);
+      const cf = cov ? cov[im] : 0;
+      f.age += dt;
+      // 扑灭 vs 增长：有覆盖 → 扑救进度追上火势；没覆盖 → 火势增长
+      const fight = fireFightProgress(cf, eFire);
+      if (fight > FIRE.growPerDay) {
+        // 消防够快：把 ext 推进并压低火势；火势被压到 0 且 ext 到 1 → 扑灭
+        f.ext = Math.min(1, f.ext + fight * dt);
+        f.grow = Math.max(0, f.grow - fight * 0.75 * dt);
+        if (f.ext >= 1 && f.grow <= 0.02) { this.fires.splice(k, 1); continue; }
+        continue;
+      }
+      f.grow = Math.min(1, f.grow + FIRE.growPerDay * dt);
+      f.ext = Math.max(0, f.ext - 0.05 * dt);
+      // 烧到阈值 → 向邻近建筑蔓延
+      if (fireSpreads(f.grow)) {
+        f.lastSpread = (f.lastSpread || 0) + dt;
+        if (f.lastSpread >= 1) {
+          f.lastSpread = 0;
+          const nb = this._fireNeighbors(a);
+          for (const na of nb) {
+            if (this._fireRng() < FIRE.spreadChance) this.igniteBuilding(na);
+          }
+        }
+      }
+      // 烧满 → 建筑烧毁（清掉地块 + 事件）
+      if (f.grow >= 1) {
+        this._destroyBuilding(a);
+        this.fires.splice(k, 1);
+        this._emitEvent({ type: 'fire', title: '建筑被烧毁', text: `一栋建筑烧毁（分区格 ${a % ZGRID},${(a / ZGRID) | 0}）：消防覆盖不足，记得补消防站` });
+      }
+    }
+  }
+
+  /** 找某建筑附近（曼哈顿 3 格内）其他建筑锚点（蔓延目标） */
+  _fireNeighbors(anchor) {
+    const out = [];
+    const ax = anchor % ZGRID, ay = (anchor / ZGRID) | 0;
+    const ZL = this.ownedZoneList;
+    for (let k = 0; k < ZL.length; k++) {
+      const a = ZL[k];
+      if (a === anchor || this.bldLvl[a] === 0) continue;
+      const dx = Math.abs((a % ZGRID) - ax), dy = Math.abs(((a / ZGRID) | 0) - ay);
+      if (dx + dy <= 3) out.push(a);
+    }
+    return out;
+  }
+
   _grow(dt) {
     const rng = this.rng;
     const D = this.demand;
@@ -4129,7 +4242,7 @@ export class City {
         if (appeal > 1.12) this.bldPenalty[a] = Math.max(0, this.bldPenalty[a] - dt * 0.05);
         else if (appeal < 0.8) this.bldPenalty[a] = Math.min(1.2, this.bldPenalty[a] + dt * 0.03);
         if (this.bldPenalty[a] > 0.9) { this._destroyBuilding(a); continue; }
-        if (linked && lv < MAX_LV && this.bldAge[a] > 4) {
+        if (linked && lv < MAX_LV && this.bldAge[a] > 4 && !(this.fires && this.fires.length && this.fires.some((f) => f.anchor === a))) {
           const req = [0, 0.86, 1.12, 1.34, 1.56][lv];
           if (appeal > req && rng() < clamp((appeal - req) * 0.55, 0, 0.32) * dt) this._tryUpgrade(a, lv + 1);
         }
@@ -4143,7 +4256,7 @@ export class City {
         if (appeal > 1.08) this.bldPenalty[a] = Math.max(0, this.bldPenalty[a] - dt * 0.05);
         else if (appeal < 0.78) this.bldPenalty[a] = Math.min(1.2, this.bldPenalty[a] + dt * 0.026);
         if (this.bldPenalty[a] > 0.95) { this._destroyBuilding(a); continue; }
-        if (linked && lv < MAX_LV && this.bldAge[a] > 4) {
+        if (linked && lv < MAX_LV && this.bldAge[a] > 4 && !(this.fires && this.fires.length && this.fires.some((f) => f.anchor === a))) {
           const req = [0, 0.84, 1.08, 1.3, 1.5][lv];
           if (appeal > req && rng() < clamp((appeal - req) * 0.5, 0, 0.28) * dt) this._tryUpgrade(a, lv + 1);
         }
@@ -4309,8 +4422,9 @@ export class City {
       depth: cutZ(this.lotDepth), style: cutZ(this.bldStyle),
       lx0: cutZ(this.lotX0), ly0: cutZ(this.lotY0),
       jobsC: cutZF(this.jobsC), jobsI: cutZF(this.jobsI), reach: cutZF(this.reachCap), transit: cutZF(this.transit),
-      money: this.money, tax: this.tax, policies: { ...this.policies }, loans: this.loans.map((l) => ({ key: l.key, amount: l.amount, rate: l.rate, months: l.months, left: l.left, monthly: l.monthly, paid: l.paid, acc: l._acc || 0 })), budget: { ...this.budget }, day: this.day, clock: this.clock, milestone: this.milestone, history: this.history,
+      money: this.money, tax: this.tax, policies: { ...this.policies }, loans: this.loans.map((l) => ({ key: l.key, amount: l.amount, rate: l.rate, months: l.months, left: l.left, monthly: l.monthly, paid: l.paid, acc: l._acc || 0 })), budget: { ...this.budget }, fires: this.fires.map((f) => ({ anchor: f.anchor, age: f.age, grow: f.grow, ext: f.ext, lastSpread: f.lastSpread })), day: this.day, clock: this.clock, milestone: this.milestone, history: this.history,
       rngState: this.rng.s,
+      fireRngState: this._fireRng ? this._fireRng.s : undefined,
       happiness: this.happiness,
       demandR: this.demand.R, demandC: this.demand.C, demandI: this.demand.I,
       eduBoost: this.eduBoost, parkBoost: this.parkBoost,
@@ -4456,11 +4570,13 @@ export class City {
     this._syncPolicies();
     this.loans = (s.loans || []).map((l) => ({ key: l.key, amount: l.amount, rate: l.rate, months: l.months, left: l.left, monthly: l.monthly, paid: l.paid || 0, _acc: l.acc || 0 }));
     this.budget = normalizeBudget(s.budget);
+    this.fires = (s.fires || []).map(normalizeFire).filter(Boolean);
     this.day = s.day || 0;
     this.clock = (typeof s.clock === 'number' && isFinite(s.clock)) ? normHour(s.clock) : DAY.startHour;
     this.milestone = s.milestone || 0;
     this.history = s.history || [];
     if (typeof s.rngState === 'number') this.rng.s = s.rngState >>> 0;
+    if (typeof s.fireRngState === 'number') this._fireRng.s = s.fireRngState >>> 0;
     if (s.congestion && s.congestion.length === N) this.congestion.set(s.congestion);
     if (s.lines) for (const l of s.lines) {
       const line = { id: l.id, type: l.type, cells: l.cells, len: l.cells.length, ridersToday: 0 };
