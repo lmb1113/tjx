@@ -1280,12 +1280,39 @@ export class WorldView {
     for (const st of c.roadStrokes) {
       const lvl = st.t;
       const def = ROAD_DEF[lvl];
-      const P = st.p;
-      if (!P.length || P.length < 2) continue;
+      if (!st.p || st.p.length < 2) continue;
+      // 采样点按格加密（直线笔画只有两个端点 → 一段跨几十格，无法按格判断「这段是不是被拆了」）
+      let P = st.p;
+      {
+        const D = [];
+        for (let k = 0; k < P.length - 1; k++) {
+          const a = P[k], b = P[k + 1];
+          const len = Math.hypot(b[0] - a[0], b[1] - a[1]);
+          const steps = Math.max(1, Math.ceil(len * 2));
+          for (let q = 0; q < steps; q++) { const t = q / steps; D.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]); }
+        }
+        D.push(P[P.length - 1]);
+        P = D;
+      }
       const hw = def.width / 2;
       const h = ROAD_LIFT; // 笔画路面顶面贴地，板厚（def.h）不再露出
       const W = (gx, gy) => [(gx - GRID / 2 + 0.5) * CELL, (gy - GRID / 2 + 0.5) * CELL];
-      const n = P.length;
+      // 该笔画仍在册的「格」集合（拆除/改型时 City._dropStrokesAt 会把格从 st.cells 摘掉）。
+      // 只画这些格对应的片段：被拆掉的格不再被笔画网格“画回来”（拆了却看着还在）。
+      const alive = new Set();
+      for (const [cx2, cy2] of st.cells || []) alive.add(cy2 * GRID + cx2);
+      const cellOfPt = (k) => {
+        const gx = Math.max(0, Math.min(GRID - 1, Math.round(P[k][0])));
+        const gy = Math.max(0, Math.min(GRID - 1, Math.round(P[k][1])));
+        return gy * GRID + gx;
+      };
+      // 段 k（已按 0.5 格加密）：段中点所在格仍在册才算有效 —— 拆掉的格不会被笔画网格重新画出来
+      const segAlive = (k) => {
+        const mx = (P[k][0] + P[k + 1][0]) * 0.5, my = (P[k][1] + P[k + 1][1]) * 0.5;
+        const gx = Math.max(0, Math.min(GRID - 1, Math.round(mx)));
+        const gy = Math.max(0, Math.min(GRID - 1, Math.round(my)));
+        return alive.has(gy * GRID + gx);
+      };
       // 采样点处的地面高度（带状网格贴着地形起伏）；高架笔画再叠加高度级别
       // 地面笔画贴着纵断面设计高程（roadDeck，已削填）：路带连续、不会被山坡埋掉
       const deckAtF = (gx, gy) => {
@@ -1299,92 +1326,111 @@ export class WorldView {
       };
       const hAt = (k) => {
         const gx = P[k][0], gy = P[k][1];
-        const ci = Math.max(0, Math.min(GRID - 1, Math.round(gy))) * GRID + Math.max(0, Math.min(GRID - 1, Math.round(gx)));
+        const ci = cellOfPt(k);
         if (!(c.roadElev && c.roadElev[ci])) return deckAtF(gx, gy);
         return this.groundYF(gx, gy);
       };
       const elevAt = (k) => {
-        const gx = Math.max(0, Math.min(GRID - 1, Math.round(P[k][0])));
-        const gy = Math.max(0, Math.min(GRID - 1, Math.round(P[k][1])));
-        return (c.roadElev ? (c.roadElev[gy * GRID + gx] | 0) : 0) * ELEV_H;
+        const ci = cellOfPt(k);
+        return (c.roadElev ? (c.roadElev[ci] | 0) : 0) * ELEV_H;
       };
-      // 计算左右边缘点 + 法线（拐点处用相邻两段的平均法线）
-      const pos = [], nrm = [], col = [], idx = [];
-      const right = [], left = [];
-      for (let k = 0; k < n; k++) {
-        const [cx, cz] = W(P[k][0], P[k][1]);
-        // 切向：中心差分
-        const k0 = Math.max(0, k - 1), k1 = Math.min(n - 1, k + 1);
-        const [ax, az] = W(P[k0][0], P[k0][1]);
-        const [bx, bz] = W(P[k1][0], P[k1][1]);
-        let tx = bx - ax, tz = bz - az;
-        const tl = Math.hypot(tx, tz) || 1;
-        tx /= tl; tz /= tl;
-        // 左法线（世界 XZ 平面）：(-tz, tx)
-        const nx = -tz, nz = tx;
-        right.push([cx + nx * hw, cz + nz * hw]);
-        left.push([cx - nx * hw, cz - nz * hw]);
-        // 为三角带记录：先 left 后 right
-        const cc = colorAt(P[k][0], P[k][1], lvl);
-        // 顶面点（两个）：地面高度 + 高架高度
-        const gy2 = hAt(k) + elevAt(k);
-        pos.push(left[k][0], gy2 + h, left[k][1], right[k][0], gy2 + h, right[k][1]);
-        nrm.push(0, 1, 0, 0, 1, 0);
-        col.push(cc[0], cc[1], cc[2], cc[0], cc[1], cc[2]);
-      }
-      // 顶面索引（每段两个三角形）
-      for (let k = 0; k < n - 1; k++) {
-        const a = k * 2, b = a + 1, c2 = a + 2, d2 = a + 3;
-        idx.push(a, c2, b, b, c2, d2);
-      }
-      // 侧壁（左、右两侧各一条竖直墙，从 y=h 到 y=0）：逐段生成四边形
-      const addWall = (edge, sign) => {
-        const base = pos.length / 3;
-        for (let k = 0; k < n; k++) {
-          const [ex, ez] = edge[k];
-          const gyk = hAt(k);
-          const top = gyk + elevAt(k) + h;
-          const bot = elevAt(k) > 0 ? gyk + elevAt(k) : gyk;
-          pos.push(ex, top, ez, ex, bot, ez);
-          nrm.push(sign * 0, 0.5, 0, 0, -0.2, 0); // 侧壁法线近似（Lambert 下足够）
-          const cc = colorAt(P[k][0], P[k][1], lvl);
-          const dk = 0.82;
-          col.push(cc[0] * dk, cc[1] * dk, cc[2] * dk, cc[0] * dk, cc[1] * dk, cc[2] * dk);
-        }
-        for (let k = 0; k < n - 1; k++) {
-          const a = base + k * 2, b = a + 1, c2 = a + 2, d2 = a + 3;
-          if (sign > 0) idx.push(a, b, c2, b, d2, c2); else idx.push(a, c2, b, b, c2, d2);
-        }
-      };
-      addWall(left, -1);
-      addWall(right, 1);
-      // 端头封口（矩形面，起点/终点）
-      const addCap = (k, flip) => {
-        const [lx, lz] = left[k], [rx, rz] = right[k];
-        const gyk = hAt(k) + elevAt(k);
-        const base = pos.length / 3;
-        pos.push(lx, gyk + h, lz, rx, gyk + h, rz, rx, gyk, rz, lx, gyk, lz);
-        nrm.push(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-        const cc = colorAt(P[k][0], P[k][1], lvl);
-        for (let q = 0; q < 4; q++) col.push(cc[0], cc[1], cc[2]);
-        if (flip) idx.push(base, base + 1, base + 2, base, base + 2, base + 3);
-        else idx.push(base, base + 2, base + 1, base, base + 3, base + 2);
-      };
-      addCap(0, true);
-      addCap(n - 1, false);
 
-      const geo = new THREE.BufferGeometry();
-      geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
-      geo.setAttribute('normal', new THREE.Float32BufferAttribute(nrm, 3));
-      geo.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
-      geo.setIndex(idx);
-      geo.computeVertexNormals();
-      const mat = new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide });
-      const mesh = new THREE.Mesh(geo, mat);
-      mesh.frustumCulled = false;
-      mesh.renderOrder = 3;
-      this.strokeGroup.add(mesh);
-      this._strokeObjs.push({ mesh, st });
+      // 把采样点按「仍在册的连续段」分段（拆掉中间一段后，前后两截各自成一条带）
+      const n = P.length;
+      let k0 = 0;
+      const runs = [];
+      while (k0 < n - 1) {
+        while (k0 < n - 1 && !segAlive(k0)) k0++;
+        if (k0 >= n - 1) break;
+        let k1 = k0;
+        while (k1 < n - 1 && segAlive(k1)) k1++;
+        // 段 k0..k1-1 → 点 k0..k1
+        runs.push([k0, k1]);
+        k0 = k1;
+      }
+      for (const [ra, rb] of runs) {
+        const m = rb - ra + 1; // 该段点数
+        if (m < 2) continue;
+        const pos = [], nrm = [], col = [], idx = [];
+        const right = [], left = [];
+        for (let q = 0; q < m; q++) {
+          const k = ra + q;
+          const [cx, cz] = W(P[k][0], P[k][1]);
+          // 切向：中心差分（限制在本段内，避免用已被拆掉的一侧做差分把端头扭歪）
+          const k0i = Math.max(ra, k - 1), k1i = Math.min(rb, k + 1);
+          const [ax, az] = W(P[k0i][0], P[k0i][1]);
+          const [bx, bz] = W(P[k1i][0], P[k1i][1]);
+          let tx = bx - ax, tz = bz - az;
+          const tl = Math.hypot(tx, tz) || 1;
+          tx /= tl; tz /= tl;
+          // 左法线（世界 XZ 平面）：(-tz, tx)
+          const nx = -tz, nz = tx;
+          right.push([cx + nx * hw, cz + nz * hw]);
+          left.push([cx - nx * hw, cz - nz * hw]);
+          // 为三角带记录：先 left 后 right
+          const cc = colorAt(P[k][0], P[k][1], lvl);
+          // 顶面点（两个）：地面高度 + 高架高度
+          const gy2 = hAt(k) + elevAt(k);
+          pos.push(left[q][0], gy2 + h, left[q][1], right[q][0], gy2 + h, right[q][1]);
+          nrm.push(0, 1, 0, 0, 1, 0);
+          col.push(cc[0], cc[1], cc[2], cc[0], cc[1], cc[2]);
+        }
+        // 顶面索引（每段两个三角形）
+        for (let q = 0; q < m - 1; q++) {
+          const a = q * 2, b = a + 1, c2 = a + 2, d2 = a + 3;
+          idx.push(a, c2, b, b, c2, d2);
+        }
+        // 侧壁（左、右两侧各一条竖直墙）：逐段生成四边形
+        const addWall = (edge, sign) => {
+          const base = pos.length / 3;
+          for (let q = 0; q < m; q++) {
+            const [ex, ez] = edge[q];
+            const k = ra + q;
+            const gyk = hAt(k);
+            const top = gyk + elevAt(k) + h;
+            const bot = elevAt(k) > 0 ? gyk + elevAt(k) : gyk;
+            pos.push(ex, top, ez, ex, bot, ez);
+            nrm.push(sign * 0, 0.5, 0, 0, -0.2, 0); // 侧壁法线近似（Lambert 下足够）
+            const cc = colorAt(P[k][0], P[k][1], lvl);
+            const dk = 0.82;
+            col.push(cc[0] * dk, cc[1] * dk, cc[2] * dk, cc[0] * dk, cc[1] * dk, cc[2] * dk);
+          }
+          for (let q = 0; q < m - 1; q++) {
+            const a = base + q * 2, b = a + 1, c2 = a + 2, d2 = a + 3;
+            if (sign > 0) idx.push(a, b, c2, b, d2, c2); else idx.push(a, c2, b, b, c2, d2);
+          }
+        };
+        addWall(left, -1);
+        addWall(right, 1);
+        // 端头封口（矩形面，每段两端）
+        const addCap = (q, flip) => {
+          const [lx, lz] = left[q], [rx, rz] = right[q];
+          const k = ra + q;
+          const gyk = hAt(k) + elevAt(k);
+          const base = pos.length / 3;
+          pos.push(lx, gyk + h, lz, rx, gyk + h, rz, rx, gyk, rz, lx, gyk, lz);
+          nrm.push(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+          const cc = colorAt(P[k][0], P[k][1], lvl);
+          for (let t = 0; t < 4; t++) col.push(cc[0], cc[1], cc[2]);
+          if (flip) idx.push(base, base + 1, base + 2, base, base + 2, base + 3);
+          else idx.push(base, base + 2, base + 1, base, base + 3, base + 2);
+        };
+        addCap(0, true);
+        addCap(m - 1, false);
+
+        const geo = new THREE.BufferGeometry();
+        geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+        geo.setAttribute('normal', new THREE.Float32BufferAttribute(nrm, 3));
+        geo.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+        geo.setIndex(idx);
+        geo.computeVertexNormals();
+        const mat = new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide });
+        const mesh = new THREE.Mesh(geo, mat);
+        mesh.frustumCulled = false;
+        mesh.renderOrder = 3;
+        this.strokeGroup.add(mesh);
+        this._strokeObjs.push({ mesh, st });
+      }
     }
   }
 
