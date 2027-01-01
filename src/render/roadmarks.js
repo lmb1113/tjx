@@ -7,6 +7,7 @@
 //   世界 x 向东、z 向南（y 轴向上）
 import { GRID, CELL, ROAD_DEF, roadRank, isTrackRoad, ELEV } from '../sim/constants.js';
 import { strokeRuns } from './strokegrid.js';
+import { isDual, overAxisOf, layerLinkOk, axisSurfY, axisWidth } from '../sim/overpass.js';
 
 /** 道路格分类 */
 export const KIND = { NONE: 0, END: 1, STRAIGHT: 2, NODE: 3 };
@@ -49,9 +50,20 @@ export function effLanes(city, i, def) {
 
 /** 某道路格的「路面设计高程」（高架 = 地形 + 高度级 × ELEV.height；地面 = roadDeck；否则地形） */
 export function cellSurfY(city, j) {
+  if (isDual(city, j)) {
+    // 双层交叉格：整格路面分析绘的是「地面层」
+    if (city.roadDeck && city.roadDeck[j] > -900) return city.roadDeck[j];
+    return city.hgt ? (city.hgt[j] || 0) : 0;
+  }
   if (city.roadElev && city.roadElev[j]) return (city.hgt ? (city.hgt[j] || 0) : 0) + (city.roadElev[j] | 0) * ELEV.height;
   if (city.roadDeck && city.roadDeck[j] > -900) return city.roadDeck[j];
   return city.hgt ? (city.hgt[j] || 0) : 0;
+}
+
+/** 跨线桥面层顶面高程（未含 ROAD_LIFT）；非双层格返回 0 */
+export function overCellSurfY(city, j) {
+  if (!isDual(city, j)) return 0;
+  return (city.hgt ? (city.hgt[j] || 0) : 0) + (city.overElev[j] | 0) * ELEV.height;
 }
 
 /**
@@ -85,6 +97,8 @@ export function analyzeRoadNet(city) {
     if (!def) continue;
     const x = i % GRID, y = (i / GRID) | 0;
     const m = mask[i] || 0;
+    const dual = isDual(city, i);
+    const dualAxis = dual ? overAxisOf(city, i) : -1; // 桥面轴：地面层只沿垂直轴连通
     lvl[i] = t; w[i] = def.width; disp[i] = t; lanes[i] = effLanes(city, i, def);
     elev[i] = city.roadElev ? (city.roadElev[i] | 0) : 0;
     y0[i] = cellSurfY(city, i);
@@ -99,6 +113,10 @@ export function analyzeRoadNet(city) {
       if (!nt || isTrackRoad(nt)) continue;
       const nd = ROAD_DEF[nt];
       if (!nd) continue;
+      const ax = (d === 1 || d === 3) ? 0 : 1;
+      // 分层连通：双层格只沿地面轴（垂直于桥面轴）连地面层邻格
+      if (dual) { if (ax === dualAxis) continue; }
+      if (!layerLinkOk(city, i, ni, ax)) continue;
       armExists[i * 4 + d] = 1;
       cnt++;
       armLvl[i * 4 + d] = nt;
@@ -137,6 +155,54 @@ export function analyzeRoadNet(city) {
     boxW[i] = bw;
   }
   return { list, kind, deg, axis, boxW, w, lvl, disp, lanes, y0, elev, junction, armLvl, armW, armExists };
+}
+
+/**
+ * 分析「跨线桥面层」（立体交叉的桥面）：对每个 over[i] > 0 的格，按桥面轴寻找两端相连的桥面/高架引道。
+ *   - axis：桥面轴（0 = 沿 x，1 = 沿 z）
+ *   - kind：STRAIGHT（两端都接）/ END（只有一端接）
+ *   - lvl：桥面道路类型；w：桥面宽；y0：桥面顶面高程（未含 ROAD_LIFT）
+ *   - arm[2 + sign]：两端是否相连（0 = -轴端，1 = +轴端）、邻格宽度与边界高度
+ * 与整格路网同一套分层判定（overpass.layerLinkOk）。
+ */
+export function analyzeOverNet(city) {
+  const N = GRID * GRID;
+  const over = city.over;
+  const res = { list: [], kind: new Uint8Array(N), axis: new Int8Array(N).fill(-1), lvl: new Uint8Array(N), w: new Float32Array(N), y0: new Float32Array(N), arm: new Uint8Array(N * 2), armW: new Float32Array(N * 2), armY: new Float32Array(N * 2) };
+  if (!over) return res;
+  const ML = city.ownedMapList || [];
+  const dualOf = (j) => over[j] > 0;
+  for (let q = 0; q < ML.length; q++) {
+    const i = ML[q];
+    if (!dualOf(i)) continue;
+    const t = over[i];
+    const def = ROAD_DEF[t];
+    if (!def) continue;
+    const x = i % GRID, y = (i / GRID) | 0;
+    const ax = city.overAxis ? (city.overAxis[i] | 0) : 1;
+    res.axis[i] = ax;
+    res.lvl[i] = t;
+    res.w[i] = def.width;
+    res.y0[i] = overCellSurfY(city, i);
+    let cnt = 0;
+    for (let s = 0; s < 2; s++) {
+      const sgn = s === 0 ? -1 : 1;
+      const nx = ax === 0 ? x + sgn : x, ny = ax === 1 ? y + sgn : y;
+      if (nx < 0 || ny < 0 || nx >= GRID || ny >= GRID) continue;
+      const j = ny * GRID + nx;
+      if (!layerLinkOk(city, i, j, ax)) continue;
+      // 只与本层相接：同轴双层桥面（同高度）或普通高架（高度差 ≤ 1 级）
+      if (dualOf(j) && (city.overAxis[j] | 0) !== ax) continue;
+      res.arm[i * 2 + s] = 1;
+      res.armW[i * 2 + s] = axisWidth(city, j, ax, undefined);
+      res.armY[i * 2 + s] = axisSurfY(city, j, ax);
+      cnt++;
+    }
+    // 桥面格尺寸：两端都接 → STRAIGHT；否则 END（两端都无 → 也按 END 画一段短桥）
+    res.kind[i] = cnt === 2 ? 2 : 1;
+    res.list.push(i);
+  }
+  return res;
 }
 
 /**
@@ -565,6 +631,92 @@ export function buildStrokeMarks(city, net, strokegrid, dropSet) {
       if (startAtJunction) addApproach(0, -1, run[0]);
       if (endAtJunction) addApproach(total, +1, run[m - 1]);
     }
+  }
+  return marks;
+}
+
+/**
+ * 跨线桥面层标线：与整格路网同一套规则（中心黄线 / 车道白虚线 / 边线），但不画人行设施
+ * （桥面不落地、无路口）。overNet：analyzeOverNet() 结果。
+ *   返回与 buildRoadMarks 相同格式的 rect 图元{ type:'rect', role, i, x, z, len, wid, along, y, slope, c }
+ */
+export function buildOverMarks(city, overNet) {
+  const marks = [];
+  if (!city.over) return marks;
+  const net = overNet || analyzeOverNet(city);
+  const WHITE = MARK_COLORS.white, YELLOW = MARK_COLORS.yellow;
+  const HALF = CELL / 2;
+  for (let q = 0; q < net.list.length; q++) {
+    const i = net.list[q];
+    const x = i % GRID, y = (i / GRID) | 0;
+    const ax = net.axis[i];
+    const a = ax === 0 ? 'x' : 'z';
+    const lvl = net.lvl[i];
+    const def = ROAD_DEF[lvl];
+    if (!def || def.pedestrian) continue;
+    const w = net.w[i];
+    const n = def.lanes || 1;
+    if (n < 2) continue;
+    const cx = (x - GRID / 2 + 0.5) * CELL, cz = (y - GRID / 2 + 0.5) * CELL;
+    const cAlong = ax === 0 ? cx : cz;
+    const y0 = net.y0[i] + ROAD_LIFT + MARK_DY;
+    const oneWay = false;
+    // 两端：是否与相邻层相连（相连 → 铺到边界；不相连 → 略收）
+    const endInfo = (s) => {
+      const sgn = s === 0 ? -1 : 1;
+      const linked = net.arm[i * 2 + s] === 1;
+      const nx = ax === 0 ? x + sgn : x, ny = ax === 1 ? y + sgn : y;
+      let isRoad = false, nk = 0, nAxis = -1;
+      if (nx >= 0 && ny >= 0 && nx < GRID && ny < GRID) {
+        const j = ny * GRID + nx;
+        const t = city.over[j] > 0 ? city.over[j] : city.road[j];
+        isRoad = !!t && !isTrackRoad(t);
+        if (isRoad) { nk = 1; nAxis = ax; }
+      }
+      let clip = 0.02;
+      if (!linked) clip = MARK.CLIP; // 桥头（悬挑端）留出收口
+      else if (city.over && city.over[ny * GRID + nx] > 0) clip = 0.02;
+      else if (city.roadElev && city.roadElev[ny * GRID + nx]) clip = 0.02; // 接高架引道
+      const yb = linked ? (y0 + (net.armY[i * 2 + s] || net.y0[i])) * 0.5 : y0;
+      return { clip, yBound: linked ? yb + ROAD_LIFT + MARK_DY : y0, linked, isRoad, nk };
+    };
+    const A = endInfo(0), B = endInfo(1);
+    const reachNeg = HALF - A.clip, reachPos = HALF - B.clip;
+    const yAt = (p) => {
+      const d = p - cAlong;
+      if (d >= 0) { const t = Math.min(1, d / HALF); return y0 + (B.yBound - y0) * t; }
+      const t = Math.min(1, -d / HALF); return y0 + (A.yBound - y0) * t;
+    };
+    const toW = (p, lat) => (ax === 0 ? [p, cz + lat] : [cx + lat, p]);
+    const pushSpan = (role, pA, pB, lat, wid, color) => {
+      const lo = Math.min(pA, pB), hi = Math.max(pA, pB);
+      if (hi - lo < 0.04) return;
+      const pMid = (lo + hi) / 2;
+      const [wx2, wz2] = toW(pMid, lat);
+      const yA = yAt(lo), yB = yAt(hi);
+      marks.push({ type: 'rect', role, i, x: wx2, z: wz2, len: hi - lo, wid, along: a, y: (yA + yB) / 2, slope: (yB - yA) / (hi - lo), c: color });
+    };
+    const segA = cAlong - reachNeg, segB = cAlong + reachPos;
+    // 中心黄线
+    if (n === 2) pushSpan('center', segA, segB, 0, 0.16, YELLOW);
+    else { pushSpan('center', segA, segB, 0.11, 0.13, YELLOW); pushSpan('center', segA, segB, -0.11, 0.13, YELLOW); }
+    // 车道白虚线
+    const laneW = w / n;
+    const per = MARK.DASH + MARK.GAP;
+    for (let kk = 1; kk < n; kk++) {
+      if (n % 2 === 0 && kk === n / 2) continue;
+      const off = -w / 2 + kk * laneW;
+      const first = Math.ceil(segA / per) * per;
+      for (let st = first; st < segB; st += per) {
+        const e0 = Math.max(segA, st), e1 = Math.min(segB, st + MARK.DASH);
+        if (e1 - e0 < 0.35) continue;
+        pushSpan('lane', e0, e1, off, 0.11, WHITE);
+      }
+    }
+    // 边线
+    const eo = w / 2 - 0.30;
+    pushSpan('edge', segA, segB, eo, 0.10, WHITE);
+    pushSpan('edge', segA, segB, -eo, 0.10, WHITE);
   }
   return marks;
 }

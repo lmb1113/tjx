@@ -22,9 +22,10 @@ import { isLargeVehicle } from '../sim/vehicleInfo.js';
 import { signalCycleAt, signalPlan, SIG_DIRS, SIG_BIT, phaseName, SIGNAL_LAMPS_PER_GROUP } from '../sim/signals.js';
 import { trafficTimeScale } from '../core/timeScale.js';
 import { MeshBuilder } from './roadmesh.js';
-import { analyzeRoadNet, buildRoadMarks, buildStrokeMarks, KIND, cellSurfY } from './roadmarks.js';
+import { analyzeRoadNet, buildRoadMarks, buildStrokeMarks, analyzeOverNet, buildOverMarks, KIND, cellSurfY, overCellSurfY } from './roadmarks.js';
 import { strokeRuns, heightAtGrid, analyzeStrokeNet } from './strokegrid.js';
-import { buildRoadSurface, buildStrokeJunctions, ROAD_LIFT as RG_LIFT } from './roadgeom.js';
+import { isDual, overAxisOf, layerLinkOk } from '../sim/overpass.js';
+import { buildRoadSurface, buildStrokeJunctions, buildOverSurface, ROAD_LIFT as RG_LIFT } from './roadgeom.js';
 
 /**
  * 施工裁剪材质：按每实例的施工高度 aGrow 裁掉高于它的片元（世界高度 = 模型本地 y，因为 y 方向不做缩放）。
@@ -672,6 +673,10 @@ export class WorldView {
     this.roadPreview = new THREE.Group();
     this.roadPreview.visible = false;
     this.scene.add(this.roadPreview);
+    // 立交模板预览（环岛 / 跨线桥 / 菱形 / 苜蓿叶：按规划结果逐格画蓝/红预览块）
+    this.icPreview = new THREE.Group();
+    this.icPreview.visible = false;
+    this.scene.add(this.icPreview);
     // 修路悬停导引（吸附方向虚线 + 终点圈）
     this.roadGuide = new THREE.Group();
     this.roadGuide.visible = false;
@@ -818,7 +823,7 @@ export class WorldView {
     for (let k = 0; k < ML.length; k++) {
       const i = ML[k];
       const r = c.road[i];
-      if (r) rs = (rs * 31 + i * 7 + r + (c.roadElev ? (c.roadElev[i] | 0) * 131 : 0) + (c.signal ? (c.signal[i] | 0) * 17 : 0) + (c.roadDeck && c.roadDeck[i] > -900 ? Math.round(c.roadDeck[i] * 100) * 3 : 0) + (c.roadTunnel && c.roadTunnel[i] ? 7 : 0)) | 0;
+      if (r) rs = (rs * 31 + i * 7 + r + (c.roadElev ? (c.roadElev[i] | 0) * 131 : 0) + (c.signal ? (c.signal[i] | 0) * 17 : 0) + (c.roadDeck && c.roadDeck[i] > -900 ? Math.round(c.roadDeck[i] * 100) * 3 : 0) + (c.roadTunnel && c.roadTunnel[i] ? 7 : 0) + (c.over && c.over[i] ? (c.over[i] * 197 + (c.overElev[i] | 0) * 61 + (c.overAxis[i] | 0) * 29) : 0)) | 0;
       // 地形签名：高度 ×1000 取整参与哈希（地形编辑后触发地表/水面/物件贴地刷新）
       ts = (ts * 31 + Math.round((c.hgt[i] || 0) * 1000)) | 0;
     }
@@ -1023,9 +1028,9 @@ export class WorldView {
       while (x <= ob.x1) {
         const i = y * GRID + x;
         const lv = road[i];
-        if (!lv || isTrackRoad(lv) || !(mask[i] & 2)) { x++; continue; }
+        if (!lv || isTrackRoad(lv) || !(mask[i] & 2) || isDual(c, i)) { x++; continue; }
         let x2 = x;
-        while (x2 < GRID - 1 && !isTrackRoad(road[y * GRID + x2]) && (mask[y * GRID + x2] & 2) && road[y * GRID + x2 + 1] === lv && !isTrackRoad(road[y * GRID + x2 + 1])) x2++;
+        while (x2 < GRID - 1 && !isTrackRoad(road[y * GRID + x2]) && !isDual(c, y * GRID + x2) && (mask[y * GRID + x2] & 2) && road[y * GRID + x2 + 1] === lv && !isTrackRoad(road[y * GRID + x2 + 1]) && !isDual(c, y * GRID + x2 + 1)) x2++;
         const len = x2 - x + 1;
         if (len >= 2) {
           const id = hSegs.length;
@@ -1042,9 +1047,9 @@ export class WorldView {
       while (y <= ob.y1) {
         const i = y * GRID + x;
         const lv = road[i];
-        if (!lv || isTrackRoad(lv) || !(mask[i] & 4)) { y++; continue; }
+        if (!lv || isTrackRoad(lv) || !(mask[i] & 4) || isDual(c, i)) { y++; continue; }
         let y2 = y;
-        while (y2 < GRID - 1 && !isTrackRoad(road[y2 * GRID + x]) && (mask[(y2 + 1) * GRID + x] & 4) && road[(y2 + 1) * GRID + x] === lv && !isTrackRoad(road[(y2 + 1) * GRID + x])) y2++;
+        while (y2 < GRID - 1 && !isTrackRoad(road[y2 * GRID + x]) && !isDual(c, y2 * GRID + x) && (mask[(y2 + 1) * GRID + x] & 4) && road[(y2 + 1) * GRID + x] === lv && !isTrackRoad(road[(y2 + 1) * GRID + x]) && !isDual(c, (y2 + 1) * GRID + x)) y2++;
         const len = y2 - y + 1;
         if (len >= 2) {
           const id = vSegs.length;
@@ -1117,10 +1122,17 @@ export class WorldView {
 
     // ---- 1) 路面：直行带 / 路口方块 / 渐变段 / 尽头半圆 / 路缘带（几何由 roadgeom.js 生成）----
     const prims = buildRoadSurface(c, net, { colorOf, lift: RG_LIFT });
+    // 跨线桥面层（立体交叉的桥面）：单独一套几何 / 标线（只沿桥面轴、按桥面高程与宽度，不画路口）
+    const overNet = analyzeOverNet(c);
+    this._overNet = overNet;
+    if (overNet.list.length) {
+      const op = buildOverSurface(c, { net: overNet, colorOf, lift: RG_LIFT });
+      for (let q = 0; q < op.length; q++) prims.push(op[q]);
+    }
     if (cross.length) {
       const yCenterOf = (i) => (c.roadDeck && c.roadDeck[i] > -900 ? c.roadDeck[i] : this.groundY(i));
       const jp = buildStrokeJunctions(c, cross, { colorOf, lift: RG_LIFT, yCenterOf });
-      for (const p of jp) prims.push(p);
+      for (let p of jp) prims.push(p);
     }
     const roadPrims = this._roadPrims || (this._roadPrims = []);
     roadPrims.length = 0;
@@ -1146,41 +1158,69 @@ export class WorldView {
 
     // ---- 2) 高架桥墩 / 引桥坡道 ----
     const ML = c.ownedMapList || [];
-    for (let q = 0; q < ML.length; q++) {
-      const i = ML[q];
-      if (!elevOf(i)) continue;
-      const x = i % GRID, y = (i / GRID) | 0;
-      const lvl = net.disp[i] || c.road[i];
-      const def = ROAD_DEF[lvl] || ROAD_DEF[c.road[i]] || ROAD_DEF[1];
-      const px = wx(x), pz = wz(y), gy = this.groundY(i);
-      const bridgeH = elevOf(i) * ELEV_H;
-      const pm = this.elevPierMesh;
-      const pk = this._pierK || (this._pierK = { v: 0 });
+    const pierK = this._pierK || (this._pierK = { v: 0 });
+    const rampK = this._rampK || (this._rampK = { v: 0 });
+    const pm = this.elevPierMesh, rm = this.elevRampMesh;
+    /** 在 (px, pz) 立一根桥墩（高度到桥面顶） */
+    const addPier = (px, pz, gy, bridgeH) => {
+      if (pierK.v >= pm.instanceMatrix.count) return;
       d.position.set(px, gy, pz);
       d.rotation.set(0, 0, 0);
       d.scale.set(0.9, Math.max(0.4, bridgeH - 0.05), 0.9);
       d.updateMatrix();
-      if (pk.v < pm.instanceMatrix.count) pm.setMatrixAt(pk.v++, d.matrix);
-      const rk = this._rampK || (this._rampK = { v: 0 });
-      const rm = this.elevRampMesh;
+      pm.setMatrixAt(pierK.v++, d.matrix);
+    };
+    /** 从桥面格边缘到邻格（不同高度）之间的引桥坡道斜板 */
+    const addRamp = (px, pz, gy, dx, dz, nh, bridgeH, rw) => {
+      if (rampK.v >= rm.instanceMatrix.count) return;
+      const dh = bridgeH - nh;
+      if (Math.abs(dh) < 0.05) return;
+      const len = Math.hypot(CELL, Math.abs(dh));
+      const slope = Math.atan2(Math.abs(dh), CELL);
+      d.position.set(px + dx * CELL * 0.5, gy + nh + dh * 0.5 - 0.05, pz + dz * CELL * 0.5);
+      if (dx !== 0) d.rotation.set(0, 0, -dx * slope * Math.sign(dh));
+      else d.rotation.set(dz * slope * Math.sign(dh), 0, 0);
+      d.scale.set(dx !== 0 ? len : rw, 0.2, dz !== 0 ? len : rw);
+      d.updateMatrix();
+      rm.setMatrixAt(rampK.v++, d.matrix);
+    };
+    for (let q = 0; q < ML.length; q++) {
+      const i = ML[q];
+      const dual = isDual(c, i);
+      if (!elevOf(i) && !dual) continue;
+      const x = i % GRID, y = (i / GRID) | 0;
+      const px = wx(x), pz = wz(y), gy = this.groundY(i);
+      const lvl = dual ? (c.over[i] || 1) : (net.disp[i] || c.road[i]);
+      const def = ROAD_DEF[lvl] || ROAD_DEF[1];
       const rw = def.width;
+      // 桥面层：桥墩 + 沿桥面轴两端 引桥 / 坡道（桥面轴 = overAxis）
+      if (dual) {
+        const ax = overAxisOf(c, i);
+        const oe = c.overElev ? (c.overElev[i] | 0) : 1;
+        const bridgeH = oe * ELEV_H;
+        addPier(px, pz, gy, bridgeH);
+        for (const sgn of [-1, 1]) {
+          const nx = ax === 0 ? x + sgn : x, ny = ax === 1 ? y + sgn : y;
+          if (nx < 0 || ny < 0 || nx >= GRID || ny >= GRID) continue;
+          const ni = ny * GRID + nx;
+          if (!layerLinkOk(c, i, ni, ax)) continue; // 只与桥面/同高度高架相连
+          const nh = (c.roadElev && c.roadElev[ni] ? (c.roadElev[ni] | 0) : (c.over && c.over[ni] ? (c.overElev[ni] | 0) : 0)) * ELEV_H;
+          addRamp(px, pz, gy, ax === 0 ? sgn : 0, ax === 1 ? sgn : 0, nh, bridgeH, rw);
+        }
+        continue;
+      }
+      // 普通高架格：桥墩 + 四向坡道（邻格不能是双层格的桥面层——桥面层走 above 分支）
+      const bridgeH = elevOf(i) * ELEV_H;
+      addPier(px, pz, gy, bridgeH);
       for (const [dx, dz] of [[1, 0], [-1, 0], [0, -1], [0, 1]]) {
         const nx = x + dx, ny = y + dz;
         if (nx < 0 || ny < 0 || nx >= GRID || ny >= GRID) continue;
         const ni = ny * GRID + nx;
         if (!c.road[ni]) continue;
-        const nh = elevOf(ni) * ELEV_H;
-        const dh = bridgeH - nh;
-        if (Math.abs(dh) < 0.05) continue;
-        if (rk.v >= rm.instanceMatrix.count) continue;
-        const len = Math.hypot(CELL, Math.abs(dh));
-        const slope = Math.atan2(Math.abs(dh), CELL);
-        d.position.set(px + dx * CELL * 0.5, gy + nh + dh * 0.5 - 0.05, pz + dz * CELL * 0.5);
-        if (dx !== 0) d.rotation.set(0, 0, -dx * slope * Math.sign(dh));
-        else d.rotation.set(dz * slope * Math.sign(dh), 0, 0);
-        d.scale.set(dx !== 0 ? len : rw, 0.2, dz !== 0 ? len : rw);
-        d.updateMatrix();
-        rm.setMatrixAt(rk.v++, d.matrix);
+        const ax = dx !== 0 ? 0 : 1;
+        if (isDual(c, ni) && overAxisOf(c, ni) === ax) continue; // 由双层格自己 draw 坡道
+        const nh = (c.roadElev && c.roadElev[ni] ? (c.roadElev[ni] | 0) : 0) * ELEV_H;
+        addRamp(px, pz, gy, dx, dz, nh, bridgeH, rw);
       }
     }
 
@@ -1189,6 +1229,10 @@ export class WorldView {
     let mk = 0;
     if (rebuildMarks) {
       const marks = buildRoadMarks(c, net);
+      if (overNet.list.length) {
+        const omk = buildOverMarks(c, overNet);
+        for (let q = 0; q < omk.length; q++) marks.push(omk[q]);
+      }
       if (c.roadStrokes && c.roadStrokes.length) {
         const sm = buildStrokeMarks(c, net, this._strokeRuns, crossSet);
         for (let q = 0; q < sm.length; q++) marks.push(sm[q]);
@@ -2595,6 +2639,11 @@ export class WorldView {
         this.hoverMesh.position.set(wx(x), this._surfY(cell) + 0.14, wz(y));
       }
       if (this.facGhost) this.facGhost.visible = false;
+    } else if (tool === 'interchange') {
+      // 立交模板：悬停位置画规划预览（蓝 = 可建，红 = 有格不可建）
+      this.hoverMesh.visible = false;
+      if (this.facGhost) this.facGhost.visible = false;
+      if (this._app && this._app._updateInterchangePreview) this._app._updateInterchangePreview(x, y);
     } else if (tool === 'signal') {
       // 红绿灯工具：悬停路口时高亮该格（绿 = 点击关闭 / 蓝 = 点击开启 / 红 = 非路口不可设）
       const c = this.city;
@@ -2976,6 +3025,48 @@ export class WorldView {
     grp.visible = true;
   }
 
+  /**
+   * 立交模板预览：按 planInterchange 的结果在 icPreview 组里逐格画预览块。
+   *   plan：{ ops:[{x,y,kind,type,elev,axis,blocked}], blocked, ok } 或 null（清空）
+   *   颜色：可建 = 蓝色（桥面层更亮），不可建 = 红色；op.kind==='over' 画在桥面高程上。
+   */
+  setInterchangePreview(plan) {
+    const grp = this.icPreview || (this.icPreview = new THREE.Group());
+    if (!grp.parent) this.scene.add(grp);
+    while (grp.children.length) {
+      const ch = grp.children.pop();
+      ch.geometry && ch.geometry.dispose && ch.geometry.dispose();
+      ch.material && ch.material.dispose && ch.material.dispose();
+    }
+    if (!plan || !plan.ops || !plan.ops.length) { grp.visible = false; return; }
+    const c = this.city;
+    const okMat = new THREE.MeshBasicMaterial({ color: 0x2f7de1, transparent: true, opacity: 0.72, depthWrite: false });
+    const overMat = new THREE.MeshBasicMaterial({ color: 0x7cc4ff, transparent: true, opacity: 0.85, depthWrite: false });
+    const badMat = new THREE.MeshBasicMaterial({ color: 0xd23b3b, transparent: true, opacity: 0.78, depthWrite: false });
+    for (const op of plan.ops) {
+      const i = op.y * GRID + op.x;
+      const px = wx(op.x), pz = wz(op.y);
+      const def = ROAD_DEF[op.type] || ROAD_DEF[1];
+      const isOver = op.kind === 'over';
+      const gh = this.groundY(i);
+      const yTop = isOver ? gh + (op.elev | 0) * ELEV_H : gh + (op.elev | 0) * ELEV_H;
+      const w = def.width + 0.4;
+      const alongX = isOver ? op.axis === 0 : (op.elev | 0) > 0 ? true : false;
+      const box = new THREE.BoxGeometry(1, 1, 1);
+      const m = new THREE.Mesh(box, op.blocked ? badMat : isOver ? overMat : okMat);
+      const hgt = isOver ? 0.3 : 0.22;
+      const sx = alongX ? CELL * 0.98 : w, sz = alongX ? w : CELL * 0.98;
+      m.scale.set(sx, hgt, sz);
+      m.position.set(px, yTop + 0.08 + hgt / 2, pz);
+      m.renderOrder = 8;
+      grp.add(m);
+    }
+    grp.visible = true;
+    void c;
+  }
+
+  clearInterchangePreview() { if (this.icPreview) this.icPreview.visible = false; }
+
   onFacilityBuilt() { this._dirty.facilities = true; }
   onFacilityRemoved() { this._dirty.facilities = true; }
 
@@ -3082,6 +3173,8 @@ export class WorldView {
       const i = MLs[q];
       const sv = c.signal ? (c.signal[i] | 0) : 0;
       if (sv !== 1 && sv !== 2) continue;
+      // 立交模板内部的路口：已按立交自动关闭红绿灯（signal=2 且 icMask=1）→ 不画信号灯杆
+      if (sv === 2 && c.icMask && c.icMask[i]) continue;
       const enabled = sv === 1;
       const x = i % GRID, y = (i / GRID) | 0;
       const px = wx(x), pz = wz(y);

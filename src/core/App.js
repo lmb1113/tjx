@@ -9,6 +9,7 @@ import {
 } from '../sim/constants.js';
 import { City, parcelOfMap, parcelRect, parcelPriceForRing } from '../sim/City.js';
 import { applyPreset } from '../sim/preset.js';
+import { planInterchange, applyInterchange, interchangeList } from '../sim/interchange.js';
 import { WorldView } from '../render/WorldView.js';
 import { snapDirection, snapEndpoint, rasterizeLine, evaluateRoute, commitRoute, arcPoints, arcCells, bulgeFromPointer, freeEndpoint, polylineCells, polylineLength, snapToRoadNet, snapLength, snapToAlign, nearbyRoadDirection, roadCellKind, planNodeMove, moveRoadNode, routeErrorSummary, ROUTE_REASON } from '../sim/roadtools.js';
 import { UIManager } from '../ui/UIManager.js';
@@ -91,6 +92,8 @@ export class App {
     this._routePreview = null;
     this.dirSel = 0;            // 单行道工具当前选择的方向：0 双向 / 1 N / 2 E / 4 S / 8 W（与 roadMask 位一致）
     this.laneSel = 0;           // 车道工具当前选择的车道数：0 恢复默认 / 2 / 4 / 6
+    this.interchangeKey = 'roundabout'; // 立交模板：roundabout / overpass / diamond / clover
+    this.interchangeRot = 0;    // 立交模板旋转：0..3（顺时针 90°×n）
     this._nodeDrag = null;      // 节点编辑拖拽状态：{ cell, plan }
     this._nodeHover = -1;       // 节点编辑悬停的节点格
     this._transitRoute = null;  // 拖拽中的线路/轨道预览
@@ -242,6 +245,7 @@ export class App {
       else if (k === 'j') this.setTool('laneedit');
       else if (k === 'k') this.setTool('nodeedit');
       else if (k === 'p') this.upgradeSelectedFacility();
+      else if (k === 'r' && this.tool === 'interchange') { this.rotateInterchange(1); }
       else if (k === '4') this.setTransitTool('bus');
       else if (k === '5') this.setTransitTool('taxi');
       else if (k === '6') this.setTransitTool('metro');
@@ -555,6 +559,7 @@ export class App {
       if (this.tool === 'inspect') { this._inspectAt(e.clientX, e.clientY, cell); return; }
       if (this.tool === 'land') { this._buyParcelAt(cell); return; }
       if (this.tool === 'route') { this._onRouteClick(cell); return; }
+      if (this.tool === 'interchange') { this._placeInterchange(cell % GRID, (cell / GRID) | 0); return; }
       // 编辑类操作：先拍快照（用于撤销），再开始涂抹/拖拽
       this._drag = {
         startCell: cell, lastCell: cell, roadStart: cell, roadEnd: cell,
@@ -1116,6 +1121,7 @@ export class App {
 
   _toolLabel(tool) {
     if (tool === 'road') return `${isTrackRoad(this.roadType) ? '轨道' : '道路'} · ${ROAD_DEF[this.roadType].name}`;
+    if (tool === 'interchange') { const t = interchangeList().find((x) => x.key === (this.interchangeKey || 'roundabout')); return `立交 · ${t ? t.name : '模板'}`; }
     if (tool === 'zone') return `分区 · ${ZONE_DEF[this.zoneType].name}`;
     if (tool === 'facility') return `设施 · ${FAC_DEF[this.facType].name}`;
     if (tool === 'transit') return `交通 · ${this._transitName(this.transitKind)}`;
@@ -1166,6 +1172,7 @@ export class App {
     this.world.setNodeMovePreview(null);
     if (this.world.setNodeMarks) this.world.setNodeMarks([]);
     this._roadRoute = null;
+    if (this.world.clearInterchangePreview) this.world.clearInterchangePreview();
     this.ui.hideRoadReadout();
     if (this.ui.hideNodeMoveReadout) this.ui.hideNodeMoveReadout();
     this.world.setHover(this._hoverCell, this.tool, this._brushInfo());
@@ -1173,6 +1180,10 @@ export class App {
     // 切到非查看工具时，关闭查看面板与车辆选中（新工具不该挂着旧对象信息）
     if (this.tool !== 'inspect') this.closeInspect();
     this.ui.syncTool();
+    if (this.tool === 'interchange') {
+      const t = interchangeList().find((x) => x.key === (this.interchangeKey || 'roundabout'));
+      if (t) this.ui.toast('立交模板 · ' + t.name, `${t.desc}；左键点击路面中心一键铺设，R 旋转 90°，右键 / Esc 取消`, 'info', 2800);
+    }
     if (this.tool === 'road') this.ui.toast('修路', '按住左键拖拽画线；路线按当前角度吸附栅格化，松开即施工' + (this.roadElev ? `（高架 ${this.roadElev} 级：PageUp/PageDown 调高度）` : '（PageUp/PageDown 调道路高度）'), 'info', 2600);
     if (this.tool === 'demolish') this.ui.toast('拆除', '按住左键拖拽 / 点击推掉建筑、道路与设施（推土机已就位）；红绿灯在「红绿灯」工具里开关', 'info', 2400);
     if (this.tool === 'land') {
@@ -1248,6 +1259,7 @@ export class App {
   _paint(cell, zoneHit = null) {
     if (this.tool === 'land') return;
     if (this.tool === 'policy') return;
+    if (this.tool === 'interchange') return;
     if (this.tool === 'terrain') {
       if (cell === this._lastTerrainCell) return;
       this._lastTerrainCell = cell;
@@ -1365,6 +1377,62 @@ export class App {
    *   - 关闭 → 开启
    * 红绿灯是路口的默认配置（无需安装费），这里只做开关切换。
    */
+  // =====================================================================
+  // 立交模板（环岛 / 跨线桥 / 菱形立交 / 苜蓿叶立交）：悬停预览、点击一键铺设、R 旋转
+  // =====================================================================
+  /** 选立交模板（面板点击） */
+  setInterchange(key) {
+    if (!interchangeList().some((t) => t.key === key)) return;
+    this.interchangeKey = key;
+    this.tool = 'interchange';
+    this._drag = null;
+    this.world.clearRoadPreview();
+    this.world.clearInterchangePreview();
+    this.ui.syncTool();
+    const t = interchangeList().find((x) => x.key === key);
+    this.ui.toast('立交模板 · ' + t.name, `${t.desc}；左键点击路面中心一键铺设，R 旋转 90°，右键 / Esc 取消`, 'info', 3000);
+  }
+
+  /** 旋转立交模板 90°（界面按钮 / R 键） */
+  rotateInterchange(delta = 1) {
+    this.interchangeRot = (((this.interchangeRot | 0) + delta) % 4 + 4) % 4;
+    this.ui.syncTool();
+    this.ui._renderSubbar && this.ui._renderSubbar();
+    if (this._hoverCell >= 0) this._updateInterchangePreview(this._hoverCell % GRID, (this._hoverCell / GRID) | 0);
+  }
+
+  /** 更新立交预览：按当前模板与旋转在 (cx, cy) 规划并画预览（蓝 = 可建 / 红 = 不可建） */
+  _updateInterchangePreview(cx, cy) {
+    const plan = planInterchange(this.city, this.interchangeKey || 'roundabout', cx, cy, this.interchangeRot | 0);
+    this.world.setInterchangePreview(plan);
+    this._icPlan = plan;
+    return plan;
+  }
+
+  /** 一键铺设立交模板（点击地图）：全格可建才施工；记录撤销 + 提示费用 */
+  _placeInterchange(cx, cy) {
+    const c = this.city;
+    const key = this.interchangeKey || 'roundabout';
+    const rot = this.interchangeRot | 0;
+    const pre = this._snapshot();
+    const res = applyInterchange(c, key, cx, cy, rot);
+    if (!res.ok) {
+      const why = res.reasons && res.reasons.length ? res.reasons.join(' · ') : '条件不允许';
+      this.ui.toast('无法铺设', `立交在该位置无法施工：${why}（中心 ${cx}, ${cy}）`, 'warn', 2600);
+      return res;
+    }
+    this._pushUndo({ label: `立交 · ${res.plan.name}`, snap: pre });
+    c.markCoverageDirty();
+    c.dirty.graph = true;
+    c._rebuildGraph();
+    this.world._lastRoadSig = '';
+    this.world.rebuildAll();
+    this.ui.refreshAll();
+    if (this._hoverCell >= 0) this._updateInterchangePreview(this._hoverCell % GRID, (this._hoverCell / GRID) | 0);
+    this.ui.toast('立交已铺设', `${res.plan.name}（${res.plan.rot * 90}°）· 改动 ${res.changed} 格 · 花费 $${Math.round(res.cost).toLocaleString('en-US')}${res.freeFlow ? ` · 关闭 ${res.freeFlow} 处红绿灯` : ''}`, 'ok', 3000);
+    return res;
+  }
+
   _toggleSignal(x, y) {
     const c = this.city;
     const r = c.toggleSignal(x, y);
@@ -1440,6 +1508,8 @@ export class App {
     return {
       zone: c.zone.slice(), road: c.road.slice(), roadElev: c.roadElev.slice(), roadDir: c.roadDir.slice(), roadLanes: c.roadLanes.slice(), signal: c.signal.slice(),
       roadTunnel: c.roadTunnel ? c.roadTunnel.slice() : null,
+      over: c.over ? c.over.slice() : null, overElev: c.overElev ? c.overElev.slice() : null,
+      overAxis: c.overAxis ? c.overAxis.slice() : null, icMask: c.icMask ? c.icMask.slice() : null,
       fac: c.facilities.map((f) => [f.type, f.x, f.y, facLvOf(f)]),
       lines: c.lines.map((l) => ({ id: l.id, type: l.type, cells: l.cells.map((q) => [q[0], q[1]]) })),
       tracks: c.tracks.map((t) => ({ id: t.id, type: t.type, cells: t.cells.map((q) => [q[0], q[1]]) })),
@@ -1462,6 +1532,10 @@ export class App {
     if (s.roadDir) c.roadDir.set(s.roadDir); else c.roadDir.fill(0);
     if (s.roadLanes) c.roadLanes.set(s.roadLanes); else c.roadLanes.fill(0);
     if (s.signal) c.signal.set(s.signal); else c.signal.fill(0);
+    if (s.over) c.over.set(s.over); else c.over.fill(0);
+    if (s.overElev) c.overElev.set(s.overElev); else c.overElev.fill(0);
+    if (s.overAxis) c.overAxis.set(s.overAxis); else c.overAxis.fill(0);
+    if (s.icMask) c.icMask.set(s.icMask); else c.icMask.fill(0);
     // 恢复曲线笔画（渲染用）并重建标记
     c.clearStrokes();
     if (s.strokes) for (const st of s.strokes) c.addStroke(st.t, st.p.map((q) => ({ x: q[0], y: q[1] })), st.c);

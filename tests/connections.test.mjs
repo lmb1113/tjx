@@ -28,7 +28,8 @@ test('连接口常量与初始状态：新地图没有任何连接口（与外�
   assert.equal(c.connectionCount(), 0);
   assert.equal(c.isConnection(I(0, 10)), false);
   // 没有任何边界的道路 → 所有到边界的距离都是 Infinity
-  assert.equal(c._distBorder.length, 65536);
+  // （节点数 = 2N：0..N-1 地面/高架层，N..2N-1 跨线桥面层）
+  assert.equal(c._distBorder.length, 131072);
 });
 
 test('把路修到已购边界（x=0 / y=0 / 右 / 下）→ 形成连接口，带方位与外指方向', () => {

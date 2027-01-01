@@ -9,6 +9,7 @@ import { VIEW_GROUPS, VIEW_BY_KEY, cssGradient } from '../sim/views.js';
 import { parcelPriceForRing, parcelOfMap } from '../sim/City.js';
 import { FONTS, FONT_BY_KEY, applyFont } from './fonts.js';
 import { subHtmlFor, catOf, roadTabFor } from './subbar.js';
+import { interchangeList } from '../sim/interchange.js';
 import { cursorKeyFor, cursorCss } from './cursors.js';
 import { signalCycleAt, phaseName, SIG_DIRS } from '../sim/signals.js';
 import { fmtClock, phaseOf, trafficLevel } from '../sim/daytime.js';
@@ -336,6 +337,8 @@ export class UIManager {
           const rt = (app.roadType === 9 || app.roadType === 10 || !(app.roadType >= 1 && app.roadType <= 10))
             ? (this._lastRoadType >= 1 && this._lastRoadType < 9 ? this._lastRoadType : 1) : app.roadType;
           app.setTool('road', { roadType: rt });
+        } else if (key === 'ic') {
+          app.setInterchange(app.interchangeKey || 'roundabout');
         } else if (key === 'track') {
           app.setTool('road', { roadType: app.roadType === 10 ? 10 : 9 });
         } else if (key === 'opts') {
@@ -470,6 +473,15 @@ export class UIManager {
       } else if (btn.dataset.elev !== undefined) {
         app.setRoadElev(+btn.dataset.elev);
         this.syncTool();
+      } else if (btn.dataset.interchange) {
+        app.setInterchange(btn.dataset.interchange);
+      } else if (btn.dataset.icrot !== undefined) {
+        app.interchangeRot = +btn.dataset.icrot | 0;
+        if (app.tool !== 'interchange') app.setInterchange(app.interchangeKey || 'roundabout'); else app.rotateInterchange(0);
+        app.ui._renderSubbar && app.ui._renderSubbar();
+        this.syncTool();
+      } else if (btn.dataset.icrotDelta !== undefined) {
+        app.rotateInterchange(+btn.dataset.icrotDelta);
       } else if (btn.dataset.transit) {
         app.setTransitTool(btn.dataset.transit);
       } else if (btn.dataset.route) {
@@ -705,7 +717,8 @@ export class UIManager {
     const curEl = this._subbar.querySelector('.sub-tab-cur');
     if (curEl) {
       const rd = app.tool === 'road' ? ROAD_DEF[app.roadType] : null;
-      const tn = { signal: '红绿灯', nodeedit: '节点编辑', oneway: '单行道', laneedit: '车道' }[app.tool] || '';
+      const icNow = interchangeList().find((x) => x.key === (app.interchangeKey || 'roundabout'));
+      const tn = { signal: '红绿灯', nodeedit: '节点编辑', oneway: '单行道', laneedit: '车道', interchange: icNow ? `立交 · ${icNow.name} ${((app.interchangeRot | 0) % 4) * 90}°` : '立交' }[app.tool] || '';
       curEl.textContent = rd ? `${rd.name}${app.roadElev ? ` · 高架 ${app.roadElev} 级` : ''}` : tn;
       curEl.style.display = curEl.textContent ? '' : 'none';
     }
@@ -730,6 +743,8 @@ export class UIManager {
       else if (b.dataset.terrainRadius !== undefined) on = +b.dataset.terrainRadius === (app.terrainRadius || 3);
       else if (b.dataset.terrainStrength !== undefined) on = +b.dataset.terrainStrength === (app.terrainStrength || 1);
       else if (b.dataset.policy !== undefined) on = !!(app.city && app.city.policies && app.city.policies[b.dataset.policy]);
+      else if (b.dataset.interchange !== undefined) on = app.tool === 'interchange' && (app.interchangeKey || 'roundabout') === b.dataset.interchange;
+      else if (b.dataset.icrot !== undefined) on = ((app.interchangeRot | 0) % 4) === +b.dataset.icrot;
       b.classList.toggle('on', on);
     });
   }
@@ -762,17 +777,19 @@ export class UIManager {
     // 交通大类：工具 / 道路类型变化时自动切到对应 TAB（选轨道→轨道；红绿灯/单行道/车道/节点编辑→精细编辑；切回普通道路→道路），
     //   用户手动点 TAB 时不会被强制弹回
     let tabRedraw = false;
-    if (this._subOpen === 'road') {
+    const cat = catOf(app.tool);
+    // 工具大类变化（点按钮 / 按快捷键）→ 自动展开对应细类面板（inspect/demolish 收起）
+    const toolChanged = app.tool !== this._lastTool;
+    const catChanged = cat !== this._lastCat;
+    if (cat === 'road' && toolChanged) {
+      // 进入交通大类或工具变化时同步自动选 TAB（例如 setInterchange 在 _subOpen 还没展开时切换工具）
       if (this._subTabManual) this._subTabManual = false;
       else {
         const auto = roadTabFor(app, { tool: this._lastTool, roadType: this._lastRoadType });
         if (auto && auto !== this._subTab) { this._subTab = auto; tabRedraw = true; }
       }
     }
-    // 工具大类变化（点按钮 / 按快捷键）→ 自动展开对应细类面板（inspect/demolish 收起）
-    const cat = catOf(app.tool);
-    const toolChanged = app.tool !== this._lastTool;
-    if (cat !== this._lastCat || (toolChanged && this._subOpen === cat)) {
+    if (catChanged || (toolChanged && this._subOpen === cat)) {
       this._lastCat = cat;
       this._lastTool = app.tool;
       if (cat !== this._lastCatPrev) {

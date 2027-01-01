@@ -16,6 +16,7 @@ import { DAY, normHour } from './daytime.js';
 import { POLICY_LIST, POLICY_BY_KEY, defaultPolicies, normalizePolicies, policyEffects, canTogglePolicy } from './policy.js';
 import { FIRE, normalizeFire, fireRisk, fireFightProgress, fireSpreads } from './disaster.js';
 import { TOURISM, tourismModel, tourismHappy } from './tourism.js';
+import { isDual, dirAxis, overAxisOf, overNode, cellOfNode, isOverNode, trafficMaskOf, layerOnAxis, layerLinkOk, axisType } from './overpass.js';
 
 const TAU = TRAFFIC.tau;
 const BPR_K = TRAFFIC.bprK;
@@ -150,6 +151,15 @@ export class City {
     // 红绿灯状态：0 = 非路口/非代表格；1 = 开启（路口默认自动开启）；2 = 玩家手动关闭（保留路口，不参与信号控制）
     //   注：一个路口可能由多个相邻的 ≥3 臂路口格组成（斜路/曲线交叉），只在「路口簇代表格」上记信号状态
     this.signal = new Uint8Array(N);
+    // 跨线桥面层（立体交叉）：同一格可同时有「地面道路」与「跨线桥面」，两层互不连通。
+    //   over[i] = 桥面道路类型（0 = 无；非 0 即双层交叉格）
+    //   overElev[i] = 桥面高度级别 1..ELEV.levels（桥面高程 = hgt[i] + overElev * ELEV.height）
+    //   overAxis[i] = 桥面走向：0 = 沿 x（东西），1 = 沿 z（南北）；地面道路沿另一轴穿过
+    this.over = new Uint8Array(N);
+    this.overElev = new Uint8Array(N);
+    this.overAxis = new Uint8Array(N);
+    this.overMask = new Uint8Array(N); // 桥面层 4 向路臂（由 _rebuildRoadMasks 计算）
+    this.icMask = new Uint8Array(N);   // 1 = 该格属于立交模板（内部路口已按立交关闭红绿灯，渲染不画信号灯杆）
     // 轨道连通掩码（仅同类型轨道格互连；轨道不参与普通道路的 roadMask）
     this.trackMask = new Uint8Array(N);
     // 路口簇：juncRep[cell] = 该路口簇的代表格（非路口格 = -1）；juncMask[cell] = 簇内全部路臂的并集
@@ -274,19 +284,20 @@ export class City {
     this._inflow = { R: 0 };
     this._outflow = { R: 0 };
 
-    // 交通分配工作区
-    this._dist = new Float32Array(N);
-    this._predEdge = new Int32Array(N);
-    this._predNode = new Int32Array(N);
-    this._stamp = new Int32Array(N);
+    // 交通分配工作区（节点数 2N：0..N-1 = 地面/高架节点，N..2N-1 = 跨线桥面节点）
+    const NN = N * 2;
+    this._dist = new Float32Array(NN);
+    this._predEdge = new Int32Array(NN);
+    this._predNode = new Int32Array(NN);
+    this._stamp = new Int32Array(NN);
     this._stampId = 1;
     this._curStamp = 0;
     this._heap = new MinHeap(4096);
     this._edgeFlow = new Float32Array(0);
     this._borderFlow = new Float32Array(N);
-    this._distBorder = new Float32Array(N).fill(Infinity);
-    this._nextEdge = new Int32Array(N).fill(-1);
-    this._comp = new Int32Array(N).fill(-1);
+    this._distBorder = new Float32Array(NN).fill(Infinity);
+    this._nextEdge = new Int32Array(NN).fill(-1);
+    this._comp = new Int32Array(NN).fill(-1);
     this._scanned = new Uint8Array(N);
     this._queue = new Int32Array(N);
     this._hasFlow = false;
@@ -622,6 +633,7 @@ export class City {
     if (this.road[i]) {
       if (this.roadStroke[i]) this._dropStrokesAt(i); // 同时把该格从曲线笔画里摘掉，避免笔画把被冲掉的路画回来
       this.road[i] = 0; this.roadElev[i] = 0; this.signal[i] = 0;
+      this.over[i] = 0; this.overElev[i] = 0; this.overAxis[i] = 0;
       this.roadStroke[i] = 0;
       cleared.road++;
       // 记录被冲掉的道路格，稍后在 terrainEdit 收尾统一清理失去临街条件的分区
@@ -767,7 +779,10 @@ export class City {
     }
     const old = this.road[i];
     const oldElev = this.roadElev[i] | 0;
+    const oldOver = this.over ? (this.over[i] | 0) : 0;
     if (old === type && oldElev === elev) return { ok: false, reason: '' };
+    // 双层交叉格：地面层不能改成高架（桥面已占用上方空间）
+    if (oldOver && type !== 0 && elev > 0) return { ok: false, reason: '该格是立交交叉格（已有跨线桥面），地面层不能改成高架' };
     // 拆掉 / 改等级 / 改高度：该格不再属于旧笔画 → 先从旧笔画摘掉（否则旧笔画仍会把它画回来，
     // 新笔画再登记一次就叠成两层，表现为「同一条路能重复铺」）。
     if (this.roadStroke[i]) this._dropStrokesAt(i);
@@ -777,6 +792,10 @@ export class City {
       this.roadDir[i] = 0;
       this.roadLanes[i] = 0;
       this.signal[i] = 0;
+      // 拆地面路时，该格上的跨线桥面一并清除（双层交叉格整体拆除）
+      this.over[i] = 0;
+      this.overElev[i] = 0;
+      this.overAxis[i] = 0;
       this.money -= 40;
       // 拆掉道路后，经过它的公交线路（站点线路）可能断开 → 自动作废受影响的线路
       if (this.routes && this.routes.length) { this.pruneRoutes(); this.dirty.transit = true; }
@@ -2449,28 +2468,53 @@ export class City {
       for (let y = y0; y < y0 + PARCEL; y++) { const row = y * GRID; for (let x = x0; x < x0 + PARCEL; x++) owns[row + x] = 1; }
     }
     // 普通道路连通：轨道格不参与 roadMask（轨道紧邻道路不会被误判成路口/路臂；轨道与道路互不相交）
+    // ---- 分层连通（立体交叉）：同一格可以有两层互不连通的路面 ----
+    //   · 地面层：普通道路（roadElev=0）、双层交叉格的地面层（只沿「垂直桥面轴」的方向连通）
+    //   · 高架层：roadElev>0 的普通格子（只沿同一高度级的邻格连通；双层格的地面层不能接高架）
+    //   · 桥面层：over[i]>0 的跨线桥面（只沿桥面轴连通；只与桥面 / 同高度高架相通，不与地面连通）
+    const omask = this.overMask || (this.overMask = new Uint8Array(N));
+    omask.fill(0);
+    const dualOf = (j) => (this.over && this.over[j] > 0);
+    /** 某格沿轴 axis 的路臂属于哪一层：-1 无 / 0 地面 / 1 高架 / 2 桥面 */
+    const layerOf = (j, axis) => (owns[j] ? layerOnAxis(this, j, axis) : -1);
+    /** 同轴相邻两格能否连通（分层规则见 overpass.layerLinkOk） */
+    const linkOk = (i, j, axis) => layerLinkOk(this, i, j, axis);
     const has = (i) => owns[i] && road[i] && !isTrackRoad(road[i]);
+    // 逐格：对每个轴分别决定是否连通，再写入对应层的掩码（桥面层写 omask，其余写 mask）
+    const setArm = (i, axis, bitPos, bitNeg) => {
+      // bitPos = 朝 +轴 方向（E / S）的路臂位，bitNeg = 朝 -轴 方向（W / N）的路臂位
+      if (layerOf(i, axis) === 2) { omask[i] |= (bitPos | bitNeg); return; }
+      mask[i] |= (bitPos | bitNeg);
+    };
     for (let y = 0; y < GRID; y++) {
       for (let x = 0; x < GRID; x++) {
         const i = y * GRID + x;
         if (!has(i)) continue;
-        const hasN = y > 0 && has(i - GRID) ? 1 : 0;
-        const hasE = x < GRID - 1 && has(i + 1) ? 1 : 0;
-        const hasS = y < GRID - 1 && has(i + GRID) ? 1 : 0;
-        const hasW = x > 0 && has(i - 1) ? 1 : 0;
-        if (hasN) { mask[i] |= 1; mask[i - GRID] |= 4; }
-        if (hasE) { mask[i] |= 2; mask[i + 1] |= 8; }
-        if (hasS) { mask[i] |= 4; mask[i + GRID] |= 1; }
-        if (hasW) { mask[i] |= 8; mask[i - 1] |= 2; }
-        // 棋盘歧义：N 与 E 都相连但各自没有延伸 → 选优先级（0 默认 N）
-        if (link && (hasN && hasE && !hasS && !hasW)) {
-          const n2 = y > 1 && has(i - 2 * GRID);
-          const e2 = x < GRID - 2 && has(i + 2);
+        // 横向轴（axis=0）：邻格在 x±1
+        if (x < GRID - 1) {
+          const j = i + 1;
+          if (linkOk(i, j, 0)) { setArm(i, 0, 2, 0); setArm(j, 0, 0, 8); }
+        }
+        // 纵向轴（axis=1）：邻格在 y±1
+        if (y < GRID - 1) {
+          const j = i + GRID;
+          if (linkOk(i, j, 1)) { setArm(i, 1, 4, 0); setArm(j, 1, 0, 1); }
+        }
+      }
+    }
+    // 棋盘歧义（仅地面层 / 普通格）：N 与 E 同时有路但各自没有延伸 → 按 link 优先级取其一
+    if (link) {
+      for (let y = 1; y < GRID - 1; y++) {
+        for (let x = 1; x < GRID - 1; x++) {
+          const i = y * GRID + x;
+          if (!has(i) || dualOf(i) || (this.roadElev[i] | 0) > 0) continue;
+          const m0 = mask[i];
+          if (!(m0 & 1) || !(m0 & 2) || (m0 & 4) || (m0 & 8)) continue;
+          const n2 = has(i - 2 * GRID) && (mask[i - GRID] & 1);
+          const e2 = has(i + 2) && (mask[i + 1] & 2);
           if (!n2 && !e2 && link[i] === 2) {
-            mask[i] &= ~1;
-            mask[i - GRID] &= ~4;
-            mask[i] |= 2;
-            mask[i + 1] |= 8;
+            mask[i] &= ~1; mask[i - GRID] &= ~4;
+            mask[i] |= 2; mask[i + 1] |= 8;
           }
         }
       }
@@ -2501,6 +2545,7 @@ export class City {
         if (bits < 3) continue;
         // 轨道格不参与“路口升级到更高等级”（轨道与道路不相交；轨道之间也不升级）
         if (isTrackRoad(road[i])) continue;
+        if (dualOf(i)) continue; // 双层交叉格：两层各自直行，不按路口提级
         let mx = road[i], mxR = roadRank(road[i]);
         const up = (j) => { const t = road[j]; if (t && !isTrackRoad(t)) { const r = roadRank(t); if (r > mxR) { mxR = r; mx = t; } } };
         if (m & 1) up(i - GRID);
@@ -2524,6 +2569,7 @@ export class City {
     clusters.length = 0;
     const isJuncBase = (i) => {
       if (!has(i)) return false;
+      if (dualOf(i)) return false; // 双层交叉格：跨线桥 + 地面路 → 不是平面路口（无红绿灯）
       const m = mask[i];
       const bits = (m & 1 ? 1 : 0) + (m & 2 ? 1 : 0) + (m & 4 ? 1 : 0) + (m & 8 ? 1 : 0);
       if (bits < 3) return false;
@@ -2637,6 +2683,12 @@ export class City {
     for (let k = 0; k < this.ownedMapList.length; k++) {
       const i = this.ownedMapList[k];
       const m = mask[i];
+      if (dualOf(i)) {
+        if (!owns[i]) { disp[i] = 0; this.roadRender[i] = 0; continue; }
+        disp[i] = road[i] || this.over[i];
+        this.roadRender[i] = (this.overAxis[i] | 0) === 0 ? 1 : 2;
+        continue;
+      }
       if (!m || !owns[i]) { disp[i] = 0; if (!m) this.roadRender[i] = 0; continue; }
       let d = road[i], dR = roadRank(d);
       if (!isTrackRoad(road[i])) {
@@ -2755,6 +2807,7 @@ export class City {
   /** 单行规则：从 a 格驶向相邻的 b 格是否允许（a/b 都必须允许沿 a→b 方向通行） */
   _canTravel(a, b) {
     const dir = this.roadDir;
+    if (a >= N || b >= N) return true; // 跨线桥面节点无单行/车道覆盖
     if (!dir || (!dir[a] && !dir[b])) return true;
     const d = b === a + 1 ? 2 : b === a + GRID ? 4 : b === a - 1 ? 8 : b === a - GRID ? 1 : 0;
     if (!d) return true;
@@ -2768,91 +2821,101 @@ export class City {
     this._rebuildRoadMasks();
     const owns = this._ownedMapMask;
     const road = this.road, mask = this.roadMask;
+    const over = this.over, overElev = this.overElev, overAxis = this.overAxis, omask = this.overMask;
     const ML = this.ownedMapList;
-    let cells = 0;
-    for (let k = 0; k < ML.length; k++) if (road[ML[k]] && !isTrackRoad(road[ML[k]])) cells++;
-    let ec = 0;
-    const deg = new Uint8Array(N);
+    const NN = N * 2;
+    const dualOf = (i) => over[i] > 0;
+    // 节点编号：0..N-1 = 地面/高架节点（cell）；N..2N-1 = 跨线桥面节点（N + cell）
+    const typeOfNode = (nid) => (nid >= N ? over[nid - N] : road[nid]);
+    let cells = 0, overCells = 0;
     for (let k = 0; k < ML.length; k++) {
       const i = ML[k];
-      if (!road[i] || isTrackRoad(road[i])) continue; // 轨道不参与汽车路网（避免车/通勤/拥堵走上轨道）
-      const x = i % GRID, y = (i / GRID) | 0;
-      if (!mask[i]) continue;
-      if ((mask[i] & 2) && x < GRID - 1 && road[i + 1] && !isTrackRoad(road[i + 1])) { ec++; deg[i]++; deg[i + 1]++; }
-      if ((mask[i] & 4) && y < GRID - 1 && road[i + GRID] && !isTrackRoad(road[i + GRID])) { ec++; deg[i]++; deg[i + GRID]++; }
+      if (road[i] && !isTrackRoad(road[i])) cells++;
+      if (dualOf(i)) overCells++;
     }
-    const eA = new Int32Array(ec);
-    const eB = new Int32Array(ec);
-    const eTime = new Float32Array(ec);
-    const eCap = new Float32Array(ec);
-    const eType = new Uint8Array(ec);
-    let k = 0;
+    // ---- 收集边（先入 JS 数组再转 TypedArray：边数 ≤ ~2×(N + overCells)）----
+    const eA = [], eB = [], eTime = [], eCap = [], eType = [];
+    const deg = new Uint8Array(NN);
+    const sigAt = (i, j) => (this.signal[i] === 1 || (this.juncRep && this.juncRep[i] >= 0 && this.signal[this.juncRep[i]] === 1) || this.signal[j] === 1 || (this.juncRep && this.juncRep[j] >= 0 && this.signal[this.juncRep[j]] === 1));
+    const pushEdge = (a, b, ta, tb, sigHere, lanesF) => {
+      eA.push(a); eB.push(b);
+      eTime.push(Math.min(ROAD_DEF[ta].time, ROAD_DEF[tb].time) + (sigHere ? SIGNAL.waitMin : 0));
+      eCap.push(Math.min(ROAD_DEF[ta].cap, ROAD_DEF[tb].cap) * (sigHere ? SIGNAL.capMul : 1) * lanesF);
+      eType.push(Math.min(ta, tb));
+      deg[a]++; deg[b]++;
+    };
+    // 该邻格在「该方向」上是否属于普通路面（不是双层格的桥面层）——桥面层单独用 over 节点连边
+    const nbrIsOver = (j, axis) => dualOf(j) && (overAxis[j] | 0) === axis;
     for (let q = 0; q < ML.length; q++) {
-      {
-        const i = ML[q];
-        const m = mask[i];
-        if (!m) continue;
-        const ra = road[i];
-        const trackA = isTrackRoad(ra);
-        if ((m & 2) && !trackA) {
-          const j = i + 1, rb = road[j];
-          if (!rb || isTrackRoad(rb)) { /* 不连轨道 */ } else {
-          eA[k] = i; eB[k] = j;
-          const sigHere = this.signal[i] === 1 || (this.juncRep && this.juncRep[i] >= 0 && this.signal[this.juncRep[i]] === 1) || this.signal[j] === 1 || (this.juncRep && this.juncRep[j] >= 0 && this.signal[this.juncRep[j]] === 1);
-          eTime[k] = Math.min(ROAD_DEF[ra].time, ROAD_DEF[rb].time) + (sigHere ? SIGNAL.waitMin : 0);
-          eCap[k] = Math.min(ROAD_DEF[ra].cap, ROAD_DEF[rb].cap) * (sigHere ? SIGNAL.capMul : 1) * this._laneCapFactor(i, j);
-          eType[k] = Math.min(ra, rb);
-          k++;
-          }
-        }
-        if ((m & 4) && !trackA) {
-          const j = i + GRID, rb = road[j];
-          if (!rb || isTrackRoad(rb)) { /* 不连轨道 */ } else {
-          eA[k] = i; eB[k] = j;
-          const sigHere = this.signal[i] === 1 || (this.juncRep && this.juncRep[i] >= 0 && this.signal[this.juncRep[i]] === 1) || this.signal[j] === 1 || (this.juncRep && this.juncRep[j] >= 0 && this.signal[this.juncRep[j]] === 1);
-          eTime[k] = Math.min(ROAD_DEF[ra].time, ROAD_DEF[rb].time) + (sigHere ? SIGNAL.waitMin : 0);
-          eCap[k] = Math.min(ROAD_DEF[ra].cap, ROAD_DEF[rb].cap) * (sigHere ? SIGNAL.capMul : 1) * this._laneCapFactor(i, j);
-          eType[k] = Math.min(ra, rb);
-          k++;
-          }
-        }
+      const i = ML[q];
+      const ra = road[i];
+      if (!ra || isTrackRoad(ra)) continue;
+      const x = i % GRID, y = (i / GRID) | 0;
+      const m = mask[i];
+      if ((m & 2) && x < GRID - 1 && road[i + 1] && !isTrackRoad(road[i + 1]) && !nbrIsOver(i + 1, 0)) {
+        const j = i + 1, rb = road[j];
+        pushEdge(i, j, ra, rb, sigAt(i, j), this._laneCapFactor(i, j));
+      }
+      if ((m & 4) && y < GRID - 1 && road[i + GRID] && !isTrackRoad(road[i + GRID]) && !nbrIsOver(i + GRID, 1)) {
+        const j = i + GRID, rb = road[j];
+        pushEdge(i, j, ra, rb, sigAt(i, j), this._laneCapFactor(i, j));
       }
     }
-    const off = new Int32Array(N + 1);
-    for (let i = 0; i < N; i++) off[i + 1] = off[i] + deg[i];
-    const adjE = new Int32Array(2 * ec);
-    const adjN = new Int32Array(2 * ec);
-    const cur = new Int32Array(N);
+    // 桥面层边：沿桥面轴连到「桥面节点（同高度）」或「高架节点（高度差 ≤ 1 级）」；无红绿灯、无单行/车道覆盖
+    for (let q = 0; q < ML.length; q++) {
+      const i = ML[q];
+      if (!dualOf(i)) continue;
+      const x = i % GRID, y = (i / GRID) | 0;
+      const om = omask[i];
+      const ta = over[i];
+      const oe = overElev[i] | 0;
+      const linkSide = (j, dirBit, oppBit) => {
+        if (!(om & dirBit)) return;
+        if (dualOf(j) && (overAxis[j] | 0) === (overAxis[i] | 0) && (omask[j] & oppBit) && (overElev[j] | 0) === oe) {
+          pushEdge(N + i, N + j, ta, over[j], false, 1);
+        } else if (!dualOf(j) && road[j] && !isTrackRoad(road[j]) && Math.abs((this.roadElev[j] | 0) - oe) <= 1) {
+          pushEdge(N + i, j, ta, road[j], false, 1);
+        }
+      };
+      if (x < GRID - 1) linkSide(i + 1, 2, 8);
+      if (y < GRID - 1) linkSide(i + GRID, 4, 1);
+      if (x > 0) linkSide(i - 1, 8, 2);
+      if (y > 0) linkSide(i - GRID, 1, 4);
+    }
+    const ec = eA.length;
+    const off = new Int32Array(NN + 1);
+    for (let i = 0; i < NN; i++) off[i + 1] = off[i] + deg[i];
+    const adjE = new Int32Array(ec * 2);
+    const adjN = new Int32Array(ec * 2);
+    const cur = new Int32Array(NN);
     for (let e = 0; e < ec; e++) {
       const a = eA[e], b = eB[e];
       adjE[off[a] + cur[a]] = e; adjN[off[a] + cur[a]] = b; cur[a]++;
       adjE[off[b] + cur[b]] = e; adjN[off[b] + cur[b]] = a; cur[b]++;
     }
-    this.edge = { eA, eB, eTime, eCap, eType, eCount: ec, off, adjE, adjN, deg };
-    this.network.cells = cells;
+    this.edge = { eA: Int32Array.from(eA), eB: Int32Array.from(eB), eTime: Float32Array.from(eTime), eCap: Float32Array.from(eCap), eType: Uint8Array.from(eType), eCount: ec, off, adjE, adjN, deg };
+    this.network.cells = cells + overCells;
     this.network.edges = ec;
-    this.network.length = cells;
+    this.network.length = cells + overCells;
 
     // 外部连接口（城市出入口）：必须在“已购边界”且有道路通到边界；没有连接就没有人/车进出
     this._rebuildConnections();
     const connMask = this._connMask;
 
-    // 连通分量（BFS）：border = 该分量是否包含至少一个外部连接口（能对外通勤/进出）
+    // 连通分量（BFS，按节点）：border = 该分量是否包含至少一个外部连接口（能对外通勤/进出）
     const comp = this._comp;
-    comp.fill(-1);
+    comp.fill(-1, 0, NN);
     const q = this._queue;
     let nc = 0;
     const compList = [];
-    for (let kk = 0; kk < ML.length; kk++) {
-      const i = ML[kk];
-      if (!road[i] || isTrackRoad(road[i]) || comp[i] !== -1) continue;
+    const bfs = (start) => {
       let qh = 0, qt = 0;
-      q[qt++] = i; comp[i] = nc;
+      q[qt++] = start; comp[start] = nc;
       let size = 0, border = false;
       while (qh < qt) {
         const u = q[qh++];
         size++;
-        if (connMask[u]) border = true; // 该分量有连接到外部，才可对外
+        if (connMask[u >= N ? u - N : u]) border = true;
         for (let p = off[u]; p < off[u + 1]; p++) {
           const v = adjN[p];
           if (comp[v] === -1) { comp[v] = nc; q[qt++] = v; }
@@ -2860,16 +2923,20 @@ export class City {
       }
       compList.push({ id: nc, size, border });
       nc++;
+    };
+    for (let kk = 0; kk < ML.length; kk++) {
+      const i = ML[kk];
+      if (road[i] && !isTrackRoad(road[i]) && comp[i] === -1) bfs(i);
+      if (dualOf(i) && comp[N + i] === -1) bfs(N + i);
     }
     this.network.comps = nc;
     this.network.compList = compList;
 
-    // 连接口多源 Dijkstra：每个道路格到最近“外部连接口”的自由流时间 + 下一跳
-    //   （只有连接口为 0 源；没有连接时所有 distB = Infinity → 无外部通勤车流/岗位）
+    // 连接口多源 Dijkstra：每个节点到最近“外部连接口”的自由流时间 + 下一跳
     const distB = this._distBorder;
     const nextE = this._nextEdge;
-    distB.fill(Infinity);
-    nextE.fill(-1);
+    distB.fill(Infinity, 0, NN);
+    nextE.fill(-1, 0, NN);
     const heap = this._heap;
     heap.clear();
     for (let kk = 0; kk < ML.length; kk++) {
@@ -2903,7 +2970,11 @@ export class City {
     // 车道有向图（车辆寻路用）：与路网图同步重建；路网/设施变化会改变签名，车辆系统据此刷新候选池
     buildLaneGraph(this);
     let ms = (ec * 131 + this.network.cells * 7) | 0;
-    for (let k = 0; k < ML.length; k++) { const i = ML[k]; if (road[i]) ms = (ms * 31 + i + road[i] * 17 + (this.roadElev ? this.roadElev[i] * 131 : 0) + (this.roadDir ? this.roadDir[i] * 71 : 0) + (this.roadLanes ? this.roadLanes[i] * 43 : 0) + (this.signal[i] * 53)) | 0; }
+    for (let k = 0; k < ML.length; k++) {
+      const i = ML[k];
+      if (road[i]) ms = (ms * 31 + i + road[i] * 17 + (this.roadElev ? this.roadElev[i] * 131 : 0) + (this.roadDir ? this.roadDir[i] * 71 : 0) + (this.roadLanes ? this.roadLanes[i] * 43 : 0) + (this.signal[i] * 53)) | 0;
+      if (dualOf(i)) ms = (ms * 31 + i * 7 + over[i] * 29 + overElev[i] * 113 + overAxis[i] * 61) | 0;
+    }
     for (let k = 0; k < this.facilities.length; k++) { const f = this.facilities[k]; ms = (ms * 31 + f.type * 131 + f.x * 17 + f.y + ((f.lv | 0) || 1) * 997) | 0; }
     this._roadMetaSigVal = ms;
   }
@@ -3281,7 +3352,7 @@ export class City {
     const st = this._stamp;
     const heap = this._heap;
     heap.clear();
-    dist.fill(Infinity, 0, N);
+    dist.fill(Infinity, 0, N * 2);
     dist[src] = 0;
     st[src] = stamp;
     this._predEdge[src] = -1;
@@ -3323,12 +3394,10 @@ export class City {
       const e = pe[cur];
       if (e < 0) break;
       ef[e] += amount;
-      modArr[cur] += amount;
-      if (markArr) markArr[cur] += amount;
+      if (cur < N) { modArr[cur] += amount; if (markArr) markArr[cur] += amount; }
       cur = pn[cur];
     }
-    modArr[src] += amount;
-    if (markArr) markArr[src] += amount;
+    if (src < N) { modArr[src] += amount; if (markArr) markArr[src] += amount; }
   }
 
   _accumulateExternal(src, amount, mark) {
@@ -3545,8 +3614,8 @@ export class City {
       const c = edgeFlow[e] / eCap[e];
       if (c > maxEdgeC) maxEdgeC = c;
       const a = eA[e], b = eB[e];
-      if (c > con[a]) con[a] = c;
-      if (c > con[b]) con[b] = c;
+      if (a < N && c > con[a]) con[a] = c;
+      if (b < N && c > con[b]) con[b] = c;
     }
     const MLc = this.ownedMapList;
     for (let k = 0; k < MLc.length; k++) {
@@ -3607,10 +3676,11 @@ export class City {
     }
     const { off, adjN, adjE } = this.edge;
     const { eA, eB } = this.edge;
-    const dist = this._odDist || (this._odDist = new Float32Array(N));
-    const prev = this._odPrev || (this._odPrev = new Int32Array(N));
+    const dist = this._odDist || (this._odDist = new Float32Array(N * 2));
+    const prev = this._odPrev || (this._odPrev = new Int32Array(N * 2));
     const heap = this._odHeap || (this._odHeap = new MinHeap(1024));
-    const stArr = this._odStamp || (this._odStamp = new Int32Array(N));
+    const stArr = this._odStamp || (this._odStamp = new Int32Array(N * 2));
+    const cellOf = (nid) => (nid >= N ? nid - N : nid);
     let stampId = 0;
     for (let k = 0; k < od.length; k++) {
       if (!keep.has(k)) continue;
@@ -3625,9 +3695,10 @@ export class City {
           const nxt = eA[e] === cur ? eB[e] : eA[e];
           path.push(nxt);
           cur = nxt;
-          if (this.edge.deg[cur] === 0 || Math.min(cur % GRID, (cur / GRID) | 0, GRID - 1 - (cur % GRID), GRID - 1 - ((cur / GRID) | 0)) === 0) break;
+          const cc = cellOf(cur);
+          if (this.edge.deg[cur] === 0 || Math.min(cc % GRID, (cc / GRID) | 0, GRID - 1 - (cc % GRID), GRID - 1 - ((cc / GRID) | 0)) === 0) break;
         }
-        o.path = path.reverse(); // 从边界 → 住宅（反向显示为“进城”）
+        o.path = path.map(cellOf).reverse(); // 从边界 → 住宅（反向显示为“进城”）
         o.ext = true;
         continue;
       }
@@ -3657,7 +3728,7 @@ export class City {
       const path = [];
       if (found) {
         let cur = o.d, guard = 0;
-        while (cur >= 0 && guard++ < 300) { path.push(cur); cur = prev[cur]; }
+        while (cur >= 0 && guard++ < 300) { path.push(cellOf(cur)); cur = prev[cur]; }
         path.reverse();
       }
       o.path = path.length > 1 ? path : [o.s, o.d];
@@ -4322,7 +4393,7 @@ export class City {
     const taxI = t.jobsI * TAX_BASE.I * this.tax.I / 100 * pfx.taxMulI;
     let upRoad = 0;
     let tollCells = 0;
-    { const L = this.ownedMapList; for (let k = 0; k < L.length; k++) { const i = L[k]; if (this.road[i]) { upRoad += roadUpkeep(this.road[i], this.roadElev[i] | 0); if (this.roadTunnel[i]) upRoad += GRADE.tunnelUpkeep; const rk2 = roadRank(this.road[i]); if (rk2 >= 7) tollCells++; } } }
+    { const L = this.ownedMapList; for (let k = 0; k < L.length; k++) { const i = L[k]; if (this.road[i]) { upRoad += roadUpkeep(this.road[i], this.roadElev[i] | 0); if (this.over[i]) upRoad += roadUpkeep(this.over[i], this.overElev[i] | 0); if (this.roadTunnel[i]) upRoad += GRADE.tunnelUpkeep; const rk2 = roadRank(this.road[i]); if (rk2 >= 7) tollCells++; } } }
     let upFac = 0;
     { const L = this.ownedMapList; for (let k = 0; k < L.length; k++) { const i = L[k]; if (this.signal[i] === 1) upFac += SIGNAL.upkeep; } }
     // 部门预算：拨款倍率同时缩放该部门的设施维护费（省预算 = 少花钱但服务打折）
@@ -4428,6 +4499,7 @@ export class City {
       zone: cutZ(this.zone), road: cutM(this.road), roadLink: cutM(this.roadLink),
       strokes: this.roadStrokes.map((st) => ({ t: st.t, p: st.p, c: st.cells })),
       roadElev: cutM(this.roadElev), roadDir: cutM(this.roadDir), roadLanes: cutM(this.roadLanes), signal: cutM(this.signal),
+      over: cutM(this.over), overElev: cutM(this.overElev), overAxis: cutM(this.overAxis), icMask: cutM(this.icMask),
       fac: this.facilities.map((f) => ({ t: f.type, x: f.x, y: f.y, lv: facLvOf(f) })),
       lvl: cutZ(this.bldLvl), age: cutZF(this.bldAge), pen: cutZF(this.bldPenalty),
       dwellers: cutZ(this.dwellers),
@@ -4492,6 +4564,10 @@ export class City {
       }
       putM(s.road, this.road); putM(s.roadLink, this.roadLink);
       putM(s.roadElev, this.roadElev); putM(s.roadDir, this.roadDir); putM(s.roadLanes, this.roadLanes); putM(s.signal, this.signal);
+      if (s.icMask) putM(s.icMask, this.icMask);
+      if (s.over) putM(s.over, this.over);
+      if (s.overElev) putM(s.overElev, this.overElev);
+      if (s.overAxis) putM(s.overAxis, this.overAxis);
       putZ(s.zone, this.zone);
       putZ(s.lvl, this.bldLvl); putZ(s.age, this.bldAge); putZ(s.pen, this.bldPenalty);
       putZ(s.dwellers, this.dwellers);

@@ -3,6 +3,7 @@
 import { FAC_DEF, FAC_GROUPS, ZONE_DEF, Z_R, Z_C, Z_I, ROAD_DEF, ROAD_ORDER, ZGRID, ZCELL, ZONE_DEPTH, PARCEL, PARCEL_COUNT, LAND, COV_UNIT, FAC_MAX_LV } from '../sim/constants.js';
 import { POLICY_LIST } from '../sim/policy.js';
 import { iconSvg, TRANSIT_ICON } from './icons.js';
+import { interchangeList } from '../sim/interchange.js';
 
 function fmt(n) { return Math.round(n).toLocaleString('en-US'); }
 
@@ -16,6 +17,7 @@ function btn(attr, val, label, title, on) {
 /** 交通（道路）大类的 TAB：道路类型 / 轨道 / 走线与吸附 / 精细编辑 —— 一次只显示一个 TAB 的内容，避免面板过高 */
 export const TRAFFIC_TABS = [
   { key: 'road', label: '道路', title: '地面道路类型：街巷 / 集散·主干 / 快速·过境' },
+  { key: 'ic', label: '立交模板', title: '立交桥 / 环岛 / 互通一键铺设（环岛·跨线桥·菱形立交·苜蓿叶立交）' },
   { key: 'track', label: '轨道', title: '地铁轨 / 铁路轨（与道路同一套修路工具）' },
   { key: 'opts', label: '走线与吸附', title: '修路模式（曲线/直线）、道路高度、角度吸附、对齐、长度吸附、端点吸附' },
   { key: 'edit', label: '精细编辑', title: '红绿灯 / 节点编辑 / 单行道 / 车道 / 笔刷' },
@@ -30,6 +32,7 @@ export const TRAFFIC_TABS = [
  */
 export function roadTabFor(app, prev = {}) {
   const tool = app && app.tool;
+  if (tool === 'interchange') return 'ic';
   if (tool === 'signal' || tool === 'oneway' || tool === 'laneedit' || tool === 'nodeedit') return 'edit';
   if (tool === 'road') {
     const isTrack = app.roadType === 9 || app.roadType === 10;
@@ -59,14 +62,33 @@ export function roadSubHtml(app, tab = 'road') {
   const active = TRAFFIC_TABS.some((t) => t.key === tab) ? tab : 'road';
 
   const tabs = TRAFFIC_TABS.map((t) => `<button class="sub-tab${t.key === active ? ' on' : ''}" data-subtab="${t.key}" title="${esc(t.title)}">${t.label}</button>`).join('');
+  const icList = interchangeList();
+  const icCur = icList.find((x) => x.key === (app.interchangeKey || 'roundabout')) || icList[0];
   // TAB 栏右侧显示当前选中的道路（切到别的 TAB 也能看到当前在用哪条路）
   const curRoad = app.tool === 'road' && ROAD_DEF[app.roadType] ? ROAD_DEF[app.roadType] : null;
-  const toolName = { signal: '红绿灯', nodeedit: '节点编辑', oneway: '单行道', laneedit: '车道' }[app.tool] || '';
+  const toolName = { signal: '红绿灯', nodeedit: '节点编辑', oneway: '单行道', laneedit: '车道', interchange: `立交 · ${icCur.name} ${((app.interchangeRot | 0) % 4) * 90}°` }[app.tool] || '';
   const cur = curRoad ? `${curRoad.name}${app.roadElev ? ` · 高架 ${app.roadElev} 级` : ''}` : toolName;
   const curTip = cur ? `<span class="sub-tab-cur" title="当前选择">${esc(cur)}</span>` : '';
 
+  const icBtn = (t) => `<button class="sub-btn ic${app.tool === 'interchange' && (app.interchangeKey || 'roundabout') === t.key ? ' on' : ''}" data-interchange="${t.key}" title="${esc(`${t.name}：${t.desc}\n占地 ${t.size}×${t.size} 格 · ~${t.cells} 格路面\n左键点击路面中心一键铺设 · R 旋转 90° · 右键 / Esc 取消`)}">${esc(t.name)}<small>${t.size}×${t.size}</small></button>`;
   let pane = '';
-  if (active === 'track') {
+  if (active === 'ic') {
+    pane = `
+      <div class="sub-row">
+        <span class="sub-label">立交模板</span>
+        ${icList.map(icBtn).join('')}
+      </div>
+      <div class="sub-row">
+        <span class="sub-label">方向</span>
+        <button class="sub-btn ic${((app.interchangeRot | 0) % 4) === 0 ? ' on' : ''}" data-icrot="0" title="不旋转（0°）">0°</button>
+        <button class="sub-btn ic${((app.interchangeRot | 0) % 4) === 1 ? ' on' : ''}" data-icrot="1" title="顺时针 90°">90°</button>
+        <button class="sub-btn ic${((app.interchangeRot | 0) % 4) === 2 ? ' on' : ''}" data-icrot="2" title="顺时针 180°">180°</button>
+        <button class="sub-btn ic${((app.interchangeRot | 0) % 4) === 3 ? ' on' : ''}" data-icrot="3" title="顺时针 270°">270°</button>
+        <button class="sub-btn" data-icrot-delta="1" title="R：顺时针旋转 90°">旋转 90°</button>
+        <span class="sub-tip">${esc(icCur.name)}：${esc(icCur.desc)}</span>
+      </div>
+      <div class="sub-row sub-note"><span class="sub-tip">左键点击路面中心一键铺设（全格可建才施工；内部路口自动关闭红绿灯）；跨线桥 / 立交的交叉格是「地面层 + 跨线桥面层」上下分层、互不连通；R 旋转方向；再点其他模板可继续铺</span></div>`;
+  } else if (active === 'track') {
     pane = `
       ${row('轨道', [9, 10])}
       <div class="sub-row sub-note"><span class="sub-tip">轨道已并入路网：与道路同一套工具（拖拽 / 角度吸附 / 对齐 / 曲线 / 高架 / 撤销 / 存档）。地铁轨独立路权不堵车、可从建筑下方穿过；铁路轨走空地，可修到边界接驳城际。铺好轨道后在「交通 → 站点线路」里串联站点设线。</span></div>`;
@@ -293,7 +315,7 @@ export function subHtmlFor(cat, app, tab = 'road') {
 /** 工具 → 底栏大类（inspect / road / zone / facility / transit / demolish） */
 export function catOf(tool) {
   if (tool === 'zone' || tool === 'dezone') return 'zone';
-  if (tool === 'road' || tool === 'signal' || tool === 'oneway' || tool === 'laneedit' || tool === 'nodeedit') return 'road';
+  if (tool === 'road' || tool === 'signal' || tool === 'oneway' || tool === 'laneedit' || tool === 'nodeedit' || tool === 'interchange') return 'road';
   if (tool === 'facility') return 'facility';
   if (tool === 'transit' || tool === 'route') return 'transit';
   if (tool === 'land') return 'land';

@@ -173,3 +173,20 @@ test('地形面板按钮在 _syncSubbar 里按 terrainMode / terrainRadius / ter
   assert.ok(/class="sub-btn on"[^>]*data-terrain-radius="8"/.test(html), '半径 8 应初始高亮');
   assert.ok(/class="sub-btn on"[^>]*data-terrain-strength="0.5"/.test(html), '强度 弱 应初始高亮');
 });
+
+test('交通细类面板：立交模板 TAB —— 4 个模板 + 方向旋转按钮；interchange 工具自动切到该 TAB', () => {
+  const ic = roadSubHtml(appState({ tool: 'interchange', interchangeKey: 'diamond', interchangeRot: 1 }), 'ic');
+  for (const s of ['环岛', '跨线桥', '菱形立交', '苜蓿叶立交']) assert.ok(ic.includes(s), `立交模板 TAB 应包含「${s}」`);
+  assert.ok(ic.includes('data-interchange="diamond"') && ic.includes('data-interchange="clover"'));
+  assert.ok(/class="sub-btn ic on"[^>]*data-interchange="diamond"/.test(ic), '当前模板应高亮');
+  assert.ok(/class="sub-btn ic on"[^>]*data-icrot="1"/.test(ic), '当前方向 90° 应高亮');
+  assert.ok(ic.includes('data-icrot-delta="1"'), '应有旋转按钮');
+  // 立交模板 TAB 只显示模板/方向，不混入道路类型或红绿灯
+  const pane = ic.replace(/<div class="sub-tabs">[\s\S]*?<\/div>/, '');
+  assert.ok(!pane.includes('data-road="1"') && !pane.includes('data-tool="signal"'), '立交模板 TAB 不应显示道路类型/工具');
+  // 工具 → TAB 自动选择
+  assert.equal(roadTabFor({ tool: 'interchange' }, { tool: 'road', roadType: 1 }), 'ic');
+  assert.equal(catOf('interchange'), 'road', '立交模板归在交通大类');
+  // TAB 上有当前选择提示
+  assert.ok(ic.includes('立交 · 菱形立交 90°'), 'TAB 栏应显示当前立交模板与旋转角度');
+});

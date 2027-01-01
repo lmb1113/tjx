@@ -114,7 +114,11 @@ class LaneHeap {
  */
 export function buildLaneGraph(city) {
   const g = city._lane || (city._lane = {});
-  const road = city.road, mask = city.roadMask;
+  const road = city.road, over = city.over, overMask = city.overMask, overAxis = city.overAxis;
+  const dualOf = (i) => !!(over && over[i] > 0);
+  // 合并掩码：双层交叉格 = 地面层路臂（roadMask，垂直轴）| 桥面层路臂（overMask，桥面轴）
+  const mask = city.roadMask;
+  const cm = (i) => mask[i] | (dualOf(i) ? overMask[i] : 0);
   const nc = N * 4;
   if (!g.nodeOk) g.nodeOk = new Uint8Array(nc);
   const nodeOk = g.nodeOk;
@@ -123,37 +127,51 @@ export function buildLaneGraph(city) {
   const cells = [];
   for (let k = 0; k < ML.length; k++) {
     const i = ML[k];
-    if (road[i] && mask[i] && !isTrackRoad(road[i])) cells.push(i); // 轨道不进入汽车车道图
+    if (road[i] && cm(i) && !isTrackRoad(road[i])) cells.push(i); // 轨道不进入汽车车道图
   }
   // 节点有效性：incoming 方向 opp(d) 有路
   for (let k = 0; k < cells.length; k++) {
-    const i = cells[k], m = mask[i];
+    const i = cells[k], m = cm(i);
     for (let d = 0; d < 4; d++) if (m & BIT[(d + 2) & 3]) nodeOk[i * 4 + d] = 1;
   }
   const eFrom = [], eTo = [], eLen = [], eOutCell = [], eTurn = [];
   const deg = g.deg && g.deg.length === nc ? g.deg : (g.deg = new Int32Array(nc));
   deg.fill(0);
   for (let k = 0; k < cells.length; k++) {
-    const i = cells[k], m = mask[i];
+    const i = cells[k], m = cm(i);
     const x = i % GRID, y = (i / GRID) | 0;
+    const dualI = dualOf(i);
+    const oa = dualI ? (overAxis[i] | 0) : -1;
     for (let din = 0; din < 4; din++) {
       const from = i * 4 + din;
       if (!nodeOk[from]) continue;
       for (let dout = 0; dout < 4; dout++) {
         if (!(m & BIT[dout])) continue;
+        // 双层交叉格：两层各自直行，格内不能换轴/转弯（只能 din === dout）
+        if (dualI && dout !== din) continue;
         const nx = x + DX[dout], ny = y + DY[dout];
         if (nx < 0 || ny < 0 || nx >= GRID || ny >= GRID) continue;
         const j = ny * GRID + nx;
-        if (!road[j] || !mask[j] || isTrackRoad(road[j])) continue;
-        // 单行道：从 i 驶向 j 必须同时满足 i/j 的单行方向（否则禁止这条边）
+        if (!road[j] || !cm(j) || isTrackRoad(road[j])) continue;
+        // 双层交叉格：直行方向必须走桥面轴/地面轴对应的那层；且邻格在该轴要有对应路臂
+        if (dualI) {
+          const ax = (dout === 1 || dout === 3) ? 0 : 1;
+          if (ax === oa) { if (!(overMask[i] & BIT[dout])) continue; }
+          else { if (!(mask[i] & BIT[dout])) continue; }
+        }
+        // 单行道：从 i 驶向 j 必须同时满足 i/j 的单行方向（否则禁止这条边）；
+        // 双层交叉格的桥面层不受地面层单行方向约束
         if (city.roadDir) {
           const bit = BIT[dout];
-          if ((city.roadDir[i] && city.roadDir[i] !== bit) || (city.roadDir[j] && city.roadDir[j] !== bit)) continue;
+          const oi = onOverAt(city, i, dout), oj = onOverAt(city, j, dout);
+          if ((!oi && city.roadDir[i] && city.roadDir[i] !== bit) || (!oj && city.roadDir[j] && city.roadDir[j] !== bit)) continue;
         }
         const to = j * 4 + dout;
         if (!nodeOk[to]) continue;
         const turn = dout === din ? 0 : dout === ((din + 1) & 3) ? 1 : dout === ((din + 3) & 3) ? 2 : 3;
-        const R = Math.min(ROAD_TURN[road[i]] || 0.6, ROAD_TURN[road[j]] || 0.6);
+        const ti = dualI && ((dout === 1 || dout === 3) ? 0 : 1) === oa ? over[i] : road[i];
+        const tj = dualOf(j) && (((dout === 1 || dout === 3) ? 0 : 1) === (overAxis[j] | 0)) ? over[j] : road[j];
+        const R = Math.min(ROAD_TURN[ti] || 0.6, ROAD_TURN[tj] || 0.6);
         let len;
         if (turn === 0) len = 1;
         else if (turn === 3) len = 0.9;
@@ -188,12 +206,30 @@ export function buildLaneGraph(city) {
   return g;
 }
 
+/** 边的「驶入 j 的方向」：eTo[e] = j*4 + dout */
+const eToDir = (e, j) => (e % 4);
+/** 某格沿行进方向 d 是否位于桥面层（双层交叉格 + 方向与桥面轴一致） */
+function onOverAt(city, cell, d) {
+  const over = city.over;
+  return !!(over && over[cell] > 0) && (((d === 1 || d === 3) ? 0 : 1) === (city.overAxis[cell] | 0));
+}
+
+/** 某节点 (cell*4+d) 在行进方向 d 上所用的道路类型：双层交叉格按轴取桥面/地面 */
+function typeAt(city, cell, d) {
+  const over = city.over;
+  if (over && over[cell] > 0) {
+    const ax = (d === 1 || d === 3) ? 0 : 1;
+    if ((city.overAxis[cell] | 0) === ax) return over[cell];
+  }
+  return city.road[cell];
+}
+
 /** 一条边的代价（寻路用） */
 function edgeCost(city, road, con, truck, bias, e, eOutCell, eTurn, eLen) {
   const j = eOutCell[e];
-  const rd = ROAD_DEF[road[j]] || ROAD_DEF[1];
+  const rd = ROAD_DEF[typeAt(city, j, eToDir(e, j))] || ROAD_DEF[1];
   let c = eLen[e] * (26 / Math.max(8, rd.speed));
-  if (city.roadElev && city.roadElev[j]) c *= 1.05;
+  if ((city.roadElev && city.roadElev[j]) || (city.over && city.over[j] > 0)) c *= 1.05;
   if (truck && (rd.lanes <= 1 || rd.pedestrian)) c *= 4.0;
   const turn = eTurn[e];
   // 转向代价：左转 0.5 / 右转 0.1 / 掉头（turn=3）6.0 —— 掉头只作最后手段，
@@ -221,6 +257,10 @@ export function findRoadRoute(city, from, to, opts = {}) {
   const nodeOk = g.nodeOk, starts = g.adjStart, AE = g.adjE;
   const eFrom = g.eFrom, eTo = g.eTo, eLen = g.eLen, eOutCell = g.eOutCell, eTurn = g.eTurn;
   const road = city.road, con = city.congestion;
+  const over = city.over;
+  const dualOf = (i) => !!(over && over[i] > 0);
+  const mask = city.roadMask;
+  const cm = (i) => mask[i] | (dualOf(i) ? city.overMask[i] : 0);
   const stamp = g.stamp, dist = g.dist, prevN = g.prevN;
   const sid = ++g._sid;
   const heap = g.heap;
@@ -231,25 +271,33 @@ export function findRoadRoute(city, from, to, opts = {}) {
   const bias = opts.bias || 0;
   const truck = !!opts.truck;
   const noFirst = opts.noFirst !== undefined ? opts.noFirst : -1; // 第一步不许走向这个格（绕圈返程：不原路折返）
-  const m0 = city.roadMask[from];
+  const m0 = cm(from);
   if (!m0) return null;
   const fx = from % GRID, fy = (from / GRID) | 0;
   // 起点：直接松弛“第一步”（从 from 向任一可通方向驶出到相邻格 j），初始状态不再区分驶入方向
   let seeded = 0;
+  // 双层交叉格：起点的直行方向受自身两层路臂约束
+  const dualFrom = dualOf(from), oaFrom = dualFrom ? (city.overAxis[from] | 0) : -1;
   for (let dout = 0; dout < 4; dout++) {
     if (!(m0 & BIT[dout])) continue;
+    if (dualFrom) {
+      const ax = (dout === 1 || dout === 3) ? 0 : 1;
+      if (ax === oaFrom) { if (!(city.overMask[from] & BIT[dout])) continue; }
+      else if (!(mask[from] & BIT[dout])) continue;
+    }
     const nx = fx + DX[dout], ny = fy + DY[dout];
     if (nx < 0 || ny < 0 || nx >= GRID || ny >= GRID) continue;
     const j = ny * GRID + nx;
     if (j === noFirst) continue; // 绕圈返程：第一步不回头
-    if (!road[j] || !city.roadMask[j] || isTrackRoad(road[j])) continue;
+    if (!road[j] || !cm(j) || isTrackRoad(road[j])) continue;
     if (city.roadDir) {
       const bit = BIT[dout];
-      if ((city.roadDir[from] && city.roadDir[from] !== bit) || (city.roadDir[j] && city.roadDir[j] !== bit)) continue;
+      const of = onOverAt(city, from, dout), oj = onOverAt(city, j, dout);
+      if ((!of && city.roadDir[from] && city.roadDir[from] !== bit) || (!oj && city.roadDir[j] && city.roadDir[j] !== bit)) continue;
     }
     const to_n = j * 4 + dout;
     if (!nodeOk[to_n]) continue;
-    const rd = ROAD_DEF[road[j]] || ROAD_DEF[1];
+    const rd = ROAD_DEF[typeAt(city, j, dout)] || ROAD_DEF[1];
     let c = 1 * (26 / Math.max(8, rd.speed));
     if (truck && (rd.lanes <= 1 || rd.pedestrian)) c *= 4.0;
     const cg = con ? Math.min(1.5, con[j] || 0) : 0;
@@ -335,22 +383,29 @@ export function buildLanePath(city, cellsIn, kind = 'car', loop = false) {
   // 车道中心偏移比例：大车更靠车道外侧一点（视觉上不压中线）
   const offFrac = TRAFFIC_SIM.laneOff + Math.min(0.05, ((kd.w || 1.8) - 1.8) * 0.03);
   const road = city.road, elevArr = city.roadElev, mask = city.roadMask;
+  const overArr = city.over, overElevArr = city.overElev, overAxisArr = city.overAxis;
+  const dualOf = (c) => !!(overArr && overArr[c] > 0);
+  // 某格沿行进方向 dir 是否在桥面层（双层交叉格：桥面轴与行进方向同轴）
+  const onOver = (c, dir) => dualOf(c) && ((dir === 1 || dir === 3) ? 0 : 1) === (overAxisArr[c] | 0);
+  // 某格沿行进方向 dir 的实际道路类型
+  const typeOn = (c, dir) => (onOver(c, dir) ? overArr[c] : road[c]);
   const pts = [];
-  const pushPt = (x, z, cell, ci) => {
+  const pushPt = (x, z, cell, ci, dir) => {
     const last = pts[pts.length - 1];
     if (last && Math.abs(last.x - x) < 1e-4 && Math.abs(last.z - z) < 1e-4) return;
-    const elev = elevArr ? (elevArr[cell] | 0) : 0;
-    const def = ROAD_DEF[road[cell]] || ROAD_DEF[1];
+    const oL = onOver(cell, dir);
+    const elev = oL ? (overElevArr[cell] | 0) : (elevArr ? (elevArr[cell] | 0) : 0);
+    const def = ROAD_DEF[typeOn(cell, dir)] || ROAD_DEF[1];
     const rw = def.width;
-    // 路面高度：地面路用纵断面设计高程（roadDeck，含削填）；高架 = 地形 + 桥高
+    // 路面高度：地面路用纵断面设计高程（roadDeck，含削填）；高架/桥面 = 地形 + 高度级 × 层高
     const deck = !elev && city.roadDeck && city.roadDeck[cell] > -900 ? city.roadDeck[cell] : null;
     const y = deck !== null ? deck : groundAt(city, x / CELL + HALF - 0.5, z / CELL + HALF - 0.5) + elev * ELEV.height;
     // 朝向在最后统一计算（点数少，后面一遍）
     pts.push({ x, z, y, cell, ci, elev, rw, s: 0, dx: 0, dz: 1 });
   };
   // 靠右车道中心相对道路中线的距离：最外侧车道中心 = 半路宽 - 半车道宽（按车道数自适应）
-  const laneOff = (cell) => {
-    const def = ROAD_DEF[road[cell]] || ROAD_DEF[1];
+  const laneOff = (cell, dir) => {
+    const def = ROAD_DEF[typeOn(cell, dir)] || ROAD_DEF[1];
     const laneW = def.laneW || def.width;
     return Math.max(0, def.width * 0.5 - laneW * (0.5 + (offFrac - 0.5) * 0.5));
   };
@@ -364,12 +419,13 @@ export function buildLanePath(city, cellsIn, kind = 'car', loop = false) {
     const [cx, cz] = center(cell);
     const dIn = k > 0 ? dirBetween(cells[k - 1], cell) : -1;
     const dOut = k < n - 1 ? dirBetween(cell, cells[k + 1]) : -1;
-    const off = laneOff(cell);
+    const dirC = dIn >= 0 ? dIn : dOut; // 该格的行进方向（双层交叉格两层各自直行，dIn === dOut）
+    const off = laneOff(cell, dirC);
     if (k === 0) {
       // 起点：沿驶出方向的车道点
       const d = dOut >= 0 ? dOut : 0;
       const [rx, rz] = rightOf(DX[d], DY[d]);
-      pushPt(cx + rx * off, cz + rz * off, cell, k);
+      pushPt(cx + rx * off, cz + rz * off, cell, k, d);
       continue;
     }
     if (k === n - 1) {
@@ -391,14 +447,14 @@ export function buildLanePath(city, cellsIn, kind = 'car', loop = false) {
           const SEG = 7;
           for (let q = 0; q <= SEG; q++) {
             const u = q / SEG, iu = 1 - u;
-            pushPt(iu * iu * ax + 2 * iu * u * bx + u * u * cx2, iu * iu * az + 2 * iu * u * bz + u * u * cz2, cell, k);
+            pushPt(iu * iu * ax + 2 * iu * u * bx + u * u * cx2, iu * iu * az + 2 * iu * u * bz + u * u * cz2, cell, k, dIn);
           }
           continue;
         }
       }
       // 终点：沿驶入方向的车道点
       const [rx, rz] = rightOf(DX[dIn], DY[dIn]);
-      pushPt(cx + rx * off, cz + rz * off, cell, k);
+      pushPt(cx + rx * off, cz + rz * off, cell, k, dIn);
       continue;
     }
     if (dIn !== dOut && dOut === ((dIn + 2) & 3) && dIn >= 0) {
@@ -426,7 +482,7 @@ export function buildLanePath(city, cellsIn, kind = 'car', loop = false) {
         const u = tmp[qi].s === tmp[qi + 1].s ? 0 : (target - tmp[qi].s) / (tmp[qi + 1].s - tmp[qi].s);
         const px = tmp[qi].x + (tmp[qi + 1].x - tmp[qi].x) * Math.max(0, Math.min(1, u));
         const pz = tmp[qi].z + (tmp[qi + 1].z - tmp[qi].z) * Math.max(0, Math.min(1, u));
-        pushPt(px, pz, cell, k);
+        pushPt(px, pz, cell, k, dIn);
       }
     } else if (dIn !== dOut && dIn >= 0 && dOut >= 0) {
       // 路口转向（右转 / 左转，含两臂 L 形拐角与环线拐角）：真正的 90° 圆弧。
@@ -450,12 +506,12 @@ export function buildLanePath(city, cellsIn, kind = 'car', loop = false) {
       const SEG = 8;
       for (let q = 0; q <= SEG; q++) {
         const aa = a0 + dir * (Math.PI / 2) * (q / SEG);
-        pushPt(ox + Math.sin(aa) * R, oz + Math.cos(aa) * R, cell, k);
+        pushPt(ox + Math.sin(aa) * R, oz + Math.cos(aa) * R, cell, k, dIn);
       }
     } else {
       // 直行：本格中心靠右车道点
       const [rx, rz] = rightOf(DX[dIn], DY[dIn]);
-      pushPt(cx + rx * off, cz + rz * off, cell, k);
+      pushPt(cx + rx * off, cz + rz * off, cell, k, dIn);
     }
   }
   if (pts.length < 2) return null;
@@ -2109,7 +2165,10 @@ export class TrafficSystem {
       if (!(nx >= 0 && ny >= 0 && nx < GRID && ny < GRID)) continue;
       const n = ny * GRID + nx;
       if (!okCell(n)) continue;
-      if (c.roadDir && ((c.roadDir[cur] && c.roadDir[cur] !== BIT[d]) || (c.roadDir[n] && c.roadDir[n] !== BIT[d]))) continue;
+      if (c.roadDir) {
+        const oc = onOverAt(c, cur, d), on = onOverAt(c, n, d);
+        if ((!oc && c.roadDir[cur] && c.roadDir[cur] !== BIT[d]) || (!on && c.roadDir[n] && c.roadDir[n] !== BIT[d])) continue;
+      }
       // n 前方（除 cur 外）是否还有路？没有 = 死胡同，走到 n 只能折返
       const nx2 = nx + DX[d], ny2 = ny + DY[d];
       let hasAhead = false;

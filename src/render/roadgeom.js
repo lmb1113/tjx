@@ -8,7 +8,8 @@
 //
 // 坐标：世界坐标（x 向东、y 向上、z 向南）；格心 = ((x - GRID/2 + 0.5)*CELL, ...)。
 import { GRID, CELL, ROAD_DEF, ELEV } from '../sim/constants.js';
-import { KIND, cellSurfY } from './roadmarks.js';
+import { KIND, cellSurfY, analyzeOverNet, overCellSurfY } from './roadmarks.js';
+import { axisSurfY as _axisSurfY } from '../sim/overpass.js';
 
 const HALF = CELL / 2;
 export const ROAD_LIFT = 0.05;
@@ -335,4 +336,73 @@ export function buildStrokeJunctions(city, crossCells, opts = {}) {
     }
   }
   return out;
+}
+
+// ============================================================================
+// 跨线桥面层（立体交叉的桥面）：与整格路网同一套「直行带 + 路缘带 + 宽度渐变」画法，
+//   但只沿桥面轴、只按桥面层的高度与宽度，且不画路口（桥面不落地、不设红绿灯）。
+//   overNet：analyzeOverNet() 的结果。
+// ============================================================================
+/**
+ * 生成跨线桥面的路面多边形：
+ *   返回 [{ i, lvl, pts: [[x,y,z],...], c: [r,g,b], curb?:true }]（凸多边形）
+ */
+export function buildOverSurface(city, opts = {}) {
+  const colorOf = opts.colorOf || (() => [0.6, 0.62, 0.65]);
+  const lift = opts.lift !== undefined ? opts.lift : ROAD_LIFT;
+  const prims = [];
+  if (!city.over) return prims;
+  const net = opts.net || analyzeOverNet(city);
+  const over = city.over;
+  for (let q = 0; q < net.list.length; q++) {
+    const i = net.list[q];
+    const x = i % GRID, y = (i / GRID) | 0;
+    const ax = net.axis[i]; // 0 = 沿 x，1 = 沿 z
+    const px = cellCX(x), pz = cellCZ(y);
+    const lvl = net.lvl[i];
+    const wOwn = net.w[i];
+    const y0 = net.y0[i];
+    const eLv = city.overElev ? (city.overElev[i] | 0) : 1;
+    const col0 = colorOf(i, lvl);
+    const f = 0.86 - 0.05 * Math.max(0, eLv - 1);
+    const col = [col0[0] * f, col0[1] * f, col0[2] * (f - 0.03)];
+    const curbCol = [col[0] * CURB_DARK, col[1] * CURB_DARK, col[2] * CURB_DARK];
+    const yc = y0 + lift;
+    const add = (pts, c = col, curb = false) => prims.push({ i, lvl, pts, c, curb });
+
+    // 两端信息：是否相连、边界宽度（取本格与相邻层的平均）、边界高度
+    const endInfo = (s) => {
+      const sgn = s === 0 ? -1 : 1;
+      const linked = net.arm[i * 2 + s] === 1;
+      let wEdge = wOwn, yEdge = yc;
+      const nx = ax === 0 ? x + sgn : x, ny = ax === 1 ? y + sgn : y;
+      if (nx >= 0 && ny >= 0 && nx < GRID && ny < GRID) {
+        const j = ny * GRID + nx;
+        if (linked) {
+          wEdge = (wOwn + (net.armW[i * 2 + s] || wOwn)) / 2;
+          yEdge = (y0 + _axisSurfY(city, j, ax)) * 0.5 + lift;
+        }
+      }
+      // 不相连的一端：桥面在格边界略收窄，做成平头（桥头是悬挑的）
+      return { wEdge: linked ? wEdge : wOwn, yEdge, linked };
+    };
+    const eN = endInfo(0), eP = endInfo(1);
+    const hN = eN.wEdge / 2, hP = eP.wEdge / 2;
+    const P = (s, lat) => ax === 0
+      ? [px + (s < 0 ? -HALF : HALF), (s < 0 ? eN.yEdge : eP.yEdge), pz + lat]
+      : [px + lat, (s < 0 ? eN.yEdge : eP.yEdge), pz + (s < 0 ? -HALF : HALF)];
+    add([P(-1, -hN), P(-1, hN), P(1, hP), P(1, -hP)]);
+    // 两侧路缘带
+    for (const side of [-1, 1]) {
+      const l0 = Math.max(0, hN - CURB_W), l1 = Math.max(0, hP - CURB_W);
+      if (hN <= CURB_W * 0.6 && hP <= CURB_W * 0.6) continue;
+      const yA = eN.yEdge + CURB_LIFT, yB = eP.yEdge + CURB_LIFT;
+      const q0 = ax === 0 ? [px - HALF, yA, pz + side * hN] : [px + side * hN, yA, pz - HALF];
+      const q1 = ax === 0 ? [px - HALF, yA, pz + side * l0] : [px + side * l0, yA, pz - HALF];
+      const q2 = ax === 0 ? [px + HALF, yB, pz + side * hP] : [px + side * hP, yB, pz + HALF];
+      const q3 = ax === 0 ? [px + HALF, yB, pz + side * l1] : [px + side * l1, yB, pz + HALF];
+      add([q0, q1, q3, q2], curbCol, true);
+    }
+  }
+  return prims;
 }
