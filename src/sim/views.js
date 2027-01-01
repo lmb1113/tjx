@@ -143,6 +143,7 @@ const trafficView = {
       ['平均饱和度', n ? pct(avg) : '—'],
       ['最堵路段', n ? pct(max) : '—'],
       ['拥堵道路 ≥80%', jam + ' 格'],
+      ['隧道 / 削填', (c.tunnelCount ? c.tunnelCount() : 0) + ' 格 / ' + (() => { let k = 0; const L = c.ownedMapList || ownAll(c); for (let q = 0; q < L.length; q++) { const i = L[q]; if (c.road[i] && Math.abs(c.roadCutFill ? c.roadCutFill[i] || 0 : 0) > 0.05 && !(c.roadTunnel && c.roadTunnel[i])) k++; } return k; })() + ' 格'],
       ['平均通勤', c._last && c._last.trips > 1 ? c._last.avgTime.toFixed(1) + ' 分钟' : '—'],
     ];
   },

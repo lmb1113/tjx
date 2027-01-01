@@ -570,6 +570,10 @@ export class WorldView {
     this.routeGroup = new THREE.Group();
     this.scene.add(this.routeGroup);
     this._routeObjs = [];
+    // 隧道洞口（门框 + 洞身端头）：仅隧道与普通路衔接处放置
+    this.tunnelGroup = new THREE.Group();
+    this.scene.add(this.tunnelGroup);
+    this._tunnelObjs = [];
   }
 
   _initBuildings() {
@@ -736,7 +740,7 @@ export class WorldView {
     for (let k = 0; k < ML.length; k++) {
       const i = ML[k];
       const r = c.road[i];
-      if (r) rs = (rs * 31 + i * 7 + r + (c.roadElev ? (c.roadElev[i] | 0) * 131 : 0) + (c.signal ? (c.signal[i] | 0) * 17 : 0)) | 0;
+      if (r) rs = (rs * 31 + i * 7 + r + (c.roadElev ? (c.roadElev[i] | 0) * 131 : 0) + (c.signal ? (c.signal[i] | 0) * 17 : 0) + (c.roadDeck && c.roadDeck[i] > -900 ? Math.round(c.roadDeck[i] * 100) * 3 : 0) + (c.roadTunnel && c.roadTunnel[i] ? 7 : 0)) | 0;
       // 地形签名：高度 ×1000 取整参与哈希（地形编辑后触发地表/水面/物件贴地刷新）
       ts = (ts * 31 + Math.round((c.hgt[i] || 0) * 1000)) | 0;
     }
@@ -759,6 +763,18 @@ export class WorldView {
 
   /** 申请下一帧重建地块底图（分区被涂抹/拆除后调用） */
   syncBlocks() { this._dirtyBlocks = true; }
+
+
+  /** 悬停/放置高亮用的表面高度：路格 = 路面高程（隧道格仍用山体表面，避免高亮沉到山体下） */
+  _surfY(cell) {
+    const c = this.city;
+    if (c && c.road && c.road[cell]) {
+      if (c.roadTunnel && c.roadTunnel[cell]) return this.groundY(cell);
+      if (c.roadElev && c.roadElev[cell]) return this.groundY(cell) + (c.roadElev[cell] | 0) * ELEV_H;
+      if (c.roadDeck && c.roadDeck[cell] > -900) return c.roadDeck[cell];
+    }
+    return this.groundY(cell);
+  }
 
   /** 某格地面高度（世界单位）——所有物体（路/建筑/设施/区划/树木）都按它抬到地面上 */
   groundY(cell) {
@@ -789,6 +805,7 @@ export class WorldView {
     this._rebuildBlocks();
     this._rebuildRoads();
     this._rebuildTracks();
+    this._rebuildTunnels();
     this._rebuildRoutes();
     this._applyRoadTint();
     this._recolorBlocks();
@@ -1032,7 +1049,26 @@ export class WorldView {
         const onBridge = elevLv > 0;
         const gy = this.groundY(i);
         const bridgeH = elevLv * ELEV_H; // 该格桥面离地高度（按级别叠加）
-        const y0 = gy + bridgeH;
+        // 隧道格：山体保留、路面埋在山下 → 不画地表板（由地形盖住），只在洞口衔接
+        const isTun = !onBridge && c.roadTunnel && c.roadTunnel[i];
+        // 路面高程：地面路用纵断面设计高程 roadDeck（削/填之后），高架用 地形+桥高
+        const deckOfCell = (j) => {
+          if (j < 0 || j >= N) return NaN;
+          if (c.roadElev && c.roadElev[j]) return this.groundY(j) + (c.roadElev[j] | 0) * ELEV_H;
+          if (c.roadDeck && c.roadDeck[j] > -900) return c.roadDeck[j];
+          return this.groundY(j);
+        };
+        const y0 = onBridge ? gy + bridgeH : (c.roadDeck && c.roadDeck[i] > -900 ? c.roadDeck[i] : gy);
+        // 连续纵坡：路带两端的高度 = 与邻格的「边界中点高度」（两侧共用同一值 → 接缝严丝合缝）
+        const yW = (m & 8) ? deckOfCell(i - 1) : NaN, yE = (m & 2) ? deckOfCell(i + 1) : NaN;
+        const yN = (m & 1) ? deckOfCell(i - GRID) : NaN, yS = (m & 4) ? deckOfCell(i + GRID) : NaN;
+        const eL = Number.isFinite(yW) ? (y0 + yW) * 0.5 : y0;
+        const eR = Number.isFinite(yE) ? (y0 + yE) * 0.5 : y0;
+        const eU = Number.isFinite(yN) ? (y0 + yN) * 0.5 : y0;
+        const eD = Number.isFinite(yS) ? (y0 + yS) * 0.5 : y0;
+        const ycH = (eL + eR) * 0.5, ycV = (eU + eD) * 0.5;
+        const tiltX = onBridge ? 0 : Math.atan2(eR - eL, CELL);   // 横向带：绕 Z（+x 端抬高）
+        const tiltZ = onBridge ? 0 : -Math.atan2(eD - eU, CELL);  // 纵向带：绕 X（+z 端抬高）
         // 高架桥：桥面颜色略深（与地面路区分）；桥墩落在格心
         const bc = onBridge ? [col[0] * (0.86 - 0.05 * (elevLv - 1)), col[1] * (0.86 - 0.05 * (elevLv - 1)), col[2] * (0.9 - 0.04 * (elevLv - 1))] : col;
         if (onBridge) {
@@ -1071,32 +1107,38 @@ export class WorldView {
             rm.setMatrixAt(rk.v++, d.matrix);
           }
         }
-        if (horiz) {
+        if (isTun) {
+          // 隧道格：路面埋在山体下，地表不铺路面板（由地形/山体盖住，洞口处另行衔接）
+        } else if (horiz) {
           // 端头对齐：相邻格是曲线笔画或不同等级 → 在本格边界处收口，不让路带“戳进”邻格形成方形补丁
           const hasL = (m & 8) && (wide[i - 1] || c.road[i - 1]) >= lvl && !c.roadStroke[i - 1];
           const hasR = (m & 2) && (wide[i + 1] || c.road[i + 1]) >= lvl && !c.roadStroke[i + 1];
           const lenX = CELL + (hasL ? 0.02 : 0) + (hasR ? 0.02 : 0);
           const shift = (hasL ? -0.01 : 0) + (hasR ? 0.01 : 0);
-          d.position.set(px + shift, y0, pz);
-          d.rotation.set(0, 0, 0);
+          d.position.set(px + shift, ycH, pz);
+          // 横向路带沿 X 方向倾斜 → 绕 Z 轴（两端高度 eL / eR 与邻格无缝对接）
+          d.rotation.set(0, 0, tiltX);
           d.scale.set(lenX, def.h, def.width);
           d.updateMatrix();
           this.roadMesh.setMatrixAt(k, d.matrix);
           colors[k * 3] = bc[0]; colors[k * 3 + 1] = bc[1]; colors[k * 3 + 2] = bc[2];
           k++;
         }
-        if (vert) {
+        if (vert && !isTun) {
           const hasU = (m & 1) && (wide[i - GRID] || c.road[i - GRID]) >= lvl && !c.roadStroke[i - GRID];
           const hasD = (m & 4) && (wide[i + GRID] || c.road[i + GRID]) >= lvl && !c.roadStroke[i + GRID];
           const lenZ = CELL + (hasU ? 0.02 : 0) + (hasD ? 0.02 : 0);
           const shift = (hasU ? -0.01 : 0) + (hasD ? 0.01 : 0);
-          d.position.set(px, y0, pz + shift);
+          d.position.set(px, ycV, pz + shift);
+          d.rotation.set(tiltZ, 0, 0); // 纵向路带沿 Z 方向倾斜 → 绕 X 轴（两端 eU / eD 对接）
           d.scale.set(def.width, def.h, lenZ);
           d.updateMatrix();
           this.roadMesh.setMatrixAt(k, d.matrix);
           colors[k * 3] = bc[0]; colors[k * 3 + 1] = bc[1]; colors[k * 3 + 2] = bc[2];
           k++;
         }
+        // 恢复旋转（后面的标线/装饰共用 d，需要重置）
+        d.rotation.set(0, 0, 0);
         // 拐角/路口处：两带交叉已经很密实，不需要额外盖片
         // 车道线：按道路类型 lanes 数量画车道分隔虚线（2 车道 1 条中线；4 车道 3 条；6 车道 5 条）；
         // 步行街不画车道线（改为两侧绿篱/铺装边带），小巷只有 1 车道不画
@@ -1111,8 +1153,9 @@ export class WorldView {
             // 中线（正中间那条）用更长的连续白线，其余用短虚线
             const isCenter = (effLanes % 2 === 0) && li === nLines / 2 - 1;
             const lenSeg = isCenter ? 1.6 : 1.1;
-            d.position.set(px + (alongX ? off : 0), y0 + def.h + 0.004, pz + (alongX ? 0 : off));
-            d.rotation.set(0, 0, 0);
+            // 标线贴合纵坡：横向（alongX）随 tiltX 绕 Z；纵向随 tiltZ 绕 X
+            d.position.set(px + (alongX ? off : 0), (alongX ? ycH : ycV) + def.h + 0.004, pz + (alongX ? 0 : off));
+            d.rotation.set(alongX ? 0 : tiltZ, 0, alongX ? tiltX : 0);
             d.scale.set(alongX ? lenSeg : 0.12, 0.03, alongX ? 0.12 : lenSeg);
             d.updateMatrix();
             this.laneMarkMesh.setMatrixAt(mk, d.matrix);
@@ -1127,8 +1170,8 @@ export class WorldView {
           const lw = def.width;
           const addStrip = (off, wWide, hgt, rgb) => {
             if (dk.v >= dm.instanceMatrix.count) return;
-            d.position.set(px + (alongX ? off : 0), y0 + def.h + 0.02, pz + (alongX ? 0 : off));
-            d.rotation.set(0, 0, 0);
+            d.position.set(px + (alongX ? off : 0), (alongX ? ycH : ycV) + def.h + 0.02, pz + (alongX ? 0 : off));
+            d.rotation.set(alongX ? 0 : tiltZ, 0, alongX ? tiltX : 0);
             d.scale.set(alongX ? CELL : wWide, hgt, alongX ? wWide : CELL);
             d.updateMatrix();
             dm.setMatrixAt(dk.v, d.matrix);
@@ -1156,7 +1199,7 @@ export class WorldView {
         const def = ROAD_DEF[c.road[i]] || ROAD_DEF[1];
         const yaw = od === 1 ? Math.PI : od === 2 ? Math.PI / 2 : od === 4 ? 0 : -Math.PI / 2;
         const elevLv = c.roadElev ? (c.roadElev[i] | 0) : 0;
-        const y0 = this.groundY(i) + elevLv * ELEV_H;
+        const y0 = elevLv ? this.groundY(i) + elevLv * ELEV_H : (c.roadDeck && c.roadDeck[i] > -900 ? c.roadDeck[i] : this.groundY(i));
         if (okK.v >= om.instanceMatrix.count) break;
         d.position.set(wx(x), y0 + def.h + 0.12, wz(y));
         d.rotation.set(0, yaw, 0);
@@ -1223,7 +1266,22 @@ export class WorldView {
       const W = (gx, gy) => [(gx - GRID / 2 + 0.5) * CELL, (gy - GRID / 2 + 0.5) * CELL];
       const n = P.length;
       // 采样点处的地面高度（带状网格贴着地形起伏）；高架笔画再叠加高度级别
-      const hAt = (k) => this.groundYF(P[k][0], P[k][1]);
+      // 地面笔画贴着纵断面设计高程（roadDeck，已削填）：路带连续、不会被山坡埋掉
+      const deckAtF = (gx, gy) => {
+        const x = Math.max(0, Math.min(GRID - 1, gx)), y = Math.max(0, Math.min(GRID - 1, gy));
+        const x0 = Math.floor(x), y0 = Math.floor(y);
+        const x1 = Math.min(GRID - 1, x0 + 1), y1 = Math.min(GRID - 1, y0 + 1);
+        const get = (j) => (c.roadDeck && c.roadDeck[j] > -900 ? c.roadDeck[j] : this.groundY(j));
+        const tx = x - x0, ty = y - y0;
+        const a = get(y0 * GRID + x0), b = get(y0 * GRID + x1), cc = get(y1 * GRID + x0), dd = get(y1 * GRID + x1);
+        return (a * (1 - tx) + b * tx) * (1 - ty) + (cc * (1 - tx) + dd * tx) * ty;
+      };
+      const hAt = (k) => {
+        const gx = P[k][0], gy = P[k][1];
+        const ci = Math.max(0, Math.min(GRID - 1, Math.round(gy))) * GRID + Math.max(0, Math.min(GRID - 1, Math.round(gx)));
+        if (!(c.roadElev && c.roadElev[ci])) return deckAtF(gx, gy);
+        return this.groundYF(gx, gy);
+      };
       const elevAt = (k) => {
         const gx = Math.max(0, Math.min(GRID - 1, Math.round(P[k][0])));
         const gy = Math.max(0, Math.min(GRID - 1, Math.round(P[k][1])));
@@ -1320,6 +1378,7 @@ export class WorldView {
       const i = ML[q];
       const t = c.road[i];
       if (!t || c.roadStroke[i] || isTrackRoad(t)) continue;
+      if (c.roadTunnel && c.roadTunnel[i] && !(c.roadElev && c.roadElev[i])) continue; // 隧道格不画路面板（与 _rebuildRoads 一致）
       const lvl = wide[i] || t;
       const col = this._roadColor(i, lvl);
       const m = c.roadMask[i];
@@ -1387,7 +1446,13 @@ export class WorldView {
       const m = c.trackMask ? (c.trackMask[i] || 0) : (c.roadMask[i] || 0);
       const px = wx(x), pz = wz(y);
       const elev = c.roadElev ? (c.roadElev[i] | 0) : 0;
-      const gy = this.groundY(i) + elev * ELEV_H;
+      const isTun = !elev && c.roadTunnel && c.roadTunnel[i];
+      const deckOf = (j) => {
+        if (c.roadElev && c.roadElev[j]) return this.groundY(j) + (c.roadElev[j] | 0) * ELEV_H;
+        if (c.roadDeck && c.roadDeck[j] > -900) return c.roadDeck[j];
+        return this.groundY(j);
+      };
+      const gy = elev ? this.groundY(i) + elev * ELEV_H : (c.roadDeck && c.roadDeck[i] > -900 ? c.roadDeck[i] : this.groundY(i));
       const W = def.width;
       const bedMat = kind === 'metro' ? mats.bedMetro : mats.bedRail;
       const railMat = kind === 'metro' ? mats.railMetro : mats.railRail;
@@ -1396,20 +1461,29 @@ export class WorldView {
       const segLen = CELL + 0.04;
       // 道床（比路窄一点，略高于地面）
       const bedH = 0.12;
-      if (horizontal) { const b = addBox(segLen, bedH, W * 0.92, bedMat); d.position.set(px, gy, pz); d.rotation.set(0, 0, 0); d.scale.set(1, 1, 1); d.updateMatrix(); if (b.count < b.instanceMatrix.count) b.setMatrixAt(b.count++, d.matrix); }
-      if (vertical) { const b = addBox(W * 0.92, bedH, segLen, bedMat); d.position.set(px, gy, pz); d.rotation.set(0, 0, 0); d.scale.set(1, 1, 1); d.updateMatrix(); if (b.count < b.instanceMatrix.count) b.setMatrixAt(b.count++, d.matrix); }
+      // 连续纵坡（与道路一致）：两端高度 = 与邻格的边界中点高度
+      const yW = (m & 8) ? deckOf(i - 1) : NaN, yE = (m & 2) ? deckOf(i + 1) : NaN;
+      const yN = (m & 1) ? deckOf(i - GRID) : NaN, yS = (m & 4) ? deckOf(i + GRID) : NaN;
+      const eL = Number.isFinite(yW) ? (gy + yW) * 0.5 : gy, eR = Number.isFinite(yE) ? (gy + yE) * 0.5 : gy;
+      const eU = Number.isFinite(yN) ? (gy + yN) * 0.5 : gy, eD = Number.isFinite(yS) ? (gy + yS) * 0.5 : gy;
+      const tiltX = elev ? 0 : Math.atan2(eR - eL, CELL);
+      const tiltZ = elev ? 0 : -Math.atan2(eD - eU, CELL);
+      const ycH = elev ? gy : (eL + eR) * 0.5, ycV = elev ? gy : (eU + eD) * 0.5;
+      if (isTun) continue; // 隧道轨：埋在山体下（洞口外另行衔接）
+      if (horizontal) { const b = addBox(segLen, bedH, W * 0.92, bedMat); d.position.set(px, ycH, pz); d.rotation.set(0, 0, tiltX); d.scale.set(1, 1, 1); d.updateMatrix(); if (b.count < b.instanceMatrix.count) b.setMatrixAt(b.count++, d.matrix); }
+      if (vertical) { const b = addBox(W * 0.92, bedH, segLen, bedMat); d.position.set(px, ycV, pz); d.rotation.set(tiltZ, 0, 0); d.scale.set(1, 1, 1); d.updateMatrix(); if (b.count < b.instanceMatrix.count) b.setMatrixAt(b.count++, d.matrix); }
       // 两股钢轨（间距 = W * 0.42）
       const gauge = W * 0.24;
       const railH = 0.1, railW = 0.12;
       for (const side of [-1, 1]) {
         if (horizontal) {
           const b = addBox(segLen, railH, railW, railMat);
-          d.position.set(px, gy + bedH, pz + side * gauge); d.rotation.set(0, 0, 0); d.scale.set(1, 1, 1); d.updateMatrix();
+          d.position.set(px, ycH + bedH, pz + side * gauge); d.rotation.set(0, 0, tiltX); d.scale.set(1, 1, 1); d.updateMatrix();
           if (b.count < b.instanceMatrix.count) b.setMatrixAt(b.count++, d.matrix);
         }
         if (vertical) {
           const b = addBox(railW, railH, segLen, railMat);
-          d.position.set(px + side * gauge, gy + bedH, pz); d.rotation.set(0, 0, 0); d.scale.set(1, 1, 1); d.updateMatrix();
+          d.position.set(px + side * gauge, ycV + bedH, pz); d.rotation.set(tiltZ, 0, 0); d.scale.set(1, 1, 1); d.updateMatrix();
           if (b.count < b.instanceMatrix.count) b.setMatrixAt(b.count++, d.matrix);
         }
       }
@@ -1420,17 +1494,94 @@ export class WorldView {
           const off = (k - (nTie - 1) / 2) * (CELL / Math.max(2, nTie));
           if (horizontal) {
             const b = addBox(0.26, 0.06, W * 0.78, mats.tie);
-            d.position.set(px + off, gy + bedH + 0.01, pz); d.rotation.set(0, 0, 0); d.scale.set(1, 1, 1); d.updateMatrix();
+            d.position.set(px + off, ycH + bedH + 0.01, pz); d.rotation.set(0, 0, tiltX); d.scale.set(1, 1, 1); d.updateMatrix();
             if (b.count < b.instanceMatrix.count) b.setMatrixAt(b.count++, d.matrix);
           } else if (vertical) {
             const b = addBox(W * 0.78, 0.06, 0.26, mats.tie);
-            d.position.set(px, gy + bedH + 0.01, pz + off); d.rotation.set(0, 0, 0); d.scale.set(1, 1, 1); d.updateMatrix();
+            d.position.set(px, ycV + bedH + 0.01, pz + off); d.rotation.set(tiltZ, 0, 0); d.scale.set(1, 1, 1); d.updateMatrix();
             if (b.count < b.instanceMatrix.count) b.setMatrixAt(b.count++, d.matrix);
           }
         }
       }
     }
     for (const mesh of this._trackObjs) { mesh.instanceMatrix.needsUpdate = true; mesh.visible = mesh.count > 0; mesh.computeBoundingSphere && mesh.computeBoundingSphere(); }
+  }
+
+  /**
+   * 隧道洞口渲染：隧道格与普通地面道路格衔接的地方，在普通路一侧放一座「混凝土门框」——
+   * 左右两片挡墙 + 上方横梁（类似高速公路隧道口的矩形门洞），并把洞口内的路面/两壁刷成暗色，
+   * 让玩家一眼看出「路钻进山里 = 隧道」。隧道格本身不画路面板（由山体覆盖）。
+   */
+  _rebuildTunnels() {
+    const c = this.city;
+    if (!this.tunnelGroup) return;
+    for (const o of this._tunnelObjs || []) {
+      this.tunnelGroup.remove(o);
+      o.geometry && o.geometry.dispose && o.geometry.dispose();
+      o.material && o.material.dispose && o.material.dispose();
+    }
+    this._tunnelObjs = [];
+    const ML = c.ownedMapList || [];
+    if (!c.roadTunnel) return;
+    const tun = c.roadTunnel;
+    const deckOf = (j) => {
+      if (c.roadElev && c.roadElev[j]) return this.groundY(j) + (c.roadElev[j] | 0) * ELEV_H;
+      if (c.roadDeck && c.roadDeck[j] > -900) return c.roadDeck[j];
+      return this.groundY(j);
+    };
+    const matWall = new THREE.MeshLambertMaterial({ color: 0xb8bcc3 });
+    const matDark = new THREE.MeshBasicMaterial({ color: 0x1a1e24 });
+    const matBeam = new THREE.MeshLambertMaterial({ color: 0x9aa1ab });
+    const addBox = (mat, w, h, dp, x, y, z, rotY = 0) => {
+      const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, dp), mat);
+      m.position.set(x, y, z);
+      if (rotY) m.rotation.y = rotY;
+      m.castShadow = true;
+      this.tunnelGroup.add(m);
+      this._tunnelObjs.push(m);
+      return m;
+    };
+    // 面向：dir = 0 北 / 1 东 / 2 南 / 3 西（隧道格相对普通路格的方向）
+    for (let q = 0; q < ML.length; q++) {
+      const i = ML[q];
+      if (!tun[i] || !c.road[i]) continue;
+      const x = i % GRID, y = (i / GRID) | 0;
+      // 检查四邻：哪边是「非隧道的地面路」→ 该侧就是洞口（从普通路一侧进入隧道）
+      const dirs = [[0, -1], [1, 0], [0, 1], [-1, 0]];
+      for (let d = 0; d < 4; d++) {
+        const nx = x + dirs[d][0], ny = y + dirs[d][1];
+        if (nx < 0 || ny < 0 || nx >= GRID || ny >= GRID) continue;
+        const j = ny * GRID + nx;
+        if (!c.road[j] || tun[j] || (c.roadElev && c.roadElev[j])) continue; // 邻格不是普通地面路
+        const def = ROAD_DEF[c.road[j]] || ROAD_DEF[1];
+        const W = Math.max(def.width + 0.9, 2.4);       // 门框外宽（比路面宽一点）
+        const thick = 0.5;                               // 门框厚度（沿行进方向）
+        const px = wx(nx), pz = wz(ny);
+        const gy = deckOf(j);
+        const dx = dirs[d][0], dy = dirs[d][1];          // 从普通路格指向隧道格
+        const alongX = dx !== 0;
+        // 门框（洞门）尺寸：贴合路面宽度的洞门，嵌在隧道格边界处，山体自然盖住上方与两侧
+        const openH = 2.0;                               // 洞内净高（仅略高于路面，不做高墙）
+        const W2 = def.width + 0.35;                     // 门框净宽（略宽于路面，两侧各露出一根窄立柱）
+        // 门框中心：隧道格边界内侧 0.2 格（嵌进山体一点，避免浮在山坡外）
+        const bx = px + dx * CELL * 0.5 + dx * 0.2, bz = pz + dy * CELL * 0.5 + dy * 0.2;
+        // 左右立柱：沿垂直于行进方向的轴，各偏离 W2/2
+        const sideX = alongX ? 0 : 1, sideZ = alongX ? 1 : 0;
+        for (const sgn of [-1, 1]) {
+          addBox(matWall,
+            alongX ? thick : 0.4, openH + 0.3, alongX ? 0.4 : thick,
+            bx + sideX * sgn * (W2 * 0.5), gy + (openH + 0.3) * 0.5 - 0.05, bz + sideZ * sgn * (W2 * 0.5));
+        }
+        // 门楣（洞口顶部横梁）
+        addBox(matBeam,
+          alongX ? thick + 0.08 : W2 + 0.4, 0.34, alongX ? W2 + 0.4 : thick + 0.08,
+          bx, gy + openH + 0.12, bz);
+        // 洞内暗面（在隧道一侧贴一块深色面，表现“洞内是黑的”；尺寸比门框略小，像洞口）
+        addBox(matDark,
+          alongX ? 0.05 : def.width * 0.9, openH - 0.3, alongX ? def.width * 0.9 : 0.05,
+          bx + dx * 0.16, gy + (openH - 0.3) * 0.5, bz + dy * 0.16);
+      }
+    }
   }
 
   /**
@@ -1462,7 +1613,7 @@ export class WorldView {
       for (let k = 0; k < r.cells.length; k++) {
         const [x, y] = r.cells[k];
         const i = y * GRID + x;
-        const gy = this.groundY(i) + (c.roadElev ? (c.roadElev[i] | 0) : 0) * ELEV_H;
+        const gy = (c.roadElev && c.roadElev[i]) ? this.groundY(i) + (c.roadElev[i] | 0) * ELEV_H : (c.roadDeck && c.roadDeck[i] > -900 ? c.roadDeck[i] : this.groundY(i));
         // 邻接方向：横向 / 竖向 / 拐角（横竖都放）
         const hasH = setOf.has(i + 1) || setOf.has(i - 1);
         const hasV = setOf.has(i + GRID) || setOf.has(i - GRID);
@@ -1488,7 +1639,7 @@ export class WorldView {
       for (let k = 0; k < r.cells.length; k++) {
         const [x, y] = r.cells[k];
         const i = y * GRID + x;
-        const gy = this.groundY(i) + (c.roadElev ? (c.roadElev[i] | 0) : 0) * ELEV_H + 0.42;
+        const gy = ((c.roadElev && c.roadElev[i]) ? this.groundY(i) + (c.roadElev[i] | 0) * ELEV_H : (c.roadDeck && c.roadDeck[i] > -900 ? c.roadDeck[i] : this.groundY(i))) + 0.42;
         const hasH = setOf.has(i + 1) || setOf.has(i - 1);
         const m = new THREE.Mesh(geo, dashMat);
         m.position.set(wx(x), gy, wz(y));
@@ -2125,7 +2276,7 @@ export class WorldView {
       this.hoverMesh.material.color.setHex(0x2f7de1);
       this.hoverMesh.material.opacity = 0.45;
       this.hoverMesh.scale.set(1, 1, 1);
-      this.hoverMesh.position.set(wx(x), this.groundY(cell) + 0.12, wz(y));
+      this.hoverMesh.position.set(wx(x), this._surfY(cell) + 0.12, wz(y));
     } else if (tool === 'land') {
       // 购买地块：悬停高亮整个地块（16×16 模拟格），颜色 = 可买(绿) / 不可买(红) / 已拥有(蓝)
       const c = this.city;
@@ -2197,7 +2348,7 @@ export class WorldView {
         this.hoverMesh.material.color.setHex(ok ? 0x2ecc71 : 0xd23b3b);
         this.hoverMesh.material.opacity = 0.42;
         this.hoverMesh.scale.set(1.6, 1, 1.6);
-        this.hoverMesh.position.set(wx(x), this.groundY(cell) + 0.14, wz(y));
+        this.hoverMesh.position.set(wx(x), this._surfY(cell) + 0.14, wz(y));
       }
       if (this.facGhost) this.facGhost.visible = false;
     } else if (tool === 'signal') {
@@ -2206,7 +2357,7 @@ export class WorldView {
       this.hoverMesh.visible = true;
       this.hoverMesh.scale.set(1, 1, 1);
       this.hoverMesh.material.opacity = 0.42;
-      this.hoverMesh.position.set(wx(x), this.groundY(cell) + 0.10, wz(y));
+      this.hoverMesh.position.set(wx(x), this._surfY(cell) + 0.10, wz(y));
       const rep = c.junctionRepOf ? c.junctionRepOf(cell) : -1;
       if (rep >= 0) this.hoverMesh.material.color.setHex(c.signal[rep] === 1 ? 0x2ecc71 : 0x2f7de1);
       else this.hoverMesh.material.color.setHex(0xd23b3b);
@@ -2594,7 +2745,8 @@ export class WorldView {
       const px = wx(x), pz = wz(y);
       const gyS = this.groundY(i);
       const elev = c.roadElev ? (c.roadElev[i] | 0) : 0;
-      const baseY = gyS + elev * ELEV_H;
+      // 灯杆底部落在路面高程上（地面路 = 纵断面设计高程 deck；高架 = 地形 + 桥高）
+      const baseY = elev ? gyS + elev * ELEV_H : (c.roadDeck && c.roadDeck[i] > -900 ? c.roadDeck[i] : gyS);
       const mask = (c.juncMask && c.juncMask[i]) || c.roadMask[i] || 15;
       // 路缘位置：由路口内最宽道路宽度决定（灯杆不侵入行车道）
       const def = ROAD_DEF[c.road[i]] || ROAD_DEF[1];
@@ -2758,7 +2910,7 @@ export class WorldView {
         this._lastRoadSig = ''; this._lastBldSig = ''; this._lastFacSig = '';
       }
       if (sig.facSig !== this._lastFacSig) { this._lastFacSig = sig.facSig; this._rebuildFacilities(); this._syncFacRings(); }
-      if (sig.roadSig !== this._lastRoadSig) { this._lastRoadSig = sig.roadSig; this._rebuildRoads(true); this._rebuildTracks(); this._rebuildSignals(); }
+      if (sig.roadSig !== this._lastRoadSig) { this._lastRoadSig = sig.roadSig; this._rebuildRoads(true); this._rebuildTracks(); this._rebuildTunnels(); this._rebuildSignals(); }
       if (sig.routeSig !== this._lastRouteSig) { this._lastRouteSig = sig.routeSig; this._rebuildRoutes(); }
       if (sig.connSig !== this._lastConnSig) { this._lastConnSig = sig.connSig; this._rebuildConnections(); }
       if (sig.bldSig !== this._lastBldSig) { this._lastBldSig = sig.bldSig; this._rebuildBuildings(); this._applyViewTint(); }

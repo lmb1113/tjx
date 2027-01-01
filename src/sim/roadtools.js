@@ -1,6 +1,6 @@
 // 路网绘制工具：角度吸附、线段栅格化（4 连通阶梯）、费用预估、批量施工
 // 纯函数，不依赖 DOM / 渲染，便于单测。
-import { GRID, ROAD_DEF, ELEV, roadElevCost, isTrackRoad } from './constants.js';
+import { GRID, ROAD_DEF, ELEV, roadElevCost, isTrackRoad, GRADE } from './constants.js';
 
 /** 角度吸附：把 (dx,dy) 吸附到 stepDeg 的整数倍方向，返回吸附后的单位向量与实际角度（度） */
 export function snapDirection(dx, dy, stepDeg) {
@@ -125,6 +125,37 @@ export function evaluateRoute(city, cells, type, opts = {}) {
   const reasons = [];
   const counts = { water: 0, facility: 0, unowned: 0, money: 0, track: 0, road: 0 };
   let cost = 0, add = 0, upgrade = 0, blocked = 0;
+  // 纵坡预估（不改城市）：按路线自然地形跑一遍简化纵剖面：
+  //   相邻格高差超过 GRADE.maxGrade → 需要削/填方（削方过深 → 隧道）
+  //   只做估算（不写回地形），用于读数条提示「削填 N 格 / 隧道 M 格」并在费用里计入隧道造价
+  let cutN = 0, fillN = 0, tunN = 0, extraCost = 0;
+  if (!elev) {
+    const G = GRADE.maxGrade;
+    const nat = cells.map(([x, y]) => (city.hgt[y * GRID + x] || 0));
+    const yv = nat.slice();
+    for (let it = 0; it < 24; it++) {
+      for (let k = 0; k < yv.length; k++) yv[k] += 0.12 * (nat[k] - yv[k]);
+      for (let k = 1; k < yv.length; k++) {
+        const d = yv[k] - yv[k - 1];
+        if (d > G) yv[k] = yv[k - 1] + G; else if (d < -G) yv[k] = yv[k - 1] - G;
+      }
+      for (let k = yv.length - 2; k >= 0; k--) {
+        const d = yv[k] - yv[k + 1];
+        if (d > G) yv[k] = yv[k + 1] + G; else if (d < -G) yv[k] = yv[k + 1] - G;
+      }
+    }
+    for (let k = 0; k < cells.length; k++) {
+      const [x, y] = cells[k];
+      const i = y * GRID + x;
+      if (city.terrain[i] === 2) continue;
+      const cut = nat[k] - yv[k];
+      if (cut > GRADE.cutMax) { tunN++; extraCost += GRADE.tunnelCost; }
+      else if (cut > 0.05) cutN++;
+      else if (cut < -0.05) fillN++;
+      // 已存在且已是隧道的格不重复计费
+      if (city.road[i] && city.roadTunnel && city.roadTunnel[i] && cut > GRADE.cutMax) extraCost -= GRADE.tunnelCost;
+    }
+  }
   for (const [x, y] of cells) {
     const i = y * GRID + x;
     let ok = true, c = 0, why = '';
@@ -152,9 +183,11 @@ export function evaluateRoute(city, cells, type, opts = {}) {
     segValid.push(true);
     reasons.push('');
   }
+  cost += extraCost;
   return {
     cost, add, upgrade, blocked, segValid, reasons, counts,
     affordable: cost <= city.money || city.freeMode, elev,
+    cut: cutN, fill: fillN, tunnel: tunN, tunnelCost: extraCost,
     error: routeErrorSummary({ blocked, counts }),
   };
 }

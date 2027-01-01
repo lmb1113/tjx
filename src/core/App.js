@@ -530,6 +530,7 @@ export class App {
     this.world.setNodeMarks(marks);
     this.ui.showRoadReadout(realDeg, arcLen, ev, d.snapStep, bulge, straight, this.roadElev, {
       align: usedAlign, lenSnap: this.roadLenSnap > 0, snapKind: d.startSnap.kind, error: ev.error, startSnap: d.startSnap,
+      grade: { cut: ev.cut || 0, fill: ev.fill || 0, tunnel: ev.tunnel || 0 },
     });
     this._roadCacheKey = cacheKey;
   }
@@ -840,10 +841,19 @@ export class App {
     this.ui.hideRoadReadout();
     this._dragMoved = 0;
     if (this._changed) {
+      // 纵断面 / 隧道结算：削填地形、新隧道补收隧道造价（先重算图与掩码）
+      this.city.dirty.graph = true;
+      this.city._rebuildGraph();
+      let gr = null;
+      if (!track) {
+        gr = this.city.settleRoadGrade();
+        if (gr.tunnels > 0) this.ui.toast('隧道', `${gr.tunnels} 格道路转为隧道（山体保留，洞口衔接）· 隧道造价 $${gr.cost.toLocaleString()}`, 'info', 2600);
+      }
       this._pushUndo({ label: this._toolLabel(track ? 'transit' : 'road'), snap: d.preSnap });
       this.city.markCoverageDirty();
-      this.city.dirty.graph = true;
       if (track) this.city.dirty.transit = true;
+      this.world._lastRoadSig = '';
+      this.world.rebuildAll();
     }
     this._changed = false;
     this._lastPaintCell = -1;
@@ -1407,6 +1417,7 @@ export class App {
     const c = this.city;
     return {
       zone: c.zone.slice(), road: c.road.slice(), roadElev: c.roadElev.slice(), roadDir: c.roadDir.slice(), roadLanes: c.roadLanes.slice(), signal: c.signal.slice(),
+      roadTunnel: c.roadTunnel ? c.roadTunnel.slice() : null,
       fac: c.facilities.map((f) => [f.type, f.x, f.y, facLvOf(f)]),
       lines: c.lines.map((l) => ({ id: l.id, type: l.type, cells: l.cells.map((q) => [q[0], q[1]]) })),
       tracks: c.tracks.map((t) => ({ id: t.id, type: t.type, cells: t.cells.map((q) => [q[0], q[1]]) })),
@@ -1421,6 +1432,8 @@ export class App {
     const c = this.city;
     if (s.hgt) c.hgt.set(s.hgt);
     if (s.terrain) c.terrain.set(s.terrain);
+    // 纵断面工作区清空：快照的 hgt 就是当时的地形，之后由 _rebuildGraph 重新算纵断面/削填
+    c._gradeNat = null; c._gradeDelta = null; c._gradeIdx = null;
     c.zone.set(s.zone);
     c.road.set(s.road);
     if (s.roadElev) c.roadElev.set(s.roadElev); else c.roadElev.fill(0);

@@ -338,7 +338,9 @@ export function buildLanePath(city, cellsIn, kind = 'car', loop = false) {
     const elev = elevArr ? (elevArr[cell] | 0) : 0;
     const def = ROAD_DEF[road[cell]] || ROAD_DEF[1];
     const rw = def.width;
-    const y = groundAt(city, x / CELL + HALF - 0.5, z / CELL + HALF - 0.5) + elev * ELEV.height;
+    // 路面高度：地面路用纵断面设计高程（roadDeck，含削填）；高架 = 地形 + 桥高
+    const deck = !elev && city.roadDeck && city.roadDeck[cell] > -900 ? city.roadDeck[cell] : null;
+    const y = deck !== null ? deck : groundAt(city, x / CELL + HALF - 0.5, z / CELL + HALF - 0.5) + elev * ELEV.height;
     // 朝向在最后统一计算（点数少，后面一遍）
     pts.push({ x, z, y, cell, ci, elev, rw, s: 0, dx: 0, dz: 1 });
   };

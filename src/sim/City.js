@@ -3,12 +3,13 @@
 import {
   GRID, N, Z_NONE, Z_R, Z_C, Z_I, ROAD_DEF, LOT_UNITS, PER_LOT, FAC_DEF, facStat, facLvOf, FAC_LV_MUL, FAC_MAX_LV, COV_UNIT, COV_KEYS,
   TAX_BASE, DEFAULT_TAX, MILESTONES, START_MONEY, TRAFFIC, TRANSIT,
-  MAX_LV, LOT_SHAPES, LV_DENSITY, ELEV, roadElevCost, roadUpkeep, SIGNAL, roadRank, isTrackRoad, trackKindOf,
+  MAX_LV, LOT_SHAPES, LV_DENSITY, ELEV, roadElevCost, roadUpkeep, SIGNAL, roadRank, isTrackRoad, trackKindOf, GRADE,
   ZSUB, ZGRID, ZN, ZONE_DEPTH, ZONE_COST,
   PARCEL, PARCEL_GRID, PARCEL_COUNT, PARCEL_ZONE, HOME_PARCELS, HOME, LAND,
 } from './constants.js';
 import { MinHeap } from './heap.js';
 import { generateHeight, fillTerrainTypes, heightAt, terrainTypeOf } from './terrain.js';
+import { buildRoadGrade, ungradeRoads, roadDeckAt, isTunnel } from './roadgrade.js';
 import { buildLaneGraph } from './traffic.js';
 import { DAY, normHour } from './daytime.js';
 
@@ -123,6 +124,19 @@ export class City {
     this.roadDisp = new Uint8Array(N); // 渲染用等级（路口取相连道路最高等级）
     this.roadStroke = new Uint8Array(N); // 1 = 该格路面由「曲线/直线笔画」渲染（不再用整格路带）
     this.roadStrokes = []; // [{ t: 等级, p: [[fx,fy],...] 格坐标采样点, cells: [[x,y],...] }]
+    // ---- 道路纵断面 / 隧道（由 roadgrade.js 计算）----
+    //   roadDeck[i]：该格路面顶的绝对高度（世界单位，已含削/填方；-999 = 非道路）
+    //   roadTunnel[i]：1 = 该格是隧道（山体不动，路面埋在山体下）
+    //   roadCutFill[i]：该格相对自然地形的削填量（>0 削方，<0 填方；用于渲染与展示）
+    //   roadGradeSig：纵断面签名（变化时触发重建/刷新）
+    this.roadDeck = new Float32Array(N).fill(-999);
+    this.roadTunnel = new Uint8Array(N);
+    this.roadCutFill = new Float32Array(N);
+    this.roadGradeSig = 0;
+    this._gradeDirty = true; // 每次路网/地形变化后需要重算纵断面
+    // 纵断面计算的内部工作区（每次 reset 重新分配，不参与存档）
+    this._gradeNat = null; this._gradeDelta = null; this._gradeIdx = null;
+    this._gradeY = null; this._gradeAdj = null; this._gradePadX = null; this._gradePadD = null;
     this.roadLink = new Uint8Array(N); // 0 自动 1 优先横 2 优先竖（棋盘歧义时用）
     this.roadElev = new Uint8Array(N); // 道路高度级别：0 地面；1..ELEV.levels 逐级抬高（每级 +ELEV.height 世界单位，可跨水）
     // 道路方向：0 = 双向（默认）；1=N 2=E 4=S 8=W = 单行道，只允许该方向行驶（与 roadMask 位一致）
@@ -468,6 +482,21 @@ export class City {
     return this.hgt ? this.hgt[cell] || 0 : 0;
   }
 
+  // ---- 道路纵断面 / 隧道查询（由 roadgrade.js 算好）----
+  /** 某格路面顶高度（世界单位）：高架=地形+高架高度；地面路=设计路面高程（含削填）；非道路=地形高度 */
+  deckAt(cell) { return roadDeckAt(this, cell); }
+  /** 某格是否是隧道（山体不动，路面埋在山下） */
+  isTunnel(cell) { return isTunnel(this, cell); }
+  /** 某格相对自然地形的削填量（>0 削方，<0 填方） */
+  cutFillAt(cell) { return this.roadCutFill ? (this.roadCutFill[cell] || 0) : 0; }
+  /** 隧道总格数 */
+  tunnelCount() {
+    let n = 0;
+    const L = this.ownedMapList || [];
+    for (let k = 0; k < L.length; k++) if (this.roadTunnel[L[k]]) n++;
+    return n;
+  }
+
   // =====================================================================
   // 地形编辑（抬高 / 降低 / 整平）
   //   - 作用在已购买地块内的模拟格上；按笔刷半径做平滑衰减的连续高度改动
@@ -533,6 +562,10 @@ export class City {
       this.dirty.graph = true;
       this.dirty.coverage = true;
       this._hasFlow = false;
+      // 地形改动后道路纵断面要重算（削填基于新的自然地形；被埋/被削的道路若已拆则自动退出）
+      this._gradeDirty = true;
+      buildRoadGrade(this);
+      this._gradeDirty = false;
     }
     return { ok: true, changed, cleared, radius: rad };
   }
@@ -2396,6 +2429,9 @@ export class City {
       disp[i] = d;
       this.roadRender[i] = m === 2 || m === 8 ? 1 : m === 1 || m === 4 ? 2 : m === 15 ? 4 : 3;
     }
+    // ---- 道路纵断面 / 削填 / 隧道：路网或地形变化后重算（放在最后，依赖上面的 owns/road 状态）----
+    buildRoadGrade(this);
+    this._gradeDirty = false;
   }
 
   /**
@@ -2657,6 +2693,33 @@ export class City {
   // =====================================================================
   /** 申请下一 tick 重建覆盖场（修路/拆路/区域变化后调用） */
   markCoverageDirty() { this.dirty.coverage = true; }
+
+  /**
+   * 道路修建后同步纵断面，并对「新变成隧道」的格补收隧道造价（GRADE.tunnelCost / 格）。
+   * 返回 { tunnels: 新增隧道格数, cost: 追加费用 }。
+   * 由 App 在修路提交后调用（需先确保 _rebuildRoadMasks 已跑过 → 这里直接重算一次纵断面）。
+   */
+  settleRoadGrade() {
+    const before = this._tunnelSeen ? this._tunnelSeen : (this._tunnelSeen = new Uint8Array(N));
+    let prevTun = 0;
+    const L = this.ownedMapList || [];
+    // 记录上一次的隧道集合（_tunnelSeen 里 1 = 上一次已是隧道）
+    for (let k = 0; k < L.length; k++) { const i = L[k]; if (before[i]) prevTun++; }
+    buildRoadGrade(this);
+    let added = 0;
+    const tun = this.roadTunnel;
+    for (let k = 0; k < L.length; k++) {
+      const i = L[k];
+      if (tun[i] && !before[i]) added++;
+      before[i] = tun[i] ? 1 : 0;
+    }
+    let cost = 0;
+    if (added > 0) {
+      cost = added * GRADE.tunnelCost;
+      if (!this.freeMode) this.money -= cost;
+    }
+    return { tunnels: added, cost };
+  }
 
   _rebuildCoverage() {
     this.dirty.coverage = false;
@@ -3897,7 +3960,7 @@ export class City {
     const taxC = t.jobsC * TAX_BASE.C * this.tax.C / 100;
     const taxI = t.jobsI * TAX_BASE.I * this.tax.I / 100;
     let upRoad = 0;
-    { const L = this.ownedMapList; for (let k = 0; k < L.length; k++) { const i = L[k]; if (this.road[i]) upRoad += roadUpkeep(this.road[i], this.roadElev[i] | 0); } }
+    { const L = this.ownedMapList; for (let k = 0; k < L.length; k++) { const i = L[k]; if (this.road[i]) { upRoad += roadUpkeep(this.road[i], this.roadElev[i] | 0); if (this.roadTunnel[i]) upRoad += GRADE.tunnelUpkeep; } } }
     let upFac = 0;
     { const L = this.ownedMapList; for (let k = 0; k < L.length; k++) { const i = L[k]; if (this.signal[i] === 1) upFac += SIGNAL.upkeep; } }
     for (const f of this.facilities) upFac += facStat(FAC_DEF[f.type], facLvOf(f)).upkeep;
@@ -3980,6 +4043,9 @@ export class City {
       owned: Array.from(this.owned),
       rect: { x0, y0, w, h },
       terrain: cutM(this.terrain), hgt: cutMapR(this.hgt),
+      // 道路纵断面：保存「未被削填的原自然地形」与每格削填量，读档后能精确还原（削填不固化进地形）
+      gradeNat: this._gradeNat ? cutMapR(this._gradeNat) : null,
+      gradeDelta: this._gradeDelta ? cutMapR(this._gradeDelta) : null,
       zone: cutZ(this.zone), road: cutM(this.road), roadLink: cutM(this.roadLink),
       strokes: this.roadStrokes.map((st) => ({ t: st.t, p: st.p, c: st.cells })),
       roadElev: cutM(this.roadElev), roadDir: cutM(this.roadDir), roadLanes: cutM(this.roadLanes), signal: cutM(this.signal),
@@ -4029,6 +4095,21 @@ export class City {
       const putZ = (arr, dst) => { if (!arr) return; for (let y = 0; y < zh; y++) { const row = (zy0 + y) * ZGRID + zx0; const sr = y * zw; for (let x = 0; x < zw; x++) dst[row + x] = arr[sr + x]; } };
       putM(s.terrain, this.terrain);
       putM(s.hgt, this.hgt);
+      // 纵断面：先恢复「自然地形快照」与上次削填量，并把 hgt 还原成自然地形；
+      // 之后 _rebuildRoadMasks 里 buildRoadGrade 会按同一套规则重算削填 → 结果与存档前一致
+      if (s.gradeNat) {
+        const nat = this._gradeNat || (this._gradeNat = new Float32Array(N));
+        const dl = this._gradeDelta || (this._gradeDelta = new Float32Array(N));
+        putM(s.gradeNat, nat); putM(s.gradeDelta, dl);
+        // hgt 里含削填：减掉削填量还原自然地形（若数值一致）
+        for (let y = 0; y < h; y++) {
+          const row = (y0 + y) * GRID + x0;
+          for (let x = 0; x < w; x++) {
+            const i = row + x;
+            if (Math.abs(dl[i]) > 1e-6 && Math.abs(this.hgt[i] - (nat[i] + dl[i])) < 1e-2) this.hgt[i] = nat[i];
+          }
+        }
+      }
       putM(s.road, this.road); putM(s.roadLink, this.roadLink);
       putM(s.roadElev, this.roadElev); putM(s.roadDir, this.roadDir); putM(s.roadLanes, this.roadLanes); putM(s.signal, this.signal);
       putZ(s.zone, this.zone);

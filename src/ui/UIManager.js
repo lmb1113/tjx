@@ -131,6 +131,7 @@ export class UIManager {
             <div class="kv"><span class="k">外部通勤</span><span class="v" id="kvExt">0%</span></div>
             <div class="kv"><span class="k">货运/供给</span><span class="v" id="kvGoods">—</span></div>
             <div class="kv"><span class="k">红绿灯</span><span class="v" id="kvSig">—</span></div>
+            <div class="kv"><span class="k">纵坡 / 隧道</span><span class="v" id="kvGrade">—</span></div>
           </div>
         </div>
         <div class="card">
@@ -976,6 +977,25 @@ export class UIManager {
     const on = c.signalCount(), off = c.signalOffCount(), jn = c.junctionCount();
     el.textContent = jn === 0 ? '无路口' : off > 0 ? `${on} 开 / ${off} 关（${jn} 路口）` : `${on} 开（${jn} 路口）`;
     el.className = 'v ' + (off > 0 ? 'warn' : '');
+    this._refreshGradeKv();
+  }
+
+  /** 纵坡 / 隧道摘要：隧道格数 · 削填格数（道路按纵断面设计高程铺设，山体过高改隧道） */
+  _refreshGradeKv() {
+    const c = this.app.city;
+    const el = $('#kvGrade');
+    if (!el) return;
+    let tun = 0, cut = 0, fill = 0;
+    const L = c.ownedMapList || [];
+    for (let k = 0; k < L.length; k++) {
+      const i = L[k];
+      if (!c.road[i]) continue;
+      if (c.roadTunnel && c.roadTunnel[i]) tun++;
+      const cf = c.roadCutFill ? c.roadCutFill[i] : 0;
+      if (cf > 0.05) cut++; else if (cf < -0.05) fill++;
+    }
+    el.textContent = tun > 0 ? `隧道 ${tun} 格 · 削填 ${cut + fill} 格` : (cut + fill > 0 ? `削填 ${cut + fill} 格（削 ${cut} / 填 ${fill}）` : '平缓');
+    el.className = 'v ' + (tun > 0 ? 'good' : '');
   }
 
   refreshFinance() {
@@ -1118,6 +1138,23 @@ export class UIManager {
       rows.push(['单格容量', def.cap + ' 次/天']);
       rows.push(['行程时间系数', c.travelTime[cell].toFixed(2) + 'x']);
       if (onElev) rows.push(['结构', `高架 ${elevLv} 级 · 桥面 +${elevLv * 3} 单位（最高 ${3 * 3}）· 桥墩 + 引桥坡道`]);
+      // 纵坡 / 隧道 / 削填：道路按纵断面设计高程铺设（相邻格高差 ≤ 1.0 单位/格）
+      if (!onElev) {
+        const isTun = c.isTunnel ? c.isTunnel(cell) : false;
+        const deck = c.deckAt ? c.deckAt(cell) : null;
+        const cf = c.cutFillAt ? c.cutFillAt(cell) : 0;
+        if (isTun) {
+          rows.push(['纵断面', `隧道段 · 路面高程 ${deck !== null ? deck.toFixed(1) : '—'} 单位（山体保留，路面埋在山下）`]);
+          rows.push(['隧道洞口', '与普通道路衔接处有门框洞口；隧道段不可见路面，车辆仍按路面通行']);
+        } else if (deck !== null) {
+          const nat = c._gradeNat ? c._gradeNat[cell] : null;
+          const gradeTxt = nat !== null ? ` · 原地面 ${nat.toFixed(1)}` : '';
+          rows.push(['纵断面', `路面高程 ${deck.toFixed(1)} 单位（自然地形 ${nat !== null ? nat.toFixed(1) : '—'}）${gradeTxt}`]);
+        }
+        if (Math.abs(cf) > 0.05) {
+          rows.push(['削方 / 填方', cf > 0 ? `削方 ${cf.toFixed(1)} 单位（削低山坡让路面通过）` : `填方 ${(-cf).toFixed(1)} 单位（垫高路基/路堤）`]);
+        }
+      }
       const juncRep = c.junctionRepOf ? c.junctionRepOf(cell) : -1;
       const junc = juncRep >= 0;
       const sv = c.signal ? (c.signal[juncRep >= 0 ? juncRep : cell] | 0) : 0;
@@ -1261,10 +1298,15 @@ export class UIManager {
     else if (opts.snapKind === 'stroke') tags.push('起笔·曲线点');
     const modeLine = tags.length ? `<div class="rr-tags">${tags.map((t) => `<span>${t}</span>`).join('')}</div>` : '';
     const errLine = (!ev.affordable && ev.cost > 0) ? `<div class="rr-line bad">资金不足：需要 $${ev.cost.toLocaleString()}${ev.blocked ? '' : '（可在设置里买地/攒钱）'}</div>` : (reasonTxt ? `<div class="rr-line bad">不可建：${reasonTxt}</div>` : '');
+    const gr = opts.grade;
+    const gradeLine = gr && (gr.cut || gr.fill || gr.tunnel)
+      ? `<div class="rr-line">纵坡：${gr.tunnel ? `<span style="color:#93c5fd">隧道 ${gr.tunnel} 格</span> · ` : ''}${gr.cut ? `削方 ${gr.cut} 格` : ''}${gr.cut && gr.fill ? ' · ' : ''}${gr.fill ? `填方 ${gr.fill} 格` : ''}${gr.tunnel ? ` · 隧道加价 $${(gr.tunnel * 2600).toLocaleString()}` : ''}</div>`
+      : '';
     el.innerHTML = `
       <div class="rr-angle"><b>${d}°</b><span>${arrow}</span>${(snapStep && !opts.align) ? `<em>吸附 ${snapStep}°</em>` : `<em>${opts.align ? '平行/垂直对齐' : '自由'}</em>`}</div>
       <div class="rr-line">路线 <b>${targetLen}</b> 格（约 ${(len * 0.08).toFixed(2)} km）${curves ? bdeg : ''}${elev ? ` · <span style="color:#ffd166">高架 ${elev} 级 (+${elev * 3} 单位)</span>` : ''}${ev.upgrade ? ` · 升级 ${ev.upgrade} 格` : ''}${blocked}</div>
       <div class="rr-line ${costCls}">费用 <b>$${ev.cost.toLocaleString()}</b>${ev.add ? ` · 新建 ${ev.add} 格` : ''}${ev.upgrade ? ` · 升级 ${ev.upgrade} 格` : ''}</div>
+      ${gradeLine}
       ${modeLine}${errLine}`;
     el.style.left = Math.min(window.innerWidth - 230, app._lastMouseX + 18) + 'px';
     el.style.top = Math.max(70, app._lastMouseY - 74) + 'px';
