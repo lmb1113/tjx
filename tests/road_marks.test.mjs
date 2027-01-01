@@ -342,3 +342,92 @@ test('笔画路标线不会被笔画路带盖住：laneMarkMesh 的 renderOrder 
   assert.equal(w.laneMarkMesh.material.depthWrite, false, '标线为不写深度的贴面');
   assert.ok(w._markObjs.some((m) => m.type === 'quad'), '笔画标线应进入 _markObjs（由合并网格渲染）');
 });
+
+// ============================================================================
+// 笔画交叉口（两条新画的路相交 / 丁字连接时不能空出一截）：
+//   交叉格由「路口方块 + 四向渐变段」接管（与整格路网的 NODE 路口一致），两条笔画都在该格让位到格边界。
+// ============================================================================
+import { analyzeStrokeNet, strokeRuns as strokeRunsJ } from '../src/render/strokegrid.js';
+import { commitRoute } from '../src/sim/roadtools.js';
+import { buildStrokeJunctions } from '../src/render/roadgeom.js';
+
+test('笔画交叉口：两条笔画十字相交 → 交叉格识别为交叉口，两条笔画都在该格让位到格边界（不再缺口）', () => {
+  const c = flat(30);
+  const ptsA = [{ x: 12, y: 20 }, { x: 28, y: 20 }];
+  const rA = commitRoute(c, polylineCells(ptsA), R_ARTERIAL);
+  c.addStroke(R_ARTERIAL, ptsA, (rA.changedCells || []).filter(([x, y]) => c.road[I(x, y)] === R_ARTERIAL));
+  const ptsB = [{ x: 20, y: 12 }, { x: 20, y: 28 }];
+  const rB = commitRoute(c, polylineCells(ptsB), R_ARTERIAL);
+  c.addStroke(R_ARTERIAL, ptsB, (rB.changedCells || []).filter(([x, y]) => c.road[I(x, y)] === R_ARTERIAL));
+  c.dirty.graph = true; c._rebuildGraph();
+  const cross = analyzeStrokeNet(c);
+  assert.equal(cross.length, 1, '十字交叉应恰好识别出 1 个交叉格');
+  assert.deepEqual([cross[0].cell % GRID, (cross[0].cell / GRID) | 0], [20, 20], '交叉格应为 (20,20)');
+  assert.equal(cross[0].arms.length, 4, '十字路口四向有路臂');
+  assert.ok(cross[0].boxW >= 4.8 - 1e-6, '方块宽应取最宽路臂（干道 4.8）');
+  // 两条笔画都在交叉格让位（从格边界收口）：到 (20,20) 格边界 (x=20±0.5) 结束
+  const drops = new Set(cross.map((q) => q.cell));
+  const sgA = strokeRunsJ(c, c.roadStrokes[0], drops), sgB = strokeRunsJ(c, c.roadStrokes[1], drops);
+  assert.equal(sgA.runs.length, 2, 'A 应在交叉格处断成两段');
+  assert.equal(sgB.runs.length, 2, 'B 应在交叉格处断成两段');
+  // 左段止于格边界（跨格边界时取相邻格：19 + 0.5 = 19.5），右段从另一侧边界起（20 + 0.5 = 20.5）
+  const aLeftEnd = Math.max(...sgA.runs[0].map((p) => p.gx));
+  const aRightStart = Math.min(...sgA.runs[1].map((p) => p.gx));
+  assert.ok(Math.abs(aLeftEnd - 19.5) < 1e-6, `A 左半段应止于格边界 x=19.5（实际 ${aLeftEnd}）`);
+  assert.ok(Math.abs(aRightStart - 20.5) < 1e-6, `A 右半段应从格边界 x=20.5 起（实际 ${aRightStart}）`);
+  const bTopEnd = Math.max(...sgB.runs[0].map((p) => p.gy));
+  const bBotStart = Math.min(...sgB.runs[1].map((p) => p.gy));
+  assert.ok(Math.abs(bTopEnd - 19.5) < 1e-6, `B 上段应止于格边界 y=19.5（实际 ${bTopEnd}）`);
+  assert.ok(Math.abs(bBotStart - 20.5) < 1e-6, `B 下段应从格边界 y=20.5 起（实际 ${bBotStart}）`);
+  // 交叉口方块铺满整个交叉格（含格心），路臂渐变段接到四向边界
+  const yCenterOf = (i) => (c.roadDeck && c.roadDeck[i] > -900 ? c.roadDeck[i] : 0);
+  const jp = buildStrokeJunctions(c, cross, { colorOf: () => [0.6, 0.6, 0.65], lift: 0.05, yCenterOf });
+  assert.ok(jp.length >= 4, '应生成路口方块 + 渐变段多边形');
+  const cx = (20 - 128 + 0.5) * CELL, cz = (20 - 128 + 0.5) * CELL;
+  // 方块：有以格心为顶点的三角形（扇形三角化）
+  const block = jp.filter((p) => p.pts.length === 3 && p.pts.some((v) => Math.abs(v[0] - cx) < 0.01 && Math.abs(v[2] - cz) < 0.01));
+  assert.ok(block.length >= 4, '交叉口方块应以格心为扇心三角化');
+  // 四向路臂：存在到达格边界的顶点（x = cx ± 4 或 z = cz ± 4）
+  const all = jp.flatMap((p) => p.pts);
+  assert.ok(all.some((v) => Math.abs(v[0] - (cx + CELL / 2)) < 0.05), '应有路臂到达东侧格边界');
+  assert.ok(all.some((v) => Math.abs(v[0] - (cx - CELL / 2)) < 0.05), '应有路臂到达西侧格边界');
+  assert.ok(all.some((v) => Math.abs(v[2] - (cz + CELL / 2)) < 0.05), '应有路臂到达南侧格边界');
+  assert.ok(all.some((v) => Math.abs(v[2] - (cz - CELL / 2)) < 0.05), '应有路臂到达北侧格边界');
+});
+
+test('笔画交叉口：T 字连接（从已有笔画的路格起笔接新路）同样识别为交叉口，主路在该格让位', () => {
+  const c = flat(31);
+  const ptsA = [{ x: 12, y: 20 }, { x: 28, y: 20 }];
+  const rA = commitRoute(c, polylineCells(ptsA), R_ARTERIAL);
+  c.addStroke(R_ARTERIAL, ptsA, (rA.changedCells || []).filter(([x, y]) => c.road[I(x, y)] === R_ARTERIAL));
+  // 从主路中间的 (20,20) 起笔向南接支路（同型：首格已在路网里 → 不登记到新笔画）
+  const ptsB = [{ x: 20, y: 20 }, { x: 20, y: 28 }];
+  const rB = commitRoute(c, polylineCells(ptsB), R_ARTERIAL);
+  c.addStroke(R_ARTERIAL, ptsB, (rB.changedCells || []).filter(([x, y]) => c.road[I(x, y)] === R_ARTERIAL));
+  c.dirty.graph = true; c._rebuildGraph();
+  const cross = analyzeStrokeNet(c);
+  assert.equal(cross.length, 1, 'T 字连接只应有 1 个交叉格（不误伤相邻的 A 格）');
+  assert.deepEqual([cross[0].cell % GRID, (cross[0].cell / GRID) | 0], [20, 20]);
+  assert.equal(cross[0].arms.length, 3, 'T 字路口三向有路臂');
+  const drops = new Set(cross.map((q) => q.cell));
+  const sgA = strokeRunsJ(c, c.roadStrokes[0], drops);
+  assert.equal(sgA.runs.length, 2, '主路在交叉格让位 → 断成两段');
+  // 支路从 (20,20) 格边界 (20.5) 起向南
+  const sgB = strokeRunsJ(c, c.roadStrokes[1], drops);
+  assert.ok(Math.abs(sgB.runs[0][0].gy - 20.5) < 1e-6, `支路应从交叉格边界 y=20.5 起（实际 ${sgB.runs[0][0].gy}）`);
+});
+
+test('笔画交叉口判定不误伤单条斜路：斜向笔画（多条格阶梯相邻）不被当成交叉口', () => {
+  const c = flat(32);
+  for (const a of [14, 21, 28, 37, 52]) {
+    for (const k of [...c.roadStrokes.keys()]) { const cc = c.roadStrokes[k].cells.map(([x, y]) => [x, y]); for (const [x, y] of cc) c.setRoad(x, y, 0); }
+    c.clearStrokes(); c.dirty.graph = true; c._rebuildGraph();
+    const rad = (a * Math.PI) / 180;
+    const pts = [{ x: 14, y: 14 }, { x: 14 + Math.cos(rad) * 14, y: 14 + Math.sin(rad) * 14 }];
+    const cells = polylineCells(pts);
+    for (const [x, y] of cells) c.setRoad(x, y, R_ARTERIAL);
+    c.addStroke(R_ARTERIAL, pts, cells);
+    c.dirty.graph = true; c._rebuildGraph();
+    assert.equal(analyzeStrokeNet(c).length, 0, `角度 ${a}° 的单条斜路不应被识别出交叉口`);
+  }
+});

@@ -344,9 +344,10 @@ export function marksOfCell(marks, i, role) {
  *     - 步行街不画；高速/快速路/轨道不画人行设施
  *     - 接入路口的一端（紧邻 NODE 且 junction）：留出 CLIP 距离，依次画斑马线 → 停止线 → 导向箭头
  */
-export function buildStrokeMarks(city, net, strokegrid) {
+export function buildStrokeMarks(city, net, strokegrid, dropSet) {
   const marks = [];
   if (!city.roadStrokes || !city.roadStrokes.length) return marks;
+  const drop = (dropSet && dropSet.size) ? dropSet : null;
   const WHITE = MARK_COLORS.white, YELLOW = MARK_COLORS.yellow;
   const mask = city.roadMask || [];
   const road = city.road;
@@ -354,7 +355,7 @@ export function buildStrokeMarks(city, net, strokegrid) {
 
   for (let si = 0; si < city.roadStrokes.length; si++) {
     const st = city.roadStrokes[si];
-    const sg = (strokegrid && strokegrid[si]) || strokeRuns(city, st);
+    const sg = (strokegrid && strokegrid[si]) || strokeRuns(city, st, drop);
     if (!sg) continue;
     const def = sg.def;
     if (!def || def.pedestrian) continue;

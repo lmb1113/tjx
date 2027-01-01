@@ -239,3 +239,100 @@ export function buildRoadSurface(city, net, opts = {}) {
   }
   return prims;
 }
+
+/**
+ * 笔画交叉口（经 `analyzeStrokeNet` 判定的交叉格）的「交叉口方块 + 四向渐变段」几何。
+ *   crossCells：[{ cell, boxW, arms: [{ dx, dz, w, yFar }] }]
+ *   opts：{ colorOf(i, lvl), lift, yCenterOf(i) }
+ * 与整格路 NODE 路口同一套形状：方块四角「两侧都没有路臂」的角才削圆角；路臂从方块边缘宽 boxW
+ * 沿 smoothstep 曲线收窄到路臂宽，铺到格边界（HALF）；抬升 lift 与 roadSurface 一致。
+ * 返回 [{ i, lvl, pts, c }]（pts 为凸多边形顶点）。
+ */
+export function buildStrokeJunctions(city, crossCells, opts = {}) {
+  const colorOf = opts.colorOf || (() => [0.6, 0.62, 0.65]);
+  const lift = opts.lift !== undefined ? opts.lift : ROAD_LIFT;
+  const out = [];
+  if (!crossCells || !crossCells.length) return out;
+  const FL_SEG = 4;
+  for (const cc of crossCells) {
+    const i = cc.cell;
+    const x = i % GRID, y = (i / GRID) | 0;
+    const px = cellCX(x), pz = cellCZ(y);
+    const lvl = city.road[i] || 1;
+    const col0 = colorOf(i, lvl);
+    const y0 = opts.yCenterOf ? opts.yCenterOf(i) : (city.roadDeck && city.roadDeck[i] > -900 ? city.roadDeck[i] : (city.hgt ? (city.hgt[i] || 0) : 0));
+    const yc = y0 + lift;
+    const boxW = Math.min(CELL, cc.boxW || 4);
+    const half = boxW / 2;
+    // 四向：方向索引 0=N 1=E 2=S 3=W；远端高度 = 与邻格在边界处的高度（与整格路直行带同一公式：
+    // (本格设计高程 + 邻格设计高程)/2 + lift），保证路臂末端与相邻笔画的带状路面高度无缝
+    const arm = [0, 1, 2, 3].map((d) => {
+      const a = (cc.arms || []).find((q) => q.dx === DIR_DX[d] && q.dz === DIR_DZ[d]);
+      if (!a) return { has: false, w: 0, yFar: yc, dx: DIR_DX[d], dz: DIR_DZ[d] };
+      const nx = x + DIR_DX[d], ny = y + DIR_DZ[d];
+      let yFar = yc;
+      if (nx >= 0 && ny >= 0 && nx < GRID && ny < GRID) {
+        const j = ny * GRID + nx;
+        if (city.road[j] && !city.roadStroke[j]) yFar = (y0 + cellSurfY(city, j)) * 0.5 + lift;
+        else yFar = y0 + lift;
+      }
+      return { has: true, w: a.w, yFar, dx: DIR_DX[d], dz: DIR_DZ[d] };
+    });
+    const gx = (arm[1].yFar - arm[3].yFar) / (2 * HALF);
+    const gz = (arm[2].yFar - arm[0].yFar) / (2 * HALF);
+    const yPlane = (wx2, wz2) => yc + gx * (wx2 - px) + gz * (wz2 - pz);
+    const add = (pts, c = col0, curb = false) => out.push({ i, lvl, pts, c, curb });
+
+    // ---- 交叉口方块（无路臂的角削圆角）----
+    const R = Math.min(1.0, half * 0.5);
+    const cornerDef = [
+      { sx: 1, sz: -1, a0: -Math.PI / 2, dA: 1, dB: 0 },  // NE
+      { sx: 1, sz: 1, a0: 0, dA: 1, dB: 2 },              // SE
+      { sx: -1, sz: 1, a0: Math.PI / 2, dA: 3, dB: 2 },   // SW
+      { sx: -1, sz: -1, a0: Math.PI, dA: 3, dB: 0 },      // NW
+    ];
+    const outline = [];
+    for (const cn of cornerDef) {
+      const cornerX = px + cn.sx * half, cornerZ = pz + cn.sz * half;
+      if (arm[cn.dA].has || arm[cn.dB].has) { outline.push([cornerX, yPlane(cornerX, cornerZ), cornerZ]); continue; }
+      const ccx = px + cn.sx * (half - R), ccz = pz + cn.sz * (half - R);
+      for (let s = 0; s <= ARC_SEG; s++) {
+        const th = cn.a0 + (s / ARC_SEG) * (Math.PI / 2);
+        const vx = ccx + Math.cos(th) * R, vz = ccz + Math.sin(th) * R;
+        outline.push([vx, yPlane(vx, vz), vz]);
+      }
+    }
+    {
+      const yC = yPlane(px, pz);
+      for (let q2 = 0; q2 < outline.length; q2++) {
+        const A = outline[q2], B = outline[(q2 + 1) % outline.length];
+        add([A, B, [px, yC, pz]]);
+      }
+    }
+
+    // ---- 路臂渐变段（方块边缘 → 格边界，smoothstep 收窄）----
+    for (let d = 0; d < 4; d++) {
+      if (!arm[d].has) continue;
+      const { dx, dz, w: wA, yFar } = arm[d];
+      const s0 = half, s1 = HALF;
+      const h0 = half, h1 = Math.min(half, wA / 2);
+      const yA = yPlane(px + dx * s0, pz + dz * s0);
+      if (s1 - s0 < 0.03) {
+        if (Math.abs(h0 - h1) < 0.02) continue;
+      }
+      const pt = (s, lat, yy) => dx !== 0 ? [px + dx * s, yy, pz + lat] : [px + lat, yy, pz + dz * s];
+      let prevL = null, prevR = null;
+      for (let k = 0; k <= FL_SEG; k++) {
+        const u = k / FL_SEG;
+        const sm = u * u * (3 - 2 * u);
+        const s = s0 + (s1 - s0) * u;
+        const h = h0 + (h1 - h0) * sm;
+        const yy = yA + (yFar - yA) * u;
+        const L = pt(s, -h, yy), R2 = pt(s, h, yy);
+        if (prevL) add([prevL, prevR, R2, L]);
+        prevL = L; prevR = R2;
+      }
+    }
+  }
+  return out;
+}

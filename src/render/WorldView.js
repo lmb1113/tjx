@@ -23,8 +23,8 @@ import { signalCycleAt, signalPlan, SIG_DIRS, SIG_BIT, phaseName, SIGNAL_LAMPS_P
 import { trafficTimeScale } from '../core/timeScale.js';
 import { MeshBuilder } from './roadmesh.js';
 import { analyzeRoadNet, buildRoadMarks, buildStrokeMarks, KIND, cellSurfY } from './roadmarks.js';
-import { strokeRuns, heightAtGrid } from './strokegrid.js';
-import { buildRoadSurface, ROAD_LIFT as RG_LIFT } from './roadgeom.js';
+import { strokeRuns, heightAtGrid, analyzeStrokeNet } from './strokegrid.js';
+import { buildRoadSurface, buildStrokeJunctions, ROAD_LIFT as RG_LIFT } from './roadgeom.js';
 
 /**
  * 施工裁剪材质：按每实例的施工高度 aGrow 裁掉高于它的片元（世界高度 = 模型本地 y，因为 y 方向不做缩放）。
@@ -1109,8 +1109,19 @@ export class WorldView {
     const elevOf = (j) => (c.roadElev ? (c.roadElev[j] | 0) : 0);
     const isTunCell = (i) => !elevOf(i) && c.roadTunnel && c.roadTunnel[i];
 
+    // ---- 0) 笔画交叉口：两条笔画 / 笔画与整格路在同一格相交时，该格由「路口方块 + 四向渐变段」接管 ----
+    //   （否则两条路带截面在格边界错开 1.6 单位，看起来路口空出一截）
+    const cross = analyzeStrokeNet(c);
+    this._strokeCross = cross;
+    const crossSet = new Set(cross.map((q) => q.cell));
+
     // ---- 1) 路面：直行带 / 路口方块 / 渐变段 / 尽头半圆 / 路缘带（几何由 roadgeom.js 生成）----
     const prims = buildRoadSurface(c, net, { colorOf, lift: RG_LIFT });
+    if (cross.length) {
+      const yCenterOf = (i) => (c.roadDeck && c.roadDeck[i] > -900 ? c.roadDeck[i] : this.groundY(i));
+      const jp = buildStrokeJunctions(c, cross, { colorOf, lift: RG_LIFT, yCenterOf });
+      for (const p of jp) prims.push(p);
+    }
     const roadPrims = this._roadPrims || (this._roadPrims = []);
     roadPrims.length = 0;
     let polyV = 0, polyI = 0;
@@ -1179,7 +1190,7 @@ export class WorldView {
     if (rebuildMarks) {
       const marks = buildRoadMarks(c, net);
       if (c.roadStrokes && c.roadStrokes.length) {
-        const sm = buildStrokeMarks(c, net, this._strokeRuns);
+        const sm = buildStrokeMarks(c, net, this._strokeRuns, crossSet);
         for (let q = 0; q < sm.length; q++) marks.push(sm[q]);
       }
       this._markObjs = marks;
@@ -1308,10 +1319,12 @@ export class WorldView {
     this._strokeRuns = [];
     const colorAt = (ci, lvl) => this._roadColor(ci, lvl);
     const h = ROAD_LIFT; // 笔画路面顶面贴地，板厚（def.h）不再露出
+    // 交叉口格（被路口方块取代）：所有笔画在该格让位，从格边界收口
+    const drop = new Set((this._strokeCross || analyzeStrokeNet(c)).map((q) => q.cell));
     for (let si = 0; si < c.roadStrokes.length; si++) {
       const st = c.roadStrokes[si];
       // 几何采样（加密 / 裁剪 / 法线 / 高程）统一走 strokegrid.strokeRuns：标线生成复用同一份结果
-      const sgr = strokeRuns(c, st);
+      const sgr = strokeRuns(c, st, drop);
       this._strokeRuns[si] = sgr;
       if (!sgr || !sgr.runs.length) continue;
       const lvl = sgr.lvl;

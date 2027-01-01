@@ -151,7 +151,7 @@ test('斜向笔画（非轴对齐）：连续一条路只生成 1 段网格，�
   const c = flatCity(5);
   for (const a of [14, 21, 28, 37, 52]) {
     for (let k = c.roadStrokes.length - 1; k >= 0; k--) { // 清掉上一条
-      for (const [x, y] of c.roadStrokes[k].cells) c.setRoad(x, y, 0);
+      for (const [x, y] of [...c.roadStrokes[k].cells]) c.setRoad(x, y, 0);
       c.clearStrokes();
     }
     const rad = (a * Math.PI) / 180;
