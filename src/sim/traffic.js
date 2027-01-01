@@ -196,7 +196,9 @@ function edgeCost(city, road, con, truck, bias, e, eOutCell, eTurn, eLen) {
   if (city.roadElev && city.roadElev[j]) c *= 1.05;
   if (truck && (rd.lanes <= 1 || rd.pedestrian)) c *= 4.0;
   const turn = eTurn[e];
-  if (turn === 2) c += 0.5; else if (turn === 1) c += 0.1; else if (turn === 3) c += 1.0;
+  // 转向代价：左转 0.5 / 右转 0.1 / 掉头（turn=3）6.0 —— 掉头只作最后手段，
+  //   否则目的地在后方时 A* 会在路中间直接折返（视觉上就是「突然掉头」）
+  if (turn === 2) c += 0.5; else if (turn === 1) c += 0.1; else if (turn === 3) c += 6.0;
   const cg = con ? Math.min(1.5, con[j] || 0) : 0;
   if (cg > 0.05) c *= 1 + cg * cg * 1.4;
   const sigCell = city.junctionRepOf && city.junctionRepOf(j) >= 0 ? city.junctionRepOf(j) : j;
@@ -228,6 +230,7 @@ export function findRoadRoute(city, from, to, opts = {}) {
   const heur = (cell) => (Math.abs((cell % GRID) - tx) + Math.abs(((cell / GRID) | 0) - ty)) * H;
   const bias = opts.bias || 0;
   const truck = !!opts.truck;
+  const noFirst = opts.noFirst !== undefined ? opts.noFirst : -1; // 第一步不许走向这个格（绕圈返程：不原路折返）
   const m0 = city.roadMask[from];
   if (!m0) return null;
   const fx = from % GRID, fy = (from / GRID) | 0;
@@ -238,6 +241,7 @@ export function findRoadRoute(city, from, to, opts = {}) {
     const nx = fx + DX[dout], ny = fy + DY[dout];
     if (nx < 0 || ny < 0 || nx >= GRID || ny >= GRID) continue;
     const j = ny * GRID + nx;
+    if (j === noFirst) continue; // 绕圈返程：第一步不回头
     if (!road[j] || !city.roadMask[j] || isTrackRoad(road[j])) continue;
     if (city.roadDir) {
       const bit = BIT[dout];
@@ -1385,19 +1389,16 @@ export class TrafficSystem {
     const rng = this._rng;
     const cnt = this._counts;
 
-    // 1) 退役超量的普通车辆（已标记退役的累计时间，到点强制移除）
-    // 退役宽限：自然流逝时让退役车开到终点再消失；若超出量很大（时段骤降/手动跳时刻）则快速清场
-    const totalNow = cnt.od + cnt.npc + cnt.inbound;
-    const overNow = Math.max(0, cnt.od - tg.odTarget) + Math.max(0, cnt.npc - tg.npcTarget) + Math.max(0, cnt.inbound - tg.inTarget);
-    const abrupt = totalNow > 0 && overNow > totalNow * 0.32;
-    const grace = abrupt ? 2.2 : 26;
+    // 1) 退役超量的普通车辆：开到当前行程终点后自然离场（不在路中间凭空消失）
+    //    宽限按每辆车「剩余路程 / 最低行车速度」给足（以前时段骤降时统一 2.2s 清场 →
+    //    几十辆车在路中间集体蒸发，看起来就是车凭空消失）；宽限只作极端兜底（长期堵死不动）
     let hasDead = false;
     for (let n = 0; n < list.length; n++) {
       const v = list[n];
       if (!v._retiring) continue;
       v._retireAcc += elapsed;
-      // 退役车尽量开到终点自然消失；兜底：超过时限仍未到（堵车/断头/骤降跳时刻）的直接移除
-      if (v._retireAcc > grace) { v._dead = true; hasDead = true; this._forceDead = (this._forceDead || 0) + 1; }
+      const grace = v._retireGrace || 60;
+      if (v._retireAcc > grace && v.v < 0.25) { v._dead = true; hasDead = true; this._forceDead = (this._forceDead || 0) + 1; }
     }
     if (hasDead) this.list = list.filter((v) => !v._dead);
     const cur = this.list;
@@ -1416,7 +1417,7 @@ export class TrafficSystem {
     for (const cat of ['od', 'npc', 'inbound']) {
       let need = wantRetire[cat];
       if (need <= 0 || retireBudget <= 0) continue;
-      // 优先挑“已走过大半程”的车（能尽快到终点自然消失），减少突兀
+      // 优先挑「剩余路程最短」的车（能尽快开到终点自然离场，不在路中间被删）
       const cand = [];
       for (let n = 0; n < cur.length; n++) {
         const v = cur[n];
@@ -1425,9 +1426,12 @@ export class TrafficSystem {
         cand.push(v);
       }
       if (!cand.length) continue;
-      cand.sort((a, b) => (b.s / (b.path.len || 1)) - (a.s / (a.path.len || 1)));
+      cand.sort((a, b) => ((a.path.len || 1) - a.s) - ((b.path.len || 1) - b.s));
       for (let n = 0; n < cand.length && need > 0 && retireBudget > 0; n++) {
-        cand[n]._retiring = true; cand[n]._retireAcc = 0;
+        const v = cand[n];
+        v._retiring = true; v._retireAcc = 0;
+        // 宽限：按剩余路程 / 保守车速 + 20s 余量（堵车、红灯都有足够时间开完）
+        v._retireGrace = Math.max(45, ((v.path.len || 0) - v.s) / 0.55 + 20);
         need--; retireBudget--;
       }
     }
@@ -1636,6 +1640,10 @@ export class TrafficSystem {
           }
         } else if (v._retiring) {
           // 按节律退役：到达目的地后自然消失（不瞬移）
+          v._dead = true; dead = true; this._naturalDead = (this._naturalDead || 0) + 1;
+          continue;
+        } else if (v.role === 'inbound' && v._dir < 0) {
+          // 外部来车「下班出城」：终点就是城市连接口 → 直接离场（不再掉头折返城内）
           v._dead = true; dead = true; this._naturalDead = (this._naturalDead || 0) + 1;
           continue;
         } else {
@@ -2012,7 +2020,7 @@ export class TrafficSystem {
     const rng = this._rng;
     const o = v._odRef;
     if (o) {
-      // 当前这趟的终点（= 路径最后一格）；下一趟 = 原路反向（干净、几何连续：掉头不插贝塞尔）
+      // 当前这趟的终点（= 路径最后一格）
       const cur = v.path.cells[v.path.cells.length - 1];
       const ods = this._odList();
       if (ods.indexOf(o) >= 0) {
@@ -2023,19 +2031,86 @@ export class TrafficSystem {
         const nextEnd = v._dir > 0 ? fwdFrom : fwdTo;
         const truck = v.kind === 'truck' || v.kind === 'dumpTruck';
         if (nextEnd === cur) return this._continueNpc(v);
-        const r = findRoadRoute(c, cur, nextEnd, { truck, bias: 0.02 + rng() * 0.04 });
-        if (r && r.cells.length >= 2) {
-          const append = r.cells[0] === cur ? r.cells.slice(1) : r.cells;
-          if (append.length) {
-            const np = this._appendCells(v, append);
-            if (np) { v._dir = -v._dir; return true; }
-          }
+        // 返程目的地是城外（连接口）：车到边界就离场，不折返
+        if (c._connMask && c._connMask[cur] && o.d < 0) {
+          v._dead = true;
+          this._naturalDead = (this._naturalDead || 0) + 1;
+          return false;
         }
-        // 回不去（路网变化/断头）：换随机目的地继续开
+        // 返程不能「原地掉头」：从终点沿行进方向继续走，绕到邻近路口再折返目的地（见 _returnCells）
+        const back = this._returnCells(v, cur, nextEnd, truck);
+        if (back) {
+          const np = this._appendCells(v, back);
+          if (np) { v._dir = -v._dir; return true; }
+        }
+        // 断头路 / 绕不出去：换随机目的地（能直行就直行，不原地掉头）
         return this._continueNpc(v);
       }
     }
     return this._continueNpc(v);
+  }
+
+  /**
+   * 返程路线（禁止在终点原地掉头）：
+   *   - 先找「从终点继续向前」的邻居格（不是本趟驶来的那一格），优先正前方（直行），其次左右转；
+   *   - 从该邻居格寻路到 nextEnd，把 [cur, n, ...route] 作为追加格序列（车绕到前面再回来）；
+   *   - 每个候选都失败（断头路/单行限制）→ 返回 null，由调用方走 NPC 兜底。
+   */
+  _returnCells(v, cur, nextEnd, truck) {
+    const c = this.city;
+    const cellsOld = v.path.cells;
+    if (!cellsOld || cellsOld.length < 2) return null;
+    const prev = cellsOld[cellsOld.length - 2];
+    const dIn = dirBetween(prev, cur);
+    const rng = this._rng;
+    for (const cand of this._fwdNeighbors(cur, dIn, v.kind)) {
+      const n = cand.cell;
+      // 从 n 出发的路线不许第一步就折回 cur（否则等于在 n 处原地掉头）→ 绕一个街区再回来
+      const r = findRoadRoute(c, n, nextEnd, { truck, bias: 0.02 + rng() * 0.04, noFirst: cur });
+      if (r && r.cells && r.cells.length >= 2) {
+        const out = [n].concat(r.cells.slice(1));
+        if (out.length >= 2 && out[1] !== prev && out[1] !== cur) return out;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * 从「终点格 cur（刚驶入方向 dIn）」出发，选一个「向前继续走、不在原地折返」的邻居格：
+   *   - 候选：直行 → 右转 → 左转（不选来路方向 = 不倒车）；
+   *   - 过滤：邻居 n 必须能通行，且 n 前方（除 cur 外）还有别的可通行格（否则走到 n 就被迫折返 = 掉头）；
+   *   - 返回 [{ cell:n, dir:d }]（按优先级排序），无可用 → []。
+   */
+  _fwdNeighbors(cur, dIn, kind) {
+    const c = this.city;
+    const fx = cur % GRID, fy = (cur / GRID) | 0;
+    const out = [];
+    const okCell = (i) => i >= 0 && i < N && c.road[i] && c.roadMask[i] && !isTrackRoad(c.road[i]) && laneOkFor(c, i, kind);
+    for (const d of [dIn, (dIn + 1) & 3, (dIn + 3) & 3]) {
+      const nx = fx + DX[d], ny = fy + DY[d];
+      if (!(nx >= 0 && ny >= 0 && nx < GRID && ny < GRID)) continue;
+      const n = ny * GRID + nx;
+      if (!okCell(n)) continue;
+      if (c.roadDir && ((c.roadDir[cur] && c.roadDir[cur] !== BIT[d]) || (c.roadDir[n] && c.roadDir[n] !== BIT[d]))) continue;
+      // n 前方（除 cur 外）是否还有路？没有 = 死胡同，走到 n 只能折返
+      const nx2 = nx + DX[d], ny2 = ny + DY[d];
+      let hasAhead = false;
+      const m = c.roadMask[n] & ~BIT[(d + 2) & 3]; // 去掉来路方向
+      if (m) {
+        for (const dd of [d, (d + 1) & 3, (d + 3) & 3]) {
+          if (!(m & BIT[dd])) continue;
+          const ax = nx + DX[dd], ay = ny + DY[dd];
+          if (!(ax >= 0 && ay >= 0 && ax < GRID && ay < GRID)) continue;
+          if (okCell(ay * GRID + ax)) { hasAhead = true; break; }
+        }
+      }
+      void nx2; void ny2;
+      if (!hasAhead && (c.roadMask[n] || 0) !== BIT[(d + 2) & 3]) continue;
+      out.push({ cell: n, dir: d, deadEnd: !hasAhead });
+    }
+    // 先有前路的（非死胡同），后死胡同（真断头路才允许）
+    out.sort((a, b) => (a.deadEnd ? 1 : 0) - (b.deadEnd ? 1 : 0));
+    return out;
   }
 
   /** 把一段后续格序列拼到现有路径尾部（保持 s 与几何连续）；路径过长时裁掉前缀并平移 s */
@@ -2073,7 +2148,7 @@ export class TrafficSystem {
     return true;
   }
 
-  /** 随机 NPC：从当前终点“直行穿过”到下一格再寻路（避免在终点格插入转弯导致位置跳变） */
+  /** 随机 NPC：从当前终点继续向前，在相邻路口转弯/直行到下一个随机目的地（不原地掉头） */
   _continueNpc(v) {
     const c = this.city;
     const rng = this._rng;
@@ -2084,31 +2159,30 @@ export class TrafficSystem {
     const prev = cellsOld[nOld - 2];
     if (!laneOkFor(c, from, v.kind)) return false;
     const dIn = dirBetween(prev, from);
-    const fx = from % GRID, fy = (from / GRID) | 0;
-    const ax = fx + DX[dIn], ay = fy + DY[dIn];
-    let ahead = -1;
-    if (ax >= 0 && ay >= 0 && ax < GRID && ay < GRID) {
-      const ai = ay * GRID + ax;
-      if (c.road[ai] && c.roadMask[ai] && laneOkFor(c, ai, v.kind)) ahead = ai;
-    }
+    const candN = this._fwdNeighbors(from, dIn, v.kind);
     const r = rng();
     const lo = r < 0.5 ? 4 : r < 0.82 ? 10 : 22;
     const hi = r < 0.5 ? 10 : r < 0.82 ? 24 : 64;
     const truck = v.kind === 'truck' || v.kind === 'dumpTruck';
-    let route = null;
-    if (ahead >= 0) {
-      let dest = this._randomTarget(ahead, lo, hi, v.kind);
-      if (dest < 0) dest = this._randomTarget(ahead, 3, 80, v.kind);
-      if (dest >= 0) route = findRoadRoute(c, ahead, dest, { truck, bias: 0.02 + rng() * 0.04 });
-      if (!route || route.cells.length < 3) route = { cells: [ahead, from] };
-    } else {
-      route = { cells: [from, prev] };
+    for (const cand of candN) {
+      const n = cand.cell;
+      // 从 n 出发的路线不许第一步就折回 from（否则等于在 n 处原地掉头）
+      let dest = this._randomTarget(n, lo, hi, v.kind);
+      if (dest < 0) dest = this._randomTarget(n, 3, 80, v.kind);
+      if (dest < 0 || dest === from) continue;
+      const route = findRoadRoute(c, n, dest, { truck, bias: 0.02 + rng() * 0.04, noFirst: from });
+      if (!route || route.cells.length < 2) continue;
+      const append = [n].concat(route.cells.slice(1));
+      if (append.length >= 2 && append[1] === prev) continue;
+      if (this._appendCells(v, append)) { v._npcGoal = dest; return true; }
     }
-    const append0 = route.cells[0] === from ? route.cells.slice(1) : route.cells;
-    const append = append0.slice();
-    if (!append.length || append[0] === from) append.shift();
-    if (!append.length) return false;
-    return this._appendCells(v, append);
+    // 最后手段（死胡同 / 绕不出去）：沿原格折返 —— buildLanePath 会在这格画半椭圆 U 形回环
+    //   （弧长 ≈1 格、朝向连续、过弯限速），不是原地翻头；总比卡在终点不动好
+    if (laneOkFor(c, prev, v.kind)) {
+      const okRev = this._appendCells(v, [prev]);
+      if (okRev) { v._npcGoal = -1; return true; }
+    }
+    return false;
   }
 }
 

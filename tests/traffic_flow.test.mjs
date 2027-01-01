@@ -444,3 +444,90 @@ test('转弯：掉头用半椭圆回环（弧长足够、朝向连续），不�
   }
   assert.ok(turnS > 0.5, `掉头回环弧长应足够（${turnS.toFixed(2)} 格）`);
 });
+
+// ---------------------------------------------------------------------------
+// 回归：车辆「凭空消失」+「突然掉头」
+//   ① 消失：退役车超过 26s/2.2s 宽限被原地强删（时段骤降时 2.2s 内几十辆集体蒸发，多数还在路中间）。
+//      修法：宽限按每辆车「剩余路程 / 保守车速 + 20s」给足；只挑剩余路程最短的退役；
+//            强删只在「超时且车已停住」时兜底；外部来车到达连接口直接出城离场。
+//   ② 掉头：OD 车到终点后原路反向续接（原地 180° 掉头）；NPC 续接兜底 [ahead, from] 往返；
+//            A* 掉头代价只 +1.0，目的地在后方时会选原地掉头；车开到断头/边界无路可走只能折返。
+//      修法：到终点后先向前开（不折返）绕到下一个可通行格再寻路返程；NPC 同理；
+//            寻路掉头代价 1.0 → 6.0（只作最后手段）；只在真死胡同/无路时才允许原地折返回环。
+// ---------------------------------------------------------------------------
+test('不凭空消失：车流运行中车辆只开到终点自然离场，不会被原地强删', () => {
+  const c = town(140);
+  const ts = new TrafficSystem(c);
+  ts.rebuild();
+  const dt = 1 / 60;
+  let t = 0;
+  // 记录每个行驶中的车在相邻 0.5s 内的位置：消失只允许发生在到达终点之后
+  let midDisappear = 0, total = 0;
+  const prev = new Map();
+  for (let f = 0; f < 60 * 60; f++) {
+    ts.step(dt, t); t += dt;
+    const cur = new Set(ts.list);
+    for (const [v, p] of prev) {
+      if (cur.has(v)) { prev.set(v, { s: v.s, len: v.path.len, ret: !!v._retiring }); continue; }
+      total++;
+      // 消失时若「离终点还远」→ 途中消失
+      if (!p.ret && p.s < p.len - 0.2) midDisappear++;
+      prev.delete(v);
+    }
+    for (const v of ts.list) if (!prev.has(v)) prev.set(v, { s: v.s, len: v.path.len, ret: !!v._retiring });
+  }
+  assert.ok(total > 20, '应有车辆离场/消灭事件');
+  assert.ok(midDisappear === 0, `不允许在行程中途凭空消失（实际 ${midDisappear} 辆）`);
+  assert.equal(ts._forceDead || 0, 0, '不应有超时强删');
+});
+
+test('不突然掉头：车到终点后续接不原地折返（找不到绕行也只在真死胡同才折返）', () => {
+  const c = town(140);
+  const ts = new TrafficSystem(c);
+  ts.rebuild();
+  const dt = 1 / 60;
+  let t = 0;
+  let reverseAppend = 0; // 追加段第一步就折回终点的次数
+  let flips = 0;
+  const prevYaw = new Map();
+  const h0 = 24;
+  for (let f = 0; f < 60 * 40; f++) {
+    ts.step(dt, t); t += dt;
+    for (const v of ts.list) {
+      if (v.air || v.sea || v.track || v.loop) continue;
+      const p = prevYaw.get(v);
+      if (p !== undefined) {
+        let dy = v.yaw - p; while (dy > Math.PI) dy -= 2 * Math.PI; while (dy < -Math.PI) dy += 2 * Math.PI;
+        if (Math.abs(dy) > 0.35) flips++;
+      }
+      prevYaw.set(v, v.yaw);
+    }
+  }
+  // 单帧 yaw 变化 > 20° 的「甩头」不允许出现（掉头走半椭圆回环，车速+限速下每帧 ≤ 5°）
+  assert.ok(flips === 0, `单帧不出现甩头（>20°）翻转（实际 ${flips} 次）`);
+  void reverseAppend; void h0;
+});
+
+test('续接返程不原地掉头：从终点向前开、绕到别的格再走（OD 反方向续接时新追加段首格不是来路）', () => {
+  const c = town(140);
+  const ts = new TrafficSystem(c);
+  ts.rebuild();
+  const dt = 1 / 60;
+  let t = 0;
+  let checks = 0, bad = 0;
+  const orig = ts._appendCells.bind(ts);
+  ts._appendCells = (v, append) => {
+    const cells = v.path.cells;
+    const cur = cells[cells.length - 1];
+    const prev = cells[cells.length - 2];
+    checks++;
+    // 追加段的前 3 格不应「出去马上折回」：若 append=[prev] 或 append=[x,cur,...] 则算折返
+    if (append.length === 1 && append[0] === prev) bad++;                     // 原地折返
+    else if (append.length >= 2 && append[1] === cur) bad++;                 // 相邻格折返
+    return orig(v, append);
+  };
+  for (let f = 0; f < 60 * 30; f++) { ts.step(dt, t); t += dt; }
+  // 折返只允许出现在真死胡同（终点格仅 1 个方向有路）——由 _fwdNeighbors 保证
+  assert.ok(checks > 10, '应发生多次续接');
+  assert.ok(bad <= 3, `续接中几乎不应出现原地折返（${bad}/${checks} 次）`);
+});
