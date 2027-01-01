@@ -14,6 +14,7 @@ import { signalCycleAt, phaseName, SIG_DIRS } from '../sim/signals.js';
 import { fmtClock, phaseOf, trafficLevel } from '../sim/daytime.js';
 import { iconSvg, CAT_ICON, VIEW_ICON, TRANSIT_ICON, MENU_ICON } from './icons.js';
 import { utilText } from '../sim/units.js';
+import { vehicleInfoModel } from '../sim/vehicleInfo.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const CITY_NAME_KEY = 'modelforge-city-name-v1';
@@ -34,6 +35,7 @@ export class UIManager {
     this._lastPop = -1;
     this._toasts = [];
     this._inspectCell = -1;
+    this._inspectVehicleId = -1;
     this._build();
     this.cityName = this._loadCityName();
     this.setCityName(this.cityName);
@@ -88,7 +90,7 @@ export class UIManager {
 
       <div id="bottombar">
         <div id="bottombar-inner">
-          <button class="cat" data-cat="inspect" title="查看信息（I）"><span class="ci">${iconSvg(CAT_ICON.inspect, 16)}</span><span class="cn">查看</span><span class="ck">I</span></button>
+          <button class="cat" data-cat="inspect" title="查看信息（I）：点击格子或车辆查看详情（不悬停触发）"><span class="ci">${iconSvg(CAT_ICON.inspect, 16)}</span><span class="cn">查看</span><span class="ck">I</span></button>
           <button class="cat" data-cat="road" title="交通与路网（B）"><span class="ci">${iconSvg(CAT_ICON.road, 16)}</span><span class="cn">交通</span><span class="ck">B</span></button>
           <button class="cat" data-cat="zone" title="分区规划（住宅 / 商业 C / 工业 V）"><span class="ci">${iconSvg(CAT_ICON.zone, 16)}</span><span class="cn">分区</span><span class="ck"></span></button>
           <button class="cat" data-cat="facility" title="服务设施"><span class="ci">${iconSvg(CAT_ICON.facility, 16)}</span><span class="cn">设施</span><span class="ck"></span></button>
@@ -774,7 +776,8 @@ export class UIManager {
     this.syncTool();
     this.syncView();
     this.syncSpeed();
-    if (this._inspectCell >= 0) this.showInspect(this._inspectCell, false);
+    if (this._inspectVehicleId >= 0) this._refreshVehicleInspect();
+    else if (this._inspectCell >= 0) this.showInspect(this._inspectCell, false);
     if (this._subOpen === 'land') this._refreshLandInfo();
     this._refreshSigKv();
   }
@@ -785,7 +788,10 @@ export class UIManager {
     if (this._frame % 12 === 0) { this.refreshRightLight(); this._refreshViewStats(); if (this._frame % 36 === 0) this._refreshConnInfo(); }
     if (this._frame % 20 === 0) { this.refreshFinance(); }
     if (this._frame % 45 === 0) { this.drawMinimap(); this.drawHistory(); }
-    if (this._frame % 6 === 0 && this._inspectCell >= 0) this.showInspect(this._inspectCell, false);
+    if (this._frame % 6 === 0) {
+      if (this._inspectVehicleId >= 0) this._refreshVehicleInspect();
+      else if (this._inspectCell >= 0) this.showInspect(this._inspectCell, false);
+    }
     // toast 过期
     const now = performance.now();
     this._toasts = this._toasts.filter((t) => {
@@ -1020,10 +1026,55 @@ export class UIManager {
   // =====================================================================
   // 悬停信息面板
   // =====================================================================
+  /** 隐藏查看面板（并清掉当前查看上下文） */
+  hideInspect() {
+    const box = $('#inspect');
+    if (box) box.classList.remove('show');
+    this._inspectCell = -1;
+    this._inspectVehicleId = -1;
+  }
+
+  /**
+   * 显示某辆车的信息面板（点击车辆时由 App 调用；面板内容随帧刷新）。
+   * 车辆一直存在则持续显示其速度/状态/位置；车辆消失（到达/退役）自动关闭并回到格查看或隐藏。
+   */
+  showVehicleInspect(v) {
+    if (!v) { this.hideInspect(); return; }
+    this._inspectVehicleId = v.id;
+    this._inspectCell = -1;
+    this._refreshVehicleInspect(v);
+  }
+
+  /** 刷新车辆信息面板（若车辆已不存在 → 关闭面板） */
+  _refreshVehicleInspect(vIn) {
+    const box = $('#inspect');
+    if (!box) return;
+    const app = this.app;
+    let v = vIn || null;
+    if (!v) {
+      const list = (app.world && app.world._vehSys && app.world._vehSys.list) || [];
+      for (let k = 0; k < list.length; k++) if (list[k].id === this._inspectVehicleId && !list[k]._dead) { v = list[k]; break; }
+    }
+    if (!v || v._vis === false || v._dead) {
+      // 车辆已离开 / 被移除：关闭面板（并通知 App 清理选中状态）
+      this._inspectVehicleId = -1;
+      box.classList.remove('show');
+      if (app._selVehicleId >= 0) { app._selVehicleId = -1; if (app.world && app.world.setSelectedVehicle) app.world.setSelectedVehicle(null); }
+      return;
+    }
+    const m = vehicleInfoModel(v, app.city);
+    box.innerHTML = `<div class="ih"><span class="badge" style="background:${m.color};color:#0b1118">${m.badge}</span><span class="title">${m.title}</span><span class="coords">${m.coords}</span></div>`
+      + m.rows.map(([k, val]) => `<div class="irow"><span>${k}</span><span>${val}</span></div>`).join('')
+      + `<div class="idesc">${m.desc}</div>`;
+    box.classList.add('show');
+  }
+
   showInspect(cell, hover) {
     const c = this.app.city;
     const box = $('#inspect');
     if (cell < 0 || !c.inb(cell % GRID, (cell / GRID) | 0)) { box.classList.remove('show'); this._inspectCell = -1; return; }
+    // 正在查看某辆车时，点击格子 → 切回格信息（清掉车辆上下文）
+    this._inspectVehicleId = -1;
     this._inspectCell = cell;
     const x = cell % GRID, y = (cell / GRID) | 0;
     if (c.ownedCell && !c.ownedCell(x, y)) {

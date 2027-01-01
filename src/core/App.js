@@ -109,6 +109,7 @@ export class App {
     this._plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
     this._ground = new THREE.Vector3();
     this._hoverCell = -1;
+    this._selVehicleId = -1;   // 点击选中的车辆 id（查看面板显示车辆信息）
     this._drag = null;
     this._lastPaintCell = -1;
     this._keys = new Set();
@@ -240,7 +241,12 @@ export class App {
       else if (k === '6') this.setTransitTool('metro');
       else if (k === '7') this.setTransitTool('rail');
       else if (k === '8') this.setTransitTool('freight');
-      else if (k === 'i' || k === 'escape') { if (this.tool === 'route' && this._routeStops.length) { this._cancelRoute(); } else if (this._drag) { this._cancelDrag(); } else this.setTool('inspect'); }
+      else if (k === 'i' || k === 'escape') {
+        if (this.tool === 'route' && this._routeStops.length) { this._cancelRoute(); }
+        else if (this._drag) { this._cancelDrag(); }
+        else if (k === 'escape' && (this._selVehicleId >= 0 || this.ui._inspectCell >= 0 || this.ui._inspectVehicleId >= 0)) { this.closeInspect(); }
+        else this.setTool('inspect');
+      }
       else if (k === 'enter' && this.tool === 'route') { e.preventDefault(); this._finishRoute(); }
       else if (k === 'backspace' && this.tool === 'route' && this._routeStops.length) { e.preventDefault(); this._routeStops.pop(); this._updateRoutePreview(); }
       else if (k === 'n' && !e.ctrlKey && !e.metaKey) { e.preventDefault(); this.cycleView(e.shiftKey ? -1 : 1); }
@@ -540,7 +546,7 @@ export class App {
     const cell = this._pickCell(e.clientX, e.clientY);
     if (cell < 0) return;
     if (e.button === 0) {
-      if (this.tool === 'inspect') { this._inspect(cell); return; }
+      if (this.tool === 'inspect') { this._inspectAt(e.clientX, e.clientY, cell); return; }
       if (this.tool === 'land') { this._buyParcelAt(cell); return; }
       if (this.tool === 'route') { this._onRouteClick(cell); return; }
       // 编辑类操作：先拍快照（用于撤销），再开始涂抹/拖拽
@@ -585,9 +591,10 @@ export class App {
     } else if (e.button === 2) {
       if (this._drag) { this._cancelDrag(); return; }
       if (this.tool === 'route' && this._routeStops.length) { this._cancelRoute(); return; }
+      if (this.tool === 'inspect') { this.closeInspect(); return; } // 查看工具下右键 = 关闭面板 / 取消选中
       this.setTool('inspect'); // 右键取消当前工具
     } else if (e.button === 1) {
-      this._inspect(cell);
+      this._inspectAt(e.clientX, e.clientY, cell);
     }
   }
 
@@ -662,7 +669,7 @@ export class App {
         if (zw) this._zoneHover = { zx: Math.max(0, Math.min(ZGRID - 1, Math.round(zw.zx))), zy: Math.max(0, Math.min(ZGRID - 1, Math.round(zw.zy))) };
       }
       this.world.setHover(cell, this.tool, this._brushInfo(), this._zoneHover);
-      if (cell >= 0 && this.tool === 'inspect' && !this._drag) this._inspect(cell, true);
+      // 说明：查看信息只在「点击」时显示（悬停不再弹面板，避免误触）
       if (cell >= 0 && (this.tool === 'road' || (this.tool === 'transit' && this._isTrackKind(this.transitKind))) && !this._drag) {
         // 悬停提示：从当前格出发，沿吸附角度方向的虚线导引（显示“从这里可以怎么走”）
         const w = this._pickWorld(e.clientX, e.clientY);
@@ -1155,6 +1162,8 @@ export class App {
     if (this.ui.hideNodeMoveReadout) this.ui.hideNodeMoveReadout();
     this.world.setHover(this._hoverCell, this.tool, this._brushInfo());
     if (this.world.setFacilitySelected) this.world.setFacilitySelected(-1);
+    // 切到非查看工具时，关闭查看面板与车辆选中（新工具不该挂着旧对象信息）
+    if (this.tool !== 'inspect') this.closeInspect();
     this.ui.syncTool();
     if (this.tool === 'road') this.ui.toast('修路', '按住左键拖拽画线；路线按当前角度吸附栅格化，松开即施工' + (this.roadElev ? `（高架 ${this.roadElev} 级：PageUp/PageDown 调高度）` : '（PageUp/PageDown 调道路高度）'), 'info', 2600);
     if (this.tool === 'demolish') this.ui.toast('拆除', '按住左键拖拽 / 点击推掉建筑、道路与设施（推土机已就位）；红绿灯在「红绿灯」工具里开关', 'info', 2400);
@@ -1356,7 +1365,7 @@ export class App {
       this.ui.refreshAll();
       if (r.action === 'off') this.ui.toast('红绿灯 · 已关闭', `路口 (${x}, ${y})：信号灯熄灭，车辆自由通行（不再封顶拥堵、不增加等待）；再次点击可重新开启`, 'info', 2400);
       else this.ui.toast('红绿灯 · 已开启', `路口 (${x}, ${y})：四向独立红/黄/绿相位（含右转），车辆按灯色在停车线前停/行`, 'ok', 2200);
-      if (this._inspectCell >= 0) this.ui.showInspect(this._inspectCell, false);
+      if (this.ui._inspectVehicleId < 0 && this.ui._inspectCell >= 0) this.ui.showInspect(this.ui._inspectCell, false);
     } else if (r.reason) {
       this.ui.toast('红绿灯', r.reason, 'warn', 1600);
     }
@@ -1551,6 +1560,8 @@ export class App {
     this.viewMode = mode;
     this.world.setViewMode(mode);
     this.ui.syncView();
+    // 专题视图会隐藏车辆：若正查看某辆车，切到专题视图后关闭车辆面板（避免看一个看不见的对象）
+    if (mode !== 'none' && mode !== 'traffic' && this._selVehicleId >= 0) this.closeInspect();
   }
 
   /** 顺序切换信息视图（N 下一个 / Shift+N 上一个） */
@@ -1594,15 +1605,61 @@ export class App {
     this._centerCamera((b.x0 + b.x1) / 2, (b.y0 + b.y1) / 2, 138, 0.82);
   }
 
+  // =====================================================================
+  // 查看信息（点击显示）：点击车辆 → 车辆信息；点击格子 → 格信息
+  //   - 只在点击（左键/中键）时显示面板，悬停不弹出（避免误触）
+  //   - 面板弹出后若点击到别处/切工具/右键/Esc 可关闭或切换
+  // =====================================================================
+  _inspectAt(clientX, clientY, cell) {
+    // 先看是否点中了某辆车（屏幕空间最近命中；大车命中半径更大）
+    if (this.world && this.world.pickVehicle) {
+      const v = this.world.pickVehicle(clientX, clientY, 17);
+      if (v) { this._selectVehicle(v); return; }
+    }
+    this._inspect(cell);
+  }
+
+  /** 选中一辆车并显示车辆信息（查看面板） */
+  _selectVehicle(v) {
+    // 再次点击同一辆车 → 取消选中（开关式，便于关闭面板）
+    if (v && v.id === this._selVehicleId) {
+      this.clearVehicleSelection();
+      this.ui.hideInspect();
+      return null;
+    }
+    this._selVehicleId = v.id;
+    this.ui.showVehicleInspect(v);
+    this.world.setSelectedVehicle(v);
+    this.world.setSelected(-1);
+    if (this.world.setFacilitySelected) this.world.setFacilitySelected(-1);
+    return v;
+  }
+
+  /** 取消车辆选中（切回格查看/关闭面板时） */
+  clearVehicleSelection() {
+    if (this._selVehicleId === -1) return;
+    this._selVehicleId = -1;
+    if (this.world && this.world.setSelectedVehicle) this.world.setSelectedVehicle(null);
+  }
+
+  /** 关闭查看面板（取消选中车辆 + 取消格选中） */
+  closeInspect() {
+    this.clearVehicleSelection();
+    if (this.ui && typeof this.ui.hideInspect === 'function') this.ui.hideInspect();
+    if (this.world && this.world.setSelected) this.world.setSelected(-1);
+    if (this.world && this.world.setFacilitySelected) this.world.setFacilitySelected(-1);
+  }
+
+  /** 打开某个格子的查看信息（同时取消车辆选中，保证同一时刻只显示一个对象） */
   _inspect(cell, hover = false) {
     const c = this.city;
+    if (cell < 0) { this.closeInspect(); return; }
+    this.clearVehicleSelection();
     const x = cell % GRID, y = (cell / GRID) | 0;
     this.ui.showInspect(cell, hover);
-    if (!hover) {
-      this.world.setSelected(cell);
-      // 选中的是设施 → 渲染层高亮底座框（便于确认升级对象）
-      if (this.world.setFacilitySelected) this.world.setFacilitySelected(c.facType[cell] ? cell : -1);
-    }
+    this.world.setSelected(cell);
+    // 选中的是设施 → 渲染层高亮底座框（便于确认升级对象）
+    if (this.world.setFacilitySelected) this.world.setFacilitySelected(c.facType[cell] ? cell : -1);
   }
 
   /** 升级指定格所属的设施（查看模式下点选设施后按 P / 读数条「升级」按钮；可撤销） */
@@ -1631,7 +1688,7 @@ export class App {
     return r;
   }
 
-  upgradeSelectedFacility() { return this.upgradeFacilityAt(this._inspectCell); }
+  upgradeSelectedFacility() { return this.upgradeFacilityAt(this.ui ? this.ui._inspectCell : -1); }
 
   // =====================================================================
   // 存档 / 新游戏 / 预设
@@ -1764,6 +1821,7 @@ export class App {
       if (data.camera && this._applyCameraState(data.camera)) { /* restored */ }
       else if (this.focusOnOwned) this.focusOnOwned();
       this._undo.length = 0; this._redo.length = 0;
+      this.closeInspect(); // 读档/导入后清掉旧的选中（车辆/格）
       this.world.rebuildAll();
       this.ui.refreshAll();
       this.ui.hideWelcome && this.ui.hideWelcome();
@@ -1832,6 +1890,7 @@ export class App {
     c.dirty.graph = true; c.dirty.coverage = true; c._hasFlow = false;
     c._rebuildGraph(); c._rebuildCoverage();
     this._undo.length = 0; this._redo.length = 0;
+    this.closeInspect();
     this.world.rebuildAll();
     this.ui.refreshAll();
     this.ui.toast('新游戏', '已生成新地形与起步路网（西侧边界已接入城市连接口）；把路继续修到地图边缘可建立新的外部连接', 'ok', 3200);
@@ -1842,6 +1901,7 @@ export class App {
     this.city.generateTerrain(this.city.seed);
     applyPreset(this.city);
     this._undo.length = 0; this._redo.length = 0;
+    this.closeInspect();
     this.world.rebuildAll();
     this.ui.refreshAll();
     this.ui.toast('示例小镇', '已载入预设计划，加速观察它如何成长', 'ok');

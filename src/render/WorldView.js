@@ -18,6 +18,7 @@ import { growFloors, growDuration, growCap } from './growAnim.js';
 import { getFacilityGeometry, facilityModelTop } from './facModels.js';
 import { buildCraneParts } from './crane.js';
 import { TrafficSystem } from '../sim/traffic.js';
+import { isLargeVehicle } from '../sim/vehicleInfo.js';
 import { signalCycleAt, signalPlan, SIG_DIRS, SIG_BIT, phaseName } from '../sim/signals.js';
 import { trafficTimeScale } from '../core/timeScale.js';
 
@@ -124,6 +125,9 @@ export class WorldView {
     this._vehSys = new TrafficSystem(city);
     this._initVehicles();
     this._initSignalLamps();
+    // 选中的车辆（点击车辆查看信息时用于高亮）
+    this._vehSelId = null;
+    this._vehSel = null;
   }
 
   // =====================================================================
@@ -674,6 +678,20 @@ export class WorldView {
     this._vehDummy = new THREE.Object3D();
     this._vehVisible = true;
     this._liveVehicleCount = 0;
+    // 车辆选中高亮：地面圆环 + 头顶小三角（每帧跟随选中车辆）
+    const vr = new THREE.RingGeometry(0.85, 1.15, 28);
+    vr.rotateX(-Math.PI / 2);
+    this._vehSelRing = new THREE.Mesh(vr, new THREE.MeshBasicMaterial({ color: 0xffd23f, transparent: true, opacity: 0.95, side: THREE.DoubleSide, depthWrite: false, depthTest: false }));
+    this._vehSelRing.visible = false;
+    this._vehSelRing.renderOrder = 14;
+    this.scene.add(this._vehSelRing);
+    const vm = new THREE.MeshBasicMaterial({ color: 0xffd23f, depthTest: false });
+    this._vehSelTop = new THREE.Mesh(new THREE.ConeGeometry(0.42, 0.75, 4), vm);
+    this._vehSelTop.rotation.x = Math.PI; // 倒锥（尖朝下指向车辆）
+    this._vehSelTop.visible = false;
+    this._vehSelTop.renderOrder = 14;
+    this.scene.add(this._vehSelTop);
+    this._vehProjV = new THREE.Vector3();
   }
 
   /**
@@ -2225,6 +2243,35 @@ export class WorldView {
       mesh.count = counts[k];
       if (counts[k] > 0) mesh.instanceMatrix.needsUpdate = true;
     }
+    // 选中车辆高亮跟随（圆环 + 头顶倒锥）；车辆已消失/被移除则隐藏
+    const selId = this._vehSelId;
+    if (selId != null) {
+      let sv = null;
+      for (let n = 0; n < list.length; n++) { if (list[n].id === selId && list[n]._vis !== false && !list[n]._dead) { sv = list[n]; break; } }
+      this._vehSel = sv;
+      if (sv) {
+        const isAir = sv.kind === 'plane';
+        const isSea = !!sv.sea;
+        const y = sv.y + (isAir ? 0 : isSea ? 0.05 : 0.06);
+        const rr = isAir ? 2.6 : (isLargeVehicle(sv) ? 1.55 : 1.05);
+        const vehVis = this.vehicleMeshes && this.vehicleMeshes.car ? this.vehicleMeshes.car.visible : true;
+        this._vehSelRing.position.set(sv.x, y, sv.z);
+        this._vehSelRing.scale.set(rr, 1, rr);
+        this._vehSelRing.visible = vehVis;
+        this._vehSelTop.position.set(sv.x, y + (isAir ? 2.4 : 1.55), sv.z);
+        this._vehSelTop.visible = vehVis;
+        // 小地图/面板刷新用：选中车辆当前所在格
+        this._vehSelCell = sv._cell;
+      } else {
+        this._vehSelRing.visible = false;
+        this._vehSelTop.visible = false;
+        this._vehSelCell = -1;
+      }
+    } else {
+      this._vehSelRing.visible = false;
+      this._vehSelTop.visible = false;
+      this._vehSel = null;
+    }
   }
 
   /** 车辆系统重建（路网/设施/线路变化后由帧更新检测并自动触发；也可手动调用） */
@@ -2428,6 +2475,64 @@ export class WorldView {
     const x = cell % GRID, y = (cell / GRID) | 0;
     this.selectBox.position.set(wx(x), 0.16, wz(y));
     this.selectBox.visible = true;
+  }
+
+  /** 选中某辆车（id 或车辆对象；null/-1 取消）。高亮由 _updateVehicles 每帧跟随。 */
+  setSelectedVehicle(v) {
+    if (v == null || v === -1) { this._vehSelId = null; this._vehSel = null; this._vehSelRing.visible = false; this._vehSelTop.visible = false; return; }
+    if (typeof v === 'number') { this._vehSelId = v; this._vehSel = null; return; }
+    this._vehSelId = v.id;
+    this._vehSel = v;
+  }
+  /** 当前选中的车辆 id */
+  selectedVehicleId() { return this._vehSelId; }
+  /** 当前选中车辆对象（不存在/已消失时返回 null） */
+  selectedVehicle() {
+    const id = this._vehSelId;
+    if (id == null) return null;
+    const list = (this._vehSys && this._vehSys.list) || [];
+    for (let k = 0; k < list.length; k++) {
+      const v = list[k];
+      if (v.id === id && v._vis !== false && !v._dead) return v;
+    }
+    return null;
+  }
+  /**
+   * 屏幕坐标 → 点选车辆（屏幕空间最近命中：按投影后的图像距离挑最近的车，大车命中半径更大）。
+   * 返回车辆对象或 null；车辆列表来自微仿真系统，渲染层只做投影。
+   */
+  pickVehicle(clientX, clientY, baseR = 17) {
+    const list = (this._vehSys && this._vehSys.list) || [];
+    if (!list.length) return null;
+    const app = this._app;
+    const cam = (app && app.camera) || this.camera;
+    if (!cam) return null;
+    const V = this._vehProjV || (this._vehProjV = new THREE.Vector3());
+    const rect = this._vehPickRect || (this._vehPickRect = { w: 1, h: 1 });
+    const rend = (app && app.renderer) || this.renderer;
+    const dom = rend && rend.domElement;
+    const r = dom ? dom.getBoundingClientRect() : null;
+    const w = r ? r.width : rect.w, h = r ? r.height : rect.h;
+    const left = r ? r.left : 0, top = r ? r.top : 0;
+    const proj = (v) => {
+      if (!v || v._vis === false || v._dead) return null;
+      V.set(v.x, v.y + (v.kind === 'plane' ? 0.6 : 0.5), v.z);
+      V.project(cam);
+      if (V.z < -1 || V.z > 1) return null; // 相机后方 / 远裁
+      return { x: (V.x * 0.5 + 0.5) * w + left, y: (-V.y * 0.5 + 0.5) * h + top };
+    };
+    let best = null, bestD = 1e9;
+    for (let k = 0; k < list.length; k++) {
+      const v = list[k];
+      if (!v || v._vis === false || v._dead) continue;
+      const p = proj(v);
+      if (!p) continue;
+      const isBig = isLargeVehicle(v);
+      const rad = baseR * (v.kind === 'plane' ? 2.6 : isBig ? 1.5 : 1);
+      const d = Math.hypot(p.x - clientX, p.y - clientY);
+      if (d <= rad && d < bestD) { bestD = d; best = v; }
+    }
+    return best;
   }
 
   /**

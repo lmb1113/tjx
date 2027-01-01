@@ -874,7 +874,7 @@ export function buildVehicles(city) {
       const v = addVehicle(isBus ? 'bus' : 'taxi', cells, {
         role: isBus ? 'bus' : 'taxi', loop: true, off: q / n + rng() * 0.03, vmax: isBus ? 4.8 : 7.2,
       });
-      if (v) { if (isBus) stats.bus++; else stats.taxi++; }
+      if (v) { v.lineId = l.id; v.lineType = isBus ? 'bus' : 'taxi'; if (isBus) stats.bus++; else stats.taxi++; }
     }
   }
 
@@ -899,7 +899,8 @@ export function buildVehicles(city) {
       const nStops = (r.stops || []).length;
       const n = Math.min(4, Math.max(1, Math.round(Math.max(1, nStops - 1) * 0.6) + 1));
       for (let q = 0; q < n; q++) {
-        if (addVehicle('bus', cells, { role: 'bus', loop: true, off: q / n, vmax: 4.8 })) stats.bus++;
+        const bv = addVehicle('bus', cells, { role: 'bus', loop: true, off: q / n, vmax: 4.8 });
+        if (bv) { bv.routeId = r.id; bv.routeType = r.type; stats.bus++; }
       }
       continue;
     }
@@ -921,7 +922,8 @@ export function buildVehicles(city) {
     const nStops = (r.stops || []).length;
     const n = Math.min(4, Math.max(1, Math.round(Math.max(1, nStops - 1) * 0.8) + 1));
     for (let q = 0; q < n; q++) {
-      if (addVehicle(kind, cells, { role: r.type === 'metro' ? 'metro' : 'rail', loop: true, off: q / n, vmax, track: true })) stats.rail++;
+      const tv = addVehicle(kind, cells, { role: r.type === 'metro' ? 'metro' : 'rail', loop: true, off: q / n, vmax, track: true });
+      if (tv) { tv.routeId = r.id; tv.routeType = r.type; stats.rail++; }
     }
   }
 
