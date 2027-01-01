@@ -610,6 +610,78 @@ function mTrash(b, S, lv) {
   for (let k = 0; k < 2; k++) tree(b, 6.8, 5.6 - k * 1.8, 0.78, 1, 0.16);
 }
 
+
+/** 垃圾焚烧厂（3 格）：焚烧主厂房 + 高烟囱 + 烟气净化塔 + 卸料大厅 + 垃圾储坑 + 余热锅炉 */
+function mIncinerator(b, S, lv) {
+  const L = lv - 1;
+  b.box(0, 0, 0, S * 1.94, 0.14, S * 1.94, C.wall3);
+  b.box(0, 0.14, 2.2, S * 1.7, 0.05, 3.6, C.asphalt);
+  // 焚烧主厂房（高跨 + 锯齿屋顶）
+  const mx = -1.8, mz = -1.0, mw = 13.4, md = 8.4, mh = 6.4 + L * 0.8;
+  b.box(mx, 0.18, mz, mw, mh, md, C.wall);
+  b.box(mx, 0.18 + mh, mz, mw + 0.3, 0.26, md + 0.3, C.roofD);
+  for (let k = 0; k < 4; k++) {
+    const sx = mx - mw / 2 + (k + 0.5) * (mw / 4);
+    b.rc(sx, 0.18 + mh + 1.0, mz, mw / 4 * 1.02, 0.14, md * 0.94, C.roof, 0, 0.42);
+    b.box(sx, 0.18 + mh + 0.35, mz, mw / 4 * 0.86, 0.7, 0.1, C.glassD);
+  }
+  // 立面窗带 + 设备平台
+  for (let k = 0; k < 2 + L; k++) {
+    const y = 1.2 + k * 1.7;
+    if (y + 0.7 > mh) break;
+    b.box(mx, y, mz - md / 2 - 0.03, mw * 0.86, 0.64, 0.1, C.glass);
+    b.box(mx + mw / 2 + 0.03, y, mz, 0.1, 0.64, md * 0.78, C.glass);
+  }
+  // 卸料大厅（坡道 + 卷帘门 + 雨棚）
+  const dx = 2.0, dz = 3.4;
+  b.box(dx, 0.18, dz, 5.4, 4.2, 3.6, C.wall2);
+  b.box(dx, 4.38, dz, 5.7, 0.22, 3.9, C.roofD);
+  for (let k = 0; k < 3; k++) {
+    b.box(dx - 1.6 + k * 1.6, 0.18, dz + 1.83, 1.3, 2.8, 0.1, C.dark);
+    b.box(dx - 1.6 + k * 1.6, 1.5, dz + 1.85, 1.15, 0.8, 0.06, C.glassD);
+  }
+  b.box(dx, 3.6, dz + 2.2, 5.2, 0.16, 1.0, C.roofD);
+  // 垃圾储坑（半封闭，带抓斗门架）
+  b.box(-6.6, 0.18, 4.4, 4.6, 0.3, 4.2, C.concreteD);
+  for (const sx of [-4.3, 4.3]) b.box(-6.6 + sx, 0.18, 4.4, 0.3, 2.8, 4.2, C.concrete);
+  b.box(-6.6, 0.18, 6.4, 4.8, 2.8, 0.3, C.concrete);
+  b.cone(-7.6, 0.48, 4.6, 1.6, 1.5, C.coal, 12);
+  b.cone(-5.4, 0.48, 4.2, 1.4, 1.2, C.coal, 12);
+  // 抓斗门架（跨储坑）
+  for (const sx of [-2.4, 2.4]) b.box(-6.6 + sx, 0.18, 2.6, 0.28, 5.6, 0.28, C.steel);
+  b.box(-6.6, 5.78, 2.6, 5.4, 0.3, 0.34, C.steel);
+  b.box(-6.6, 4.6, 4.4, 0.16, 2.2, 0.16, C.dark);
+  b.box(-6.6, 4.2, 4.4, 0.9, 0.5, 0.9, C.dark);
+  // 高烟囱（主烟囱 + 烟气净化塔）
+  const sx2 = 5.4, sz2 = -5.6, sH = 14.0 + L * 1.6;
+  b.box(sx2, 0.18, sz2, 2.0, 0.8, 2.0, C.concrete);
+  b.frustum(sx2, 0.98, sz2, 0.92, sH, C.wall2);
+  b.cyl(sx2, 0.98 + sH, sz2, 0.38, 0.34, C.dark);
+  b.cyl(sx2, 0.98 + sH * 0.8, sz2, 0.58, 0.4, C.red);
+  b.cyl(sx2, 0.98 + sH * 0.55, sz2, 0.66, 0.3, C.wall);
+  // 烟气净化塔（石灰浆/活性炭喷淋吸收塔）
+  for (const [tx, tz] of [[-8.4, -5.2], [-10.6, -3.2]]) {
+    b.cyl(tx, 0.18, tz, 1.0, 7.2 + L * 0.6, C.wall2);
+    b.frustum(tx, 7.38 + L * 0.6, tz, 1.0, 1.4, C.wall);
+    b.cyl(tx, 8.78 + L * 0.6, tz, 0.35, 0.3, C.dark);
+    b.cyl(tx, 3.0, tz, 1.06, 0.26, C.steel);
+  }
+  // 余热锅炉房 + 汽轮发电机房（3 级起）
+  if (lv >= 2) {
+    b.box(1.2, 0.18, -6.4, 4.4, 5.2, 3.4, C.wall2);
+    b.box(1.2, 5.38, -6.4, 4.7, 0.22, 3.7, C.roofD);
+    b.box(1.2, 1.4, -8.13, 3.6, 0.7, 0.1, C.glass);
+  }
+  if (lv >= 3) {
+    b.cyl(-2.4, 0.18, -6.2, 1.2, 5.6, C.wall2);
+    b.frustum(-2.4, 5.78, -6.2, 1.2, 1.5, C.wall);
+    b.cyl(-2.4, 7.28, -6.2, 0.4, 0.3, C.dark);
+  }
+  // 绿化隔离带
+  for (let k = 0; k < 5; k++) tree(b, -8.0 + k * 2.2, 8.0, 0.82, k % 2, 0.16);
+  for (let k = 0; k < 3; k++) tree(b, 8.6, -1.0 + k * 2.0, 0.8, 1, 0.16);
+}
+
 /** 回收中心（1 格）：开放棚库 + 四色分类箱 + 传送带 + 压实机 + 堆架 */
 function mRecycle(b, S, lv) {
   const L = lv - 1;
@@ -781,6 +853,88 @@ function mHospital(b, S, lv) {
   lampPost(b, -8.6, 3.4, 3.4, 0.16);
 }
 
+
+/** 大型医院（4 格）：双病房塔楼 + 门诊裙房 + 急诊入口 + 屋顶停机坪 + 二期楼 + 花园 */
+function mBigHospital(b, S, lv) {
+  const L = lv - 1;
+  b.box(0, 0, 0, S * 1.94, 0.14, S * 1.94, C.wall3);
+  b.box(0, 0.14, 6.4, S * 1.8, 0.05, 2.4, C.asphalt);
+  // 门诊医技裙房（横跨场地）
+  b.box(-1.2, 0.18, 0.6, 16.4, 5.0 + L * 0.6, 8.8, C.wall2);
+  b.box(-1.2, 0.18 + 5.0 + L * 0.6, 0.6, 16.7, 0.28, 9.1, C.roofD);
+  for (let k = 0; k < 3; k++) {
+    const y = 1.2 + k * 1.6;
+    if (y + 0.74 > 5.0 + L * 0.6) break;
+    b.box(-1.2, y, 0.6 - 4.43, 15.2, 0.72, 0.1, C.glass);
+    b.box(-1.2, y, 0.6 + 4.43, 15.2, 0.72, 0.1, C.glass);
+  }
+  // 双病房塔楼（左右各一，高度错落）
+  const t1h = 13.0 + L * 2.8, t2h = 10.0 + L * 2.2;
+  b.box(-4.6, 0.18, 0.2, 5.6, t1h, 6.2, C.wall);
+  b.box(-4.6, 0.18 + t1h, 0.2, 5.9, 0.3, 6.5, C.roofD);
+  b.box(-4.6, 0.18 + t1h + 0.3, 0.2, 3.4, 0.8, 3.2, C.metal);
+  b.box(3.2, 0.18, 0.2, 5.0, t2h, 5.6, C.wall);
+  b.box(3.2, 0.18 + t2h, 0.2, 5.3, 0.28, 5.9, C.roofD);
+  b.box(3.2, 0.18 + t2h + 0.28, 0.2, 3.0, 0.7, 2.8, C.metal);
+  // 塔楼窗带
+  for (let k = 0; k < Math.floor((t1h - 1) / 1.5); k++) {
+    const y = 1.1 + k * 1.5;
+    b.box(-4.6, y, -2.93, 4.8, 0.7, 0.1, C.glass);
+    b.box(-4.6, y, 3.33, 4.8, 0.7, 0.1, C.glass);
+    b.box(-7.43, y, 0.2, 0.1, 0.7, 5.4, C.glass);
+    b.box(-1.77, y, 0.2, 0.1, 0.7, 5.4, C.glass);
+  }
+  for (let k = 0; k < Math.floor((t2h - 1) / 1.5); k++) {
+    const y = 1.1 + k * 1.5;
+    b.box(3.2, y, -2.63, 4.2, 0.66, 0.1, C.glass);
+    b.box(3.2, y, 3.03, 4.2, 0.66, 0.1, C.glass);
+    b.box(0.67, y, 0.2, 0.1, 0.66, 4.8, C.glass);
+    b.box(5.73, y, 0.2, 0.1, 0.66, 4.8, C.glass);
+  }
+  // 主入口（大雨棚 + 玻璃门厅 + 台阶）
+  b.box(-1.2, 0.18, 5.6, 7.2, 4.0, 1.6, C.glass);
+  b.box(-1.2, 4.2, 6.4, 8.4, 0.24, 3.0, C.roofD);
+  for (const lx of [-5.2, 2.8]) b.box(lx, 0.18, 6.6, 0.34, 4.0, 0.34, C.wall);
+  b.box(-1.2, 0.18, 7.0, 7.6, 0.16, 1.2, C.concrete);
+  // 屋顶红十字标（主塔顶）
+  b.box(-4.6, 0.18 + t1h + 1.1, -1.4, 2.6, 0.26, 2.6, C.white);
+  b.box(-4.6, 0.18 + t1h + 1.36, -1.4, 1.6, 0.2, 0.52, C.red);
+  b.box(-4.6, 0.18 + t1h + 1.36, -1.4, 0.52, 0.2, 1.6, C.red);
+  // 急诊入口（右侧独立门厅）+ 救护车列
+  b.box(7.4, 0.18, 5.0, 4.2, 4.2, 4.2, C.wall);
+  b.box(7.4, 4.38, 5.0, 4.5, 0.24, 4.5, C.roofD);
+  b.box(7.4, 0.18, 7.16, 2.6, 2.8, 0.1, C.glass);
+  b.box(7.4, 3.1, 7.5, 4.0, 0.2, 1.2, C.roofD);
+  b.box(7.4, 0.18, 7.8, 3.4, 0.14, 1.0, C.concrete);
+  // 救护车 + 停车位
+  for (let k = 0; k < 4; k++) b.box(0.6 + k * 1.6, 0.14, 6.6, 0.08, 0.04, 2.8, C.white);
+  const ax = -0.2, az = 6.7;
+  b.veh('ambulance', ax, 0.2, az);
+  b.veh('ambulance', ax + 3.2, 0.2, az);
+  carModel(b, 4.6, 7.0, C.white, 0, 0.18);
+  // 屋顶停机坪（2 级起）
+  if (lv >= 2) {
+    b.cyl(-4.6, 0.18 + t1h + 0.6, -1.8, 2.6, 0.16, C.steel);
+    b.cyl(-4.6, 0.18 + t1h + 0.76, -1.8, 2.2, 0.06, C.dark);
+    b.box(-4.6, 0.18 + t1h + 0.84, -1.8, 1.6, 0.06, 0.42, C.yellow);
+    b.box(-5.4, 0.18 + t1h + 0.84, -1.8, 0.42, 0.06, 1.4, C.yellow);
+    b.box(-3.8, 0.18 + t1h + 0.84, -1.8, 0.42, 0.06, 1.4, C.yellow);
+  }
+  // 二期住院楼 + 连廊（3 级起）
+  if (lv >= 3) {
+    b.box(-9.4, 0.18, -6.2, 5.0, 9.0, 5.0, C.wall);
+    b.box(-9.4, 9.18, -6.2, 5.3, 0.28, 5.3, C.roofD);
+    for (let k = 0; k < 4; k++) b.box(-9.4, 1.2 + k * 1.8, -3.68, 4.2, 0.76, 0.1, C.glass);
+    b.box(-6.8, 3.6, -3.8, 3.4, 0.24, 1.8, C.glass);
+  }
+  // 花园 + 绿化 + 灯柱
+  for (let k = 0; k < 5; k++) tree(b, -10.4 + k * 2.4, 8.8, 0.9, k % 2, 0.16);
+  for (let k = 0; k < 4; k++) tree(b, 11.0, -2.0 + k * 2.6, 0.88, 1, 0.16);
+  for (let k = 0; k < 3; k++) tree(b, -8.0 + k * 0.01, 4.0 - k * 3.2, 0.9, k % 2, 0.16);
+  lampPost(b, 6.6, 3.4, 3.6, 0.16);
+  lampPost(b, -8.4, 3.8, 3.6, 0.16);
+}
+
 /** 警察局（2 格）：主楼 + 车库 + 警车 + 旗杆 + 围墙 */
 function mPolice(b, S, lv) {
   const L = lv - 1;
@@ -899,6 +1053,70 @@ function mPoliceHq(b, S, lv) {
   lampPost(b, -4.2, 7.6, 3.4, 0.16);
 }
 
+
+/** 公安局（4 格）：指挥塔楼 + 主楼 + 车库 + 训练场 + 停机坪 + 旗杆 */
+function mPoliceBureau(b, S, lv) {
+  const L = lv - 1;
+  b.box(0, 0, 0, S * 1.94, 0.14, S * 1.94, C.wall3);
+  b.box(0, 0.14, 9.4, S * 1.8, 0.05, 4.8, C.asphalt);
+  fenceRect(b, -S + 0.7, -S + 0.7, S - 0.7, S - 0.7, 1.2, C.steel, 2.2, 1);
+  const th = 13.0 + L * 2.6;
+  // 指挥塔楼（中心）
+  b.box(1.0, 0.18, -2.6, 7.6, th, 7.6, C.wall);
+  b.box(1.0, 0.18 + th, -2.6, 8.0, 0.32, 8.0, C.roofD);
+  b.box(1.0, 0.18 + th + 0.32, -2.6, 5.2, 1.8, 5.2, C.blue);
+  b.box(1.0, 0.18 + th + 2.12, -2.6, 2.6, 0.5, 2.6, C.metal);
+  b.cyl(1.0, 0.18 + th + 2.62, -2.6, 0.12, 3.4, C.steel, 6);
+  for (let k = 0; k < Math.floor((th - 1) / 1.7); k++) {
+    const y = 1.2 + k * 1.7;
+    b.box(1.0, y, -6.43, 6.4, 0.8, 0.1, C.glass);
+    b.box(1.0, y, 1.23, 6.4, 0.8, 0.1, C.glass);
+    b.box(-2.83, y, -2.6, 0.1, 0.8, 6.4, C.glass);
+    b.box(4.83, y, -2.6, 0.1, 0.8, 6.4, C.glass);
+    if (k % 2 === 0) b.box(1.0, y, 1.26, 6.6, 0.24, 0.14, C.blue);
+  }
+  // 主楼（左侧办事大厅 + 车库）
+  b.box(-8.4, 0.18, -1.0, 7.4, 6.4 + L * 0.8, 11.2, C.wall2);
+  b.box(-8.4, 0.18 + 6.4 + L * 0.8, -1.0, 7.7, 0.28, 11.5, C.roofD);
+  for (let k = 0; k < 3; k++) {
+    const y = 1.2 + k * 1.7;
+    if (y + 0.8 > 6.4 + L * 0.8) break;
+    b.box(-4.63, y, -1.0, 0.1, 0.8, 9.8, C.glass);
+    b.box(-8.4, y, 4.63, 6.4, 0.8, 0.1, C.glass);
+    b.box(-8.4, y, -6.63, 6.4, 0.8, 0.1, C.glass);
+  }
+  // 大厅入口
+  b.box(-8.4, 0.18, 5.2, 4.0, 4.0, 1.4, C.glass);
+  b.box(-8.4, 4.2, 5.8, 4.8, 0.22, 2.4, C.roofD);
+  // 车库门（南侧）
+  for (let k = 0; k < 4; k++) {
+    b.box(-10.6 + k * 2.0, 0.18, 4.43, 1.7, 2.6, 0.1, C.dark);
+    b.box(-10.6 + k * 2.0, 1.4, 4.45, 1.5, 0.8, 0.06, C.glassD);
+  }
+  // 入口广场 + 旗杆 + 警车列
+  flagPole(b, 1.0, 5.8, 7.4, C.metal, C.blue);
+  for (let k = 0; k < 4; k++) b.veh('policeCar', 7.0, 0.2, 3.0 + k * 2.8, Math.PI / 2);
+  // 训练场 + 停机坪（2 级起）
+  if (lv >= 2) {
+    b.box(-2.4, 0.14, 9.4, 9.0, 0.06, 4.6, C.asphalt);
+    for (let k = 0; k < 4; k++) b.box(-6.4 + k * 2.4, 0.2, 9.4, 0.12, 0.06, 4.2, C.white);
+    b.cyl(1.0, 0.14, -8.4, 3.4, 0.16, C.steel);
+    b.cyl(1.0, 0.3, -8.4, 2.9, 0.06, C.dark);
+    b.box(1.0, 0.38, -8.4, 0.56, 0.06, 2.2, C.yellow);
+    b.box(1.0, 0.38, -8.4, 2.2, 0.06, 0.56, C.yellow);
+  }
+  // 三期配楼（3 级起）
+  if (lv >= 3) {
+    b.box(10.4, 0.18, 1.6, 4.6, 5.2, 6.4, C.wall);
+    b.box(10.4, 5.38, 1.6, 4.9, 0.26, 6.7, C.roofD);
+    for (let k = 0; k < 2; k++) b.box(10.4, 1.2 + k * 1.8, -1.63, 3.8, 0.76, 0.1, C.glass);
+  }
+  for (let k = 0; k < 5; k++) tree(b, -12.8 + k * 0.01, -11.4 + k * 5.2, 0.95, k % 2, 0.16);
+  for (let k = 0; k < 4; k++) tree(b, 12.4, 1.0 + k * 2.6, 0.95, 1, 0.16);
+  lampPost(b, 0.0, 9.6, 3.6, 0.16);
+  lampPost(b, -5.6, 9.6, 3.6, 0.16);
+}
+
 /** 消防站（2 格）：车库（3 门）+ 值班楼 + 训练塔 + 消防车 + 旗杆 */
 function mFire(b, S, lv) {
   const L = lv - 1;
@@ -1007,6 +1225,77 @@ function mFireStation(b, S, lv) {
   flagPole(b, -9.4, 6.4, 5.2, C.metal, C.red);
   for (let k = 0; k < 4; k++) tree(b, -10.4 + k * 0.01, -8.8 + k * 4.6, 0.9, k % 2, 0.16);
   lampPost(b, 1.4, 3.0, 3.4, 0.16);
+}
+
+
+/** 消防总队（4 格）：大车库（6 门）+ 指挥楼 + 高层训练塔 + 直升机坪 + 消防车列 + 储罐 */
+function mFireBrigade(b, S, lv) {
+  const L = lv - 1;
+  b.box(0, 0, 0, S * 1.94, 0.14, S * 1.94, C.wall3);
+  b.box(0, 0.14, 10.4, S * 1.8, 0.05, 4.6, C.asphalt);
+  const h = 6.0 + L * 1.0;
+  // 主车库（大跨 6 门）
+  b.box(-1.8, 0.18, -2.2, 16.6, h, 8.4, C.wall);
+  b.box(-1.8, 0.18 + h, -2.2, 17.0, 0.32, 8.8, C.roofD);
+  b.box(-1.8, 0.18 + h - 1.1, 1.92, 16.8, 0.6, 0.14, C.red);
+  for (let k = 0; k < 6; k++) {
+    const gx = -8.2 + k * 2.56;
+    b.box(gx, 0.18, 1.92, 2.2, 3.6, 0.12, C.dark);
+    for (let j = 0; j < 4; j++) b.box(gx, 0.62 + j * 0.86, 1.96, 2.14, 0.09, 0.08, C.red);
+    b.box(gx, 3.2, 2.0, 1.9, 0.48, 0.06, C.glassD);
+  }
+  // 指挥楼（右侧）
+  const sh = 6.8 + L * 1.4;
+  b.box(8.4, 0.18, -1.4, 5.4, sh, 8.6, C.wall2);
+  b.box(8.4, 0.18 + sh, -1.4, 5.7, 0.28, 8.9, C.roofD);
+  b.box(8.4, 0.18 + sh + 0.28, -1.4, 3.2, 1.2, 3.2, C.red);
+  for (let k = 0; k < 4; k++) {
+    const y = 1.2 + k * 1.6;
+    if (y + 0.74 > sh) break;
+    b.box(8.4, y, 2.93, 4.2, 0.72, 0.1, C.glass);
+    b.box(11.13, y, -1.4, 0.1, 0.72, 7.2, C.glass);
+  }
+  // 训练塔（4 层 + 外挂楼梯 + 塔顶平台）
+  const tx = -10.6, tz = -6.8, th = 12.0 + L * 2.2;
+  b.box(tx, 0.18, tz, 3.8, th, 3.8, C.concrete);
+  b.box(tx, 0.18 + th, tz, 4.2, 0.3, 4.2, C.roofD);
+  for (let k = 0; k < Math.floor((th - 0.6) / 1.6); k++) {
+    b.box(tx, 0.74 + k * 1.6, tz - 1.93, 2.6, 0.94, 0.08, C.dark);
+    b.box(tx + 1.93, 0.74 + k * 1.6, tz, 0.08, 0.94, 1.8, C.dark);
+    b.box(tx - 1.93, 0.74 + k * 1.6, tz, 0.08, 0.94, 1.8, C.dark);
+  }
+  b.box(tx, 0.18 + th + 0.3, tz, 0.14, 2.2, 0.14, C.steel);
+  // 泡沫/油罐 + 器材库
+  tank(b, 8.6, -8.2, 1.2, 3.2, C.wall2, 0.18, 1);
+  tank(b, 11.2, -8.2, 1.2, 3.2, C.wall2, 0.18, 1);
+  b.box(4.6, 0.18, -8.6, 2.6, 2.2, 2.6, C.wall2);
+  b.box(4.6, 2.38, -8.6, 2.8, 0.2, 2.8, C.roofD);
+  b.box(4.6, 1.0, -9.93, 1.8, 0.94, 0.08, C.dark);
+  // 消防车列（车头朝南，车库门方向）
+  for (let k = 0; k < 6; k++) {
+    b.veh('firetruck', -8.2 + k * 2.56, 0.2, 4.2);
+  }
+  // 直升机坪（2 级起）
+  if (lv >= 2) {
+    b.cyl(8.8, 0.14, 7.0, 3.8, 0.16, C.steel);
+    b.cyl(8.8, 0.3, 7.0, 3.3, 0.06, C.dark);
+    b.box(8.8, 0.38, 7.0, 0.7, 0.06, 2.6, C.yellow);
+    b.box(8.8, 0.38, 7.0, 2.6, 0.06, 0.7, C.yellow);
+    b.box(2.2, 0.18, -8.4, 3.4, 2.6, 2.8, C.wall);
+    b.box(2.2, 2.78, -8.4, 3.6, 0.22, 3.0, C.roofD);
+  }
+  // 训练场地/跑道（3 级起）
+  if (lv >= 3) {
+    b.box(0.6, 0.14, 8.2, 6.6, 0.06, 3.6, C.asphalt);
+    for (let k = 0; k < 4; k++) b.box(-2.2 + k * 1.8, 0.2, 8.2, 0.1, 0.06, 3.2, C.white);
+    b.box(-3.4, 0.18, 8.2, 1.8, 1.1, 0.8, C.red);
+    b.box(-1.0, 0.18, 9.4, 1.6, 0.9, 0.7, C.yellow);
+  }
+  flagPole(b, -13.2, 8.0, 5.6, C.metal, C.red);
+  for (let k = 0; k < 5; k++) tree(b, -13.4 + k * 0.01, -11.4 + k * 4.8, 0.92, k % 2, 0.16);
+  for (let k = 0; k < 4; k++) tree(b, 13.2, -4.0 + k * 3.0, 0.92, 1, 0.16);
+  lampPost(b, 2.4, 3.4, 3.8, 0.16);
+  lampPost(b, -4.0, 3.4, 3.8, 0.16);
 }
 
 // =====================================================================
@@ -1981,13 +2270,17 @@ const MODELS = {
   WATER: mWater,
   WATERTOWER: mWatertower,
   TRASH: mTrash,
+  INCINERATOR: mIncinerator,
   RECYCLE: mRecycle,
   HEALTH: mHealth,
   HOSPITAL: mHospital,
+  BIG_HOSPITAL: mBigHospital,
   POLICE: mPolice,
   POLICE_HQ: mPoliceHq,
+  POLICE_BUREAU: mPoliceBureau,
   FIRE: mFire,
   FIRE_STATION: mFireStation,
+  FIRE_BRIGADE: mFireBrigade,
   SCHOOL: mSchool,
   HIGH: mHigh,
   UNIVERSITY: mUniversity,

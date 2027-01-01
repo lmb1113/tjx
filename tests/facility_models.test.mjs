@@ -7,8 +7,8 @@ import { FAC_DEF, FAC_MAX_LV, CELL } from '../src/sim/constants.js';
 
 const facs = FAC_DEF.filter((d) => d && d.id);
 
-test('设施模型库：25 种设施 × 3 个等级全部有独立程序化几何（带顶点色/法线）', () => {
-  assert.equal(facs.length, 25);
+test('设施模型库：29 种设施 × 3 个等级全部有独立程序化几何（带顶点色/法线）', () => {
+  assert.equal(facs.length, 29);
   for (const d of facs) {
     assert.ok(FAC_MODEL_KEYS.includes(d.key), `缺少 ${d.key} 的建模函数`);
     for (let lv = 1; lv <= FAC_MAX_LV; lv++) {

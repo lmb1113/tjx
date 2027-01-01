@@ -148,6 +148,14 @@ const ICONS = {
   PARK_LARGE: `${C(12, 8.4, 4.2)}${P('M12 3.2 V2.6 M12 12.6 V13.4', 'stroke-linecap="round"')}${P('M4 20.6 C5.4 17.4 8.6 16.4 12 16.4 C15.4 16.4 18.6 17.4 20 20.6', 'stroke-linejoin="round"')}${P('M8.4 20.6 V17.6 M15.6 20.6 V17.6', 'stroke-linecap="round"')}`,
   // 污水处理厂：沉淀池 + 波浪
   TREATMENT: `${P('M3.6 13.6 H20.4 V20.4 H3.6 Z', 'stroke-linejoin="round"')}${P('M6.4 17 L8.2 15.4 L10 17 L11.8 15.4 L13.6 17 L15.4 15.4 L17.2 17', 'stroke-linecap="round" stroke-linejoin="round"')}${P('M12 10.6 C12 10.6 8.4 7.4 12 4 C15.6 7.4 12 10.6 12 10.6 Z', 'stroke-linejoin="round"')}`,
+  // 垃圾焚烧厂：焚烧炉 + 高烟囱 + 火焰
+  INCINERATOR: `${P('M4 20.4 V13.6 H11.6 V20.4', 'stroke-linejoin="round"')}${P('M15 20.4 V5.2 H17.4 V20.4', 'stroke-linejoin="round"')}${P('M16.2 5.2 C17.4 3.8 18.6 4.6 19 6', 'stroke-linecap="round"')}${P('M7.8 16.4 C7.8 16.4 9.4 14.4 9.4 12.8 C9.4 11.6 8.6 10.8 8.6 10.8 C8.6 10.8 10.8 11.4 10.8 13.4 C10.8 15 9.4 16.4 9.4 16.4 Z', 'stroke-linejoin="round"')}${C(7.8, 18.8, 0.9, f())}${P('M12.6 10.2 H15.2', 'stroke-linecap="round"')}`,
+  // 大型医院：双塔楼 + 大十字 + 停机坪圆环
+  BIG_HOSPITAL: `${P('M4.4 20.4 V8.4 H10.4 V20.4', 'stroke-linejoin="round"')}${P('M13.6 20.4 V10.4 H19.6 V20.4', 'stroke-linejoin="round"')}${P('M7.4 12.4 V15.4 M5.9 13.9 H8.9', 'stroke-linecap="round"')}${C(16.6, 5.4, 2.4)}${P('M16.6 3.6 V7.2 M14.8 5.4 H18.4', 'stroke-linecap="round"')}${P('M6.6 20.4 V17 H8.2 V20.4 M15.8 20.4 V16.4 H17.4 V20.4', 'stroke-linejoin="round"')}`,
+  // 派出所：小警徽（盾 + 单横杠 + 点）
+  POLICE_BUREAU: `${P('M12 3.8 L18.6 6.4 V11.6 C18.6 15.8 15.6 18.8 12 20.2 C8.4 18.8 5.4 15.8 5.4 11.6 V6.4 Z', 'stroke-linejoin="round"')}${P('M8.8 11 H15.2', 'stroke-linecap="round"')}${C(12, 14.4, 1.5, f())}`,
+  // 消防总队：大盾 + 火焰 + 星
+  FIRE_BRIGADE: `${P('M12 2.6 L20.2 5.8 V11.8 C20.2 16.8 16.2 20.2 12 21.8 C7.8 20.2 3.8 16.8 3.8 11.8 V5.8 Z', 'stroke-linejoin="round"')}${P('M12 7.4 C12 7.4 15.4 10.8 15.4 14 A3.4 3.4 0 0 1 8.6 14 C8.6 12.4 10 11 10 11 C10 11 10.2 12.4 11 12.4 C11.8 12.4 12 11 12 10 Z', 'stroke-linejoin="round"')}${C(12, 16.8, 0.9, f())}`,
 
   // -------------------------------------------------------------------------
   // 4) 公共交通（5 种线路）
@@ -176,8 +184,8 @@ const ALIAS = {
   park: 'leisure',
   landValue: 'landprice',
   // 设施 icon 字段（FAC_DEF[].icon）是单字，映射到同名 SVG 或语义别名
-  电: 'POWER', 风: 'CLEANPOWER', 水: 'WATER', 塔: 'WATERTOWER', 垃: 'TRASH', 回: 'RECYCLE',
-  医: 'HEALTH', 院: 'HOSPITAL', 警: 'POLICE', 局: 'POLICE_HQ', 消: 'FIRE', 勤: 'FIRE_STATION',
+  电: 'POWER', 风: 'CLEANPOWER', 水: 'WATER', 塔: 'WATERTOWER', 垃: 'TRASH', 焚: 'INCINERATOR', 回: 'RECYCLE',
+  医: 'HEALTH', 院: 'HOSPITAL', 大:'BIG_HOSPITAL', 警: 'POLICE', 派: 'POLICE', 局: 'POLICE_HQ', 公: 'POLICE_BUREAU', 消: 'FIRE', 勤: 'FIRE_STATION', 总: 'FIRE_BRIGADE',
   巴: 'BUS_DEPOT', 铁: 'METRO_STATION', 火: 'TRAIN_STATION', 空: 'AIRPORT', 港: 'PORT',
   小: 'SCHOOL', 中: 'HIGH', 大: 'UNIVERSITY', 体: 'SPORTS', 书: 'LIBRARY',
   园: 'PARK', 央: 'PARK_LARGE', 净: 'TREATMENT',

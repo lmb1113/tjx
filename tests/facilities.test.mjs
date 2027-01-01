@@ -14,9 +14,9 @@ function flatCity() {
 }
 const I = (x, y) => y * GRID + x;
 
-test('设施表：25 种、按 id 索引、覆盖类别都在 COV_KEYS 内', () => {
+test('设施表：29 种、按 id 索引、覆盖类别都在 COV_KEYS 内', () => {
   const list = FAC_DEF.filter((d) => d && d.id);
-  assert.equal(list.length, 25);
+  assert.equal(list.length, 29);
   for (const d of list) {
     assert.equal(FAC_DEF[d.id], d);
     assert.ok(COV_KEYS.includes(d.cov), `${d.key} 的 cov=${d.cov} 必须在 COV_KEYS 内`);
@@ -80,20 +80,20 @@ test('新设施全部可建造并可拆除；公用事业效率含风电与医�
     }
     assert.ok(ok, `${def.name} 应能找到位置建造`);
   }
-  assert.equal(placed, 25);
+  assert.equal(placed, 29);
   // 拆除一个设施：应释放占地并减少计数
   const f = c.facilities[c.facilities.length - 1];
   const cell = f.y * GRID + f.x;
   const type = c.removeFacilityAt(cell);
   assert.ok(type > 0);
   assert.equal(c.facType[cell], 0);
-  assert.equal(c.facilities.length, 24);
+  assert.equal(c.facilities.length, 28);
   // 需求：放 500 人口对应的住宅，检查 util 效率与覆盖
   for (let k = 0; k < 30; k++) { c.zone[I(20 + (k % 6), 20 + ((k / 6) | 0))] = 1; c.dwellers[I(20 + (k % 6), 20 + ((k / 6) | 0))] = 10; }
   c.dirty.coverage = true; c._rebuildCoverage();
   c.tickDay(1);
   // 医院/分局存在时医疗/治安容量应 >= 12000
-  assert.ok(c.util.health.sup >= 12000, '医疗容量应包含综合医院');
-  assert.ok(c.util.police.sup >= 12000, '治安容量应包含公安分局');
+  assert.ok(c.util.health.sup >= 12000, '医疗容量应包含医院 / 大医院');
+  assert.ok(c.util.police.sup >= 12000, '治安容量应包含警察局 / 公安局');
   assert.ok(c.util.power.sup >= 6000 + 3200 - 1, '电力容量应含风电（若未被拆）');
 });

@@ -267,45 +267,65 @@ const FAC_LIST = [
     desc: '1 格小占地、便宜（$6,000）的局部供水（半径 14 格，供水能力 2,200 吨/天）：适合给新建小区临时补水，或补覆盖盲区。',
   },
   {
-    id: 3, key: 'TRASH', name: '垃圾处理厂', short: '垃圾', cov: 'trash', icon: '垃', color: 0x78716c,
-    cost: 11000, upkeep: 150, radius: 26, capacity: 9000, size: 2, pollution: 30, h: 4.0, accent: 0x9aa0a8,
-    desc: '处理生活垃圾与工业废料（半径 26 格，处理能力 9,000 吨/天）。轻微污染；覆盖不足会降低满意度与地价。',
+    id: 3, key: 'TRASH', name: '垃圾填埋场', short: '填埋', cov: 'trash', icon: '垃', color: 0x78716c,
+    cost: 9000, upkeep: 120, radius: 24, capacity: 6000, size: 2, pollution: 34, h: 3.6, accent: 0x9aa0a8,
+    desc: '最便宜的垃圾处理方式（半径 24 格，处理能力 6,000 吨/天）：占地小、造价低，但污染偏重（约 8 格），适合放在城外或工业区边缘。',
   },
   {
-    id: 11, key: 'RECYCLE', name: '回收中心', short: '回收', cov: 'trash', icon: '回', color: 0x16a34a,
+    id: 26, key: 'INCINERATOR', name: '垃圾焚烧厂', short: '焚烧', cov: 'trash', icon: '焚', color: 0x92400e,
+    cost: 26000, upkeep: 300, radius: 30, capacity: 18000, size: 3, pollution: 22, h: 6.0, accent: 0xf59e0b,
+    desc: '大型垃圾处理设施（半径 30 格，处理能力 18,000 吨/天）：容量约为填埋场的 3 倍，污染相对可控（带烟气处理），适合替代填埋场成为中大型城市的主力。',
+  },
+  {
+    id: 11, key: 'RECYCLE', name: '垃圾回收站', short: '回收', cov: 'trash', icon: '回', color: 0x16a34a,
     cost: 9000, upkeep: 170, radius: 18, capacity: 3600, size: 1, pollution: 4, h: 3.4, accent: 0x4ade80,
     desc: '1 格小占地、几乎无污染的回收站（半径 18 格，处理能力 3,600 吨/天）：可补城区垃圾覆盖盲区，或给居民区旁边加一点“环保分”。',
   },
   // ---------- 医疗 / 治安 / 消防 ----------
   {
-    id: 4, key: 'HEALTH', name: '社区诊所', short: '诊所', cov: 'health', icon: '医', color: 0xdc2626,
-    cost: 14000, upkeep: 240, radius: 22, capacity: 12000, size: 2, pollution: 0, h: 5.2, accent: 0xc0392b,
-    desc: '医疗覆盖（半径 22 格）：提升幸福度与地价。服务容量按「人」计（居民 0.75 人/人、岗位 0.08 人/岗），超负荷时覆盖效果按比例下降。',
+    id: 4, key: 'HEALTH', name: '小诊所', short: '诊所', cov: 'health', icon: '医', color: 0xdc2626,
+    cost: 9000, upkeep: 160, radius: 18, capacity: 6000, size: 2, pollution: 0, h: 4.6, accent: 0xc0392b,
+    desc: '社区级医疗点（半径 18 格）：提升幸福度与地价。服务容量按「人」计（居民 0.75 人/人、岗位 0.08 人/岗），超负荷时覆盖效果按比例下降。适合开局或补盲区。',
   },
   {
-    id: 12, key: 'HOSPITAL', name: '综合医院', short: '医院', cov: 'health', icon: '院', color: 0xb91c1c,
+    id: 12, key: 'HOSPITAL', name: '医院', short: '医院', cov: 'health', icon: '院', color: 0xb91c1c,
     cost: 34000, upkeep: 520, radius: 28, capacity: 30000, size: 3, pollution: 0, h: 10, accent: 0xef4444,
-    desc: '大型医疗设施（半径 28 格，服务容量 30,000 人）：覆盖广、容量大，适合中大型城市作为医疗主力；造价与维护都较高。',
+    desc: '综合医疗设施（半径 28 格，服务容量 30,000 人）：覆盖广、容量大，适合中大型城市作为医疗主力；造价与维护都较高。',
   },
   {
-    id: 5, key: 'POLICE', name: '警察局', short: '警察', cov: 'police', icon: '警', color: 0x1d4ed8,
-    cost: 13000, upkeep: 220, radius: 22, capacity: 12000, size: 2, pollution: 0, h: 5.6, accent: 0x2c5aa0,
-    desc: '治安覆盖（半径 22 格）：提升幸福度与地价，是住宅/商业升级到 4 级的条件之一。服务容量按「人」计。',
+    id: 27, key: 'BIG_HOSPITAL', name: '大型医院', short: '大医院', cov: 'health', icon: '大', color: 0x7f1d1d,
+    cost: 72000, upkeep: 980, radius: 36, capacity: 80000, size: 4, pollution: 0, h: 16, accent: 0xf87171,
+    desc: '区域医疗中心（4×4 占地，半径 36 格，服务容量 80,000 人）：超大覆盖与容量，适合百万级城区或作为全市医疗枢纽；升级后设停机坪与多栋病房楼。',
   },
   {
-    id: 13, key: 'POLICE_HQ', name: '公安分局', short: '分局', cov: 'police', icon: '局', color: 0x1e3a8a,
-    cost: 26000, upkeep: 400, radius: 30, capacity: 26000, size: 3, pollution: 0, h: 8, accent: 0x3b82f6,
-    desc: '大范围治安中心（半径 30 格，服务容量 26,000 人）：覆盖与容量约为警察局的两倍，适合片区中心或商业核心。',
+    id: 5, key: 'POLICE', name: '派出所', short: '派出所', cov: 'police', icon: '派', color: 0x2563eb,
+    cost: 8000, upkeep: 140, radius: 16, capacity: 6000, size: 2, pollution: 0, h: 4.4, accent: 0x3b82f6,
+    desc: '社区治安点（半径 16 格）：提升幸福度与地价，是住宅/商业升级到 4 级的条件之一。服务容量按「人」计。占地小、造价低，适合街区级覆盖。',
   },
   {
-    id: 6, key: 'FIRE', name: '消防站', short: '消防', cov: 'fire', icon: '消', color: 0xb91c1c,
-    cost: 11000, upkeep: 180, radius: 20, capacity: 0, size: 2, pollution: 0, h: 4.8, accent: 0xc0392b,
-    desc: '消防覆盖（半径 20 格）：提升安全感和地价，覆盖不足会拉低区域吸引力。',
+    id: 13, key: 'POLICE_HQ', name: '警察局', short: '警察', cov: 'police', icon: '警', color: 0x1d4ed8,
+    cost: 26000, upkeep: 400, radius: 28, capacity: 26000, size: 3, pollution: 0, h: 8, accent: 0x3b82f6,
+    desc: '片区治安中心（半径 28 格，服务容量 26,000 人）：覆盖与容量约为派出所的 4 倍，适合片区中心或商业核心。',
   },
   {
-    id: 14, key: 'FIRE_STATION', name: '特勤消防站', short: '特勤', cov: 'fire', icon: '勤', color: 0x7f1d1d,
-    cost: 22000, upkeep: 340, radius: 30, capacity: 0, size: 3, pollution: 0, h: 6.5, accent: 0xf97316,
-    desc: '特勤消防站（半径 30 格）：覆盖比普通消防站大一半，适合为大片城区与工业区提供消防保障。',
+    id: 28, key: 'POLICE_BUREAU', name: '公安局', short: '公安局', cov: 'police', icon: '公', color: 0x1e3a8a,
+    cost: 56000, upkeep: 760, radius: 36, capacity: 64000, size: 4, pollution: 0, h: 12, accent: 0x60a5fa,
+    desc: '全市治安指挥中心（4×4 占地，半径 36 格，服务容量 64,000 人）：覆盖与容量为警察局的 2.5 倍，带指挥塔楼、训练场与停机坪，适合大城市。',
+  },
+  {
+    id: 6, key: 'FIRE', name: '社区消防站', short: '社区消防', cov: 'fire', icon: '消', color: 0xb91c1c,
+    cost: 8000, upkeep: 130, radius: 16, capacity: 0, size: 2, pollution: 0, h: 4.6, accent: 0xc0392b,
+    desc: '社区级消防点（半径 16 格）：提升安全感和地价，覆盖不足会拉低区域吸引力。造价低、占地小，适合街区级布点。',
+  },
+  {
+    id: 14, key: 'FIRE_STATION', name: '消防站', short: '消防', cov: 'fire', icon: '勤', color: 0x991b1b,
+    cost: 22000, upkeep: 320, radius: 26, capacity: 0, size: 3, pollution: 0, h: 6.5, accent: 0xf97316,
+    desc: '标准消防站（半径 26 格）：覆盖比社区消防站大 60%，配大车库 + 训练塔 + 消防车列，适合大片城区与工业区。',
+  },
+  {
+    id: 29, key: 'FIRE_BRIGADE', name: '消防总队', short: '总队', cov: 'fire', icon: '总', color: 0x7f1d1d,
+    cost: 48000, upkeep: 620, radius: 36, capacity: 0, size: 4, pollution: 0, h: 8.0, accent: 0xfb923c,
+    desc: '全市消防总队（4×4 占地，半径 36 格）：覆盖为消防站的 1.4 倍，配直升机坪、大型训练塔与多车库，适合作为大城市的消防中枢。',
   },
   // ---------- 公共交通与枢纽 ----------
   {
@@ -465,8 +485,8 @@ export const FAC_CAP_KEYS = ['power', 'water', 'trash', 'school', 'health', 'pol
 
 // 左栏“服务设施”面板分组（按顺序分组展示）
 export const FAC_GROUPS = [
-  { key: 'util', name: '公用事业', ids: ['POWER', 'CLEANPOWER', 'WATER', 'WATERTOWER', 'TRASH', 'RECYCLE'] },
-  { key: 'safety', name: '医疗 · 治安 · 消防', ids: ['HEALTH', 'HOSPITAL', 'POLICE', 'POLICE_HQ', 'FIRE', 'FIRE_STATION'] },
+  { key: 'util', name: '公用事业', ids: ['POWER', 'CLEANPOWER', 'WATER', 'WATERTOWER', 'TRASH', 'INCINERATOR', 'RECYCLE'] },
+  { key: 'safety', name: '医疗 · 治安 · 消防', ids: ['HEALTH', 'HOSPITAL', 'BIG_HOSPITAL', 'POLICE', 'POLICE_HQ', 'POLICE_BUREAU', 'FIRE', 'FIRE_STATION', 'FIRE_BRIGADE'] },
   { key: 'edu', name: '教育', ids: ['SCHOOL', 'HIGH', 'UNIVERSITY'] },
   { key: 'life', name: '休闲 · 生态', ids: ['PARK', 'PARK_LARGE', 'SPORTS', 'LIBRARY', 'TREATMENT'] },
   { key: 'transport', name: '公共交通 · 枢纽', ids: ['BUS_DEPOT', 'METRO_STATION', 'TRAIN_STATION', 'PORT', 'AIRPORT'] },

@@ -285,19 +285,19 @@ function makeCoverageView(o) {
 
 const healthView = makeCoverageView({
   key: 'health', name: '医疗覆盖', short: '医疗', icon: '医', color: '#e03131', cov: 'health', stopsC: COL.health,
-  hint: '红色越深 = 医疗（诊所 / 医院）覆盖越充足；无色 = 无医疗覆盖。容量不足时按效率折算。',
+  hint: '红色越深 = 医疗（小诊所 / 医院 / 大型医院）覆盖越充足；无色 = 无医疗覆盖。容量不足时按效率折算。',
   lo: '无覆盖', hi: '覆盖充足',
   stops: [[0, '#ffe3e3'], [0.5, '#ff8a8a'], [1, '#c92a2a']],
 });
 const policeView = makeCoverageView({
   key: 'police', name: '治安覆盖', short: '治安', icon: '警', color: '#6d5ce0', cov: 'police', stopsC: COL.police,
-  hint: '紫蓝色越深 = 治安（警察局 / 公安分局）覆盖越充足；无色 = 无治安覆盖。',
+  hint: '紫蓝色越深 = 治安（派出所 / 警察局 / 公安局）覆盖越充足；无色 = 无治安覆盖。',
   lo: '无覆盖', hi: '覆盖充足',
   stops: [[0, '#dcd6ff'], [0.5, '#8b7cf6'], [1, '#3b2fa8']],
 });
 const fireView = makeCoverageView({
   key: 'fire', name: '消防覆盖', short: '消防', icon: '消', color: '#e8590c', cov: 'fire', stopsC: COL.fire,
-  hint: '橙色越深 = 消防（消防站 / 特勤站）覆盖越充足；无色 = 无消防覆盖。',
+  hint: '橙色越深 = 消防（社区消防站 / 消防站 / 消防总队）覆盖越充足；无色 = 无消防覆盖。',
   lo: '无覆盖', hi: '覆盖充足',
   stops: [[0, '#ffe8cc'], [0.5, '#ff922b'], [1, '#d9480f']],
 });
