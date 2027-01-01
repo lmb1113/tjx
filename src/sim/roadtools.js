@@ -358,23 +358,34 @@ export function freeEndpoint(sx, sy, fx, fy, stepDeg, minLen = 0.45) {
 /**
  * 把任意折线（格坐标浮点）栅格化为「4 连通」的格子序列——只给模拟层用（图/流量/地块），
  * 渲染层不消费它（渲染直接画矢量带状网格，所以不会出现阶梯）。
- * 做法：沿折线取点 → 圆整到格 → 相邻点用 rasterizeLine 补齐 4 连通，保证图不“断”。
+ * 做法：沿折线按 0.1 格密集采样 → 圆整到格 → 相邻采样点之间用 rasterizeLine 补齐 4 连通，保证图不“断”。
+ * 注意必须「沿真实折线密集采样」而不是只把端点圆整后连线：后者得到的阶梯格与直线实际
+ * 经过的格子不一致（斜线中段会错开一格），渲染层按「段中点所在格是否在册」裁笔画时就会
+ * 把一条连续斜路误切成两段、端头错位凸出（用户报「凭空多出来一截」）。
  */
 export function polylineCells(pts) {
   if (!pts || pts.length === 0) return [];
   const cl = (v) => Math.max(0, Math.min(GRID - 1, Math.round(v)));
+  const cells = [];
+  const push = (x, y) => {
+    const last = cells[cells.length - 1];
+    if (last && last[0] === x && last[1] === y) return;
+    cells.push([x, y]);
+  };
   let px = cl(pts[0].x), py = cl(pts[0].y);
-  const cells = [[px, py]];
+  push(px, py);
   for (let k = 1; k < pts.length; k++) {
-    const nx = cl(pts[k].x), ny = cl(pts[k].y);
-    if (nx === px && ny === py) continue;
-    const seg = rasterizeLine(px, py, nx, ny);
-    for (let q = 1; q < seg.length; q++) {
-      const p = seg[q];
-      const last = cells[cells.length - 1];
-      if (p[0] !== last[0] || p[1] !== last[1]) cells.push(p);
+    const ax = pts[k - 1].x, ay = pts[k - 1].y, bx = pts[k].x, by = pts[k].y;
+    const len = Math.hypot(bx - ax, by - ay);
+    const n = Math.max(1, Math.ceil(len * 10)); // 0.1 格步长：直线经过的每一格都会被采到
+    for (let q = 1; q <= n; q++) {
+      const t = q / n;
+      const nx = cl(ax + (bx - ax) * t), ny = cl(ay + (by - ay) * t);
+      if (nx === px && ny === py) continue;
+      const seg = rasterizeLine(px, py, nx, ny);
+      for (let j = 1; j < seg.length; j++) push(seg[j][0], seg[j][1]);
+      px = nx; py = ny;
     }
-    px = nx; py = ny;
   }
   return cells;
 }

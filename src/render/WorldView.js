@@ -1361,12 +1361,27 @@ export class WorldView {
         const gy = Math.max(0, Math.min(GRID - 1, Math.round(P[k][1])));
         return gy * GRID + gx;
       };
-      // 段 k（已按 0.5 格加密）：段中点所在格仍在册才算有效 —— 拆掉的格不会被笔画网格重新画出来
+      // 段 k（已按 0.5 格加密）：段中点落在仍在册的格里才算有效 —— 拆掉的格不会被笔画网格重新画出来。
+      // 采样点正差 0.5 落在格边界上时 Math.round 可能圆到相邻格（不在册）→ 单看一格会把连续斜路
+      // 误判成断段（中途被切成两截、端头错位凸出）。因此当「四舍五入所得格」已不在册时，再看
+      // 3×3 邻域里是否有在册格离中点 ≤ 0.72 格（只吸收边界舍入误差，不会把真正拆掉的格救活：
+      // 拆掉格的段中点离最近在册格中心 ≥ 0.75 格）。
       const segAlive = (k) => {
         const mx = (P[k][0] + P[k + 1][0]) * 0.5, my = (P[k][1] + P[k + 1][1]) * 0.5;
-        const gx = Math.max(0, Math.min(GRID - 1, Math.round(mx)));
-        const gy = Math.max(0, Math.min(GRID - 1, Math.round(my)));
-        return alive.has(gy * GRID + gx);
+        const cx = Math.max(0, Math.min(GRID - 1, Math.round(mx)));
+        const cy = Math.max(0, Math.min(GRID - 1, Math.round(my)));
+        if (alive.has(cy * GRID + cx)) return true;
+        for (let dy = -1; dy <= 1; dy++) {
+          const gy = cy + dy;
+          if (gy < 0 || gy >= GRID) continue;
+          for (let dx = -1; dx <= 1; dx++) {
+            const gx = cx + dx;
+            if (gx < 0 || gx >= GRID) continue;
+            if (!alive.has(gy * GRID + gx)) continue;
+            if (Math.hypot(mx - gx, my - gy) <= 0.72) return true;
+          }
+        }
+        return false;
       };
       // 采样点处的地面高度（带状网格贴着地形起伏）；高架笔画再叠加高度级别
       // 地面笔画贴着纵断面设计高程（roadDeck，已削填）：路带连续、不会被山坡埋掉

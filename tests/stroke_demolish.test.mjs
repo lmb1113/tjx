@@ -144,3 +144,73 @@ test('曲线笔画（弧线采样多段）：拆掉中间一段也能正确断�
   const totalAfter = after.reduce((s, r) => s + (r[1] - r[0]), 0);
   assert.ok(totalAfter < totalBefore, '拆掉后剩余路面覆盖长度应减少');
 });
+
+test('斜向笔画（非轴对齐）：连续一条路只生成 1 段网格，不在中途被误切成两截（用户报「凭空多出来一截」）', () => {
+  // 根因：polylineCells 旧实现只把端点圆整后 rasterizeLine，得到的阶梯格与直线实际经过的格不一致，
+  // _rebuildStrokes 按「段中点所在格是否在 st.cells」裁段时，斜线中段会有一串格被判成「拆掉」→ 误切。
+  const c = flatCity(5);
+  for (const a of [14, 21, 28, 37, 52]) {
+    for (let k = c.roadStrokes.length - 1; k >= 0; k--) { // 清掉上一条
+      for (const [x, y] of c.roadStrokes[k].cells) c.setRoad(x, y, 0);
+      c.clearStrokes();
+    }
+    const rad = (a * Math.PI) / 180;
+    const pts = [{ x: 14, y: 14 }, { x: 14 + Math.cos(rad) * 14, y: 14 + Math.sin(rad) * 14 }];
+    const cells = polylineCells(pts);
+    for (const [x, y] of cells) c.setRoad(x, y, R_ARTERIAL);
+    c.addStroke(R_ARTERIAL, pts, cells);
+    c.dirty.graph = true;
+    c._rebuildGraph();
+    const w = strokeWorld(c);
+    w._rebuildStrokes(true);
+    assert.equal(w._strokeObjs.length, 1, `角度 ${a}° 的一条斜路应只有 1 段笔画网格（实际 ${w._strokeObjs.length} 段）`);
+    // 网格覆盖首尾两端（端头没有被切掉）
+    const g = w._strokeObjs[0].mesh.geometry;
+    g.computeBoundingBox();
+    const b = g.boundingBox;
+    const sx = b.min.x / 8 + 127.5, ex = b.max.x / 8 + 127.5, sy = b.min.z / 8 + 127.5, ey = b.max.z / 8 + 127.5;
+    const p0 = pts[0], p1 = pts[1];
+    assert.ok(sx <= p0.x + 0.01 || ex >= p1.x - 0.01, `角度 ${a}° 的笔画网格应覆盖起点 x`);
+    assert.ok(sy <= Math.min(p0.y, p1.y) + 0.01 && ey >= Math.max(p0.y, p1.y) - 0.01, `角度 ${a}° 的笔画网格应覆盖首尾 y 范围`);
+  }
+});
+
+test('斜向笔画拆除单格仍能正确断开（不被「≤0.72 邻域」误救活）', () => {
+  const c = flatCity(6);
+  const pts = [{ x: 14, y: 14 }, { x: 24, y: 24 }];
+  const cells = polylineCells(pts);
+  for (const [x, y] of cells) c.setRoad(x, y, R_ARTERIAL);
+  c.addStroke(R_ARTERIAL, pts, cells);
+  c.dirty.graph = true; c._rebuildGraph();
+  const w = strokeWorld(c);
+  w._rebuildStrokes(true);
+  const n0 = w._strokeObjs.length;
+  assert.equal(n0, 1, '完整斜路 1 段');
+  // 拆掉中段一格
+  const mid = cells[Math.floor(cells.length / 2)];
+  c.setRoad(mid[0], mid[1], 0);
+  c.dirty.graph = true; c._rebuildGraph();
+  w._rebuildStrokes(true);
+  assert.ok(w._strokeObjs.length >= 2, `拆掉斜路中间一格后应断开（实际 ${w._strokeObjs.length} 段）`);
+});
+
+test('polylineCells：斜线的栅格格必须与直线实际经过的格一致（不再缺格/错位）', () => {
+  // 直线 (22,19)->(21,24) 经过 (21,22) 附近——旧实现生成的阶梯在 (22,22)/(22,23)/(21,23) 错位，漏掉 (21,22)
+  const c1 = polylineCells([{ x: 22, y: 19 }, { x: 21, y: 24 }]);
+  assert.ok(c1.some(([x, y]) => x === 21 && y === 22), `应包含直线实际经过的 (21,22)，实际 ${JSON.stringify(c1)}`);
+  // 4 连通、首尾正确
+  assert.deepEqual(c1[0], [22, 19]);
+  assert.deepEqual(c1[c1.length - 1], [21, 24]);
+  for (let k = 1; k < c1.length; k++) {
+    const [ax, ay] = c1[k - 1], [bx, by] = c1[k];
+    assert.equal(Math.abs(ax - bx) + Math.abs(ay - by), 1, `第 ${k} 步不是 4 连通`);
+  }
+  // 斜线采样：直线中点 (22.5,21.5) 附近 0.5 格内必须有格
+  const c2 = polylineCells([{ x: 20, y: 20 }, { x: 30, y: 24 }]);
+  for (let t = 0; t <= 1; t += 0.05) {
+    const px = 20 + 10 * t, py = 20 + 4 * t;
+    let best = Infinity;
+    for (const [cx, cy] of c2) best = Math.min(best, Math.hypot(px - cx, py - cy));
+    assert.ok(best <= 0.72, `直线 (${px.toFixed(2)},${py.toFixed(2)}) 距最近栅格 ${best.toFixed(2)} 过远`);
+  }
+});
