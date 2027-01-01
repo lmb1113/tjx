@@ -15,6 +15,7 @@ import { fmtClock, phaseOf, trafficLevel } from '../sim/daytime.js';
 import { iconSvg, CAT_ICON, VIEW_ICON, TRANSIT_ICON, MENU_ICON } from './icons.js';
 import { utilText } from '../sim/units.js';
 import { vehicleInfoModel } from '../sim/vehicleInfo.js';
+import { FpsMeter, fpsText, fpsLevel } from './fps.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const CITY_NAME_KEY = 'modelforge-city-name-v1';
@@ -41,6 +42,8 @@ export class UIManager {
     this.root = root;
     this.app = app;
     this._frame = 0;
+    this._fps = new FpsMeter();
+    this._fpsLast = 0;
     this._lastPop = -1;
     this._toasts = [];
     this._inspectCell = -1;
@@ -70,10 +73,11 @@ export class UIManager {
         </div>
         <div class="stat pop"><div class="k">人口</div><div class="v" id="stPop">0</div></div>
         <div class="stat money"><div class="k">资金</div><div class="v" id="stMoney">$0</div></div>
-        <div class="stat"><div class="k">就业率</div><div class="v" id="stEmp">—</div></div>
-        <div class="stat"><div class="k">幸福度</div><div class="v" id="stHappy">—</div></div>
-        <div class="stat"><div class="k">平均通勤</div><div class="v" id="stCommute">—</div></div>
-        <div class="stat"><div class="k">最堵路段</div><div class="v" id="stJam">—</div></div>
+        <div class="stat opt"><div class="k">就业率</div><div class="v" id="stEmp">—</div></div>
+        <div class="stat opt"><div class="k">幸福度</div><div class="v" id="stHappy">—</div></div>
+        <div class="stat opt"><div class="k">平均通勤</div><div class="v" id="stCommute">—</div></div>
+        <div class="stat opt"><div class="k">最堵路段</div><div class="v" id="stJam">—</div></div>
+        <div class="stat fps" title="实时帧率（每秒渲染帧数），悬停可看平均帧耗时"><div class="k">帧率</div><div class="v" id="stFps">—</div></div>
         <div class="spacer"></div>
         <div class="demand-mini" title="需求：住宅 / 商业 / 工业（正值需要建设）">
           <div class="lbl"><span>R</span><span>C</span><span>I</span></div>
@@ -835,6 +839,7 @@ export class UIManager {
 
   frameUpdate() {
     this._frame++;
+    this._updateFps();
     if (this._frame % 4 === 0) { this.refreshTop(); this.refreshDemand(); }
     if (this._frame % 12 === 0) { this.refreshRightLight(); this._refreshViewStats(); if (this._frame % 36 === 0) this._refreshConnInfo(); }
     if (this._frame % 20 === 0) { this.refreshFinance(); }
@@ -849,6 +854,21 @@ export class UIManager {
       if (now - t.t0 > t.ttl) { t.el.classList.add('out'); setTimeout(() => t.el.remove(), 380); return false; }
       return true;
     });
+  }
+
+  /** 帧率显示：每帧更新时间戳，读数（含帧耗时提示）只在变化时写 DOM */
+  _updateFps() {
+    const el = $('#stFps');
+    if (!el) return;
+    const v = this._fps.push(performance.now());
+    if (!(v > 0)) return;
+    const key = Math.round(v * 10);
+    if (key === this._fpsLast) return;
+    this._fpsLast = key;
+    el.textContent = fpsText(v);
+    el.className = 'v ' + fpsLevel(v);
+    const box = el.parentElement;
+    if (box) box.title = `实时帧率 ${fpsText(v)} FPS · 平均帧耗时 ${this._fps.ms.toFixed(1)} ms`;
   }
 
   refreshTop() {
