@@ -199,7 +199,8 @@ function edgeCost(city, road, con, truck, bias, e, eOutCell, eTurn, eLen) {
   if (turn === 2) c += 0.5; else if (turn === 1) c += 0.1; else if (turn === 3) c += 1.0;
   const cg = con ? Math.min(1.5, con[j] || 0) : 0;
   if (cg > 0.05) c *= 1 + cg * cg * 1.4;
-  if (city.signal && city.signal[j] === 1) c += 0.32;
+  const sigCell = city.junctionRepOf && city.junctionRepOf(j) >= 0 ? city.junctionRepOf(j) : j;
+  if (city.signal && city.signal[sigCell] === 1) c += 0.32;
   if (bias > 0) c += bias * ((((e * 2654435761) >>> 0) % 977) / 977);
   return c;
 }
@@ -249,7 +250,8 @@ export function findRoadRoute(city, from, to, opts = {}) {
     if (truck && (rd.lanes <= 1 || rd.pedestrian)) c *= 4.0;
     const cg = con ? Math.min(1.5, con[j] || 0) : 0;
     if (cg > 0.05) c *= 1 + cg * cg * 1.4;
-    if (city.signal && city.signal[j] === 1) c += 0.32;
+    const sigCell = city.junctionRepOf && city.junctionRepOf(j) >= 0 ? city.junctionRepOf(j) : j;
+    if (city.signal && city.signal[sigCell] === 1) c += 0.32;
     if (stamp[to_n] !== sid || c < dist[to_n]) {
       stamp[to_n] = sid; dist[to_n] = c; prevN[to_n] = -1;
       heap.push(c + heur(j), to_n);
@@ -1712,12 +1714,16 @@ export class TrafficSystem {
     for (let k = 0; k < P.length; k++) { if (P[k].s <= s0) idx = k; else break; }
     let prevCell = P[idx].cell;
     let prevS = P[idx].s;
+    let prevRep = city.junctionRepOf ? city.junctionRepOf(prevCell) : -1;
     for (let k = idx + 1; k < P.length; k++) {
       const p = P[k];
       if (p.s - s0 > look) break;
       const cc = p.cell;
       if (cc === prevCell || cc < 0) { prevS = p.s; continue; }
-      if (sig[cc] === 1) {
+      const rep = city.junctionRepOf ? city.junctionRepOf(cc) : -1;
+      // 一个路口簇只设一条停车线：簇内后续格（与上一格同簇）不再重复触发停车
+      const sameCluster = rep >= 0 && rep === prevRep;
+      if (!sameCluster && sig[(rep >= 0 ? rep : cc)] === 1) {
         // 是否正在路口内？若当前已在 cc 中（s0 之后到达 cc 的 waypoint 是当前点）则跳过
         if (p.s - 0.5 > s0 + 0.05) {
           // 灯色按“从哪一侧驶入”判定：行驶方向 dirBetween 转成对向来车（向南行驶 → 从北驶入 'N'）
@@ -1730,7 +1736,7 @@ export class TrafficSystem {
           }
         }
       }
-      prevCell = cc; prevS = p.s;
+      prevCell = cc; prevS = p.s; prevRep = rep;
     }
     return null;
   }

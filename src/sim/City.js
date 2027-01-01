@@ -129,8 +129,15 @@ export class City {
     this.roadDir = new Uint8Array(N);
     // 道路车道数覆盖：0 = 按道路类型默认（ROAD_DEF.lanes）；1..8 = 手动设置的车道数
     this.roadLanes = new Uint8Array(N);
-    // 红绿灯状态：0 = 非路口（无信号）；1 = 开启（路口默认自动开启）；2 = 玩家手动关闭（保留路口，不参与信号控制）
+    // 红绿灯状态：0 = 非路口/非代表格；1 = 开启（路口默认自动开启）；2 = 玩家手动关闭（保留路口，不参与信号控制）
+    //   注：一个路口可能由多个相邻的 ≥3 臂路口格组成（斜路/曲线交叉），只在「路口簇代表格」上记信号状态
     this.signal = new Uint8Array(N);
+    // 轨道连通掩码（仅同类型轨道格互连；轨道不参与普通道路的 roadMask）
+    this.trackMask = new Uint8Array(N);
+    // 路口簇：juncRep[cell] = 该路口簇的代表格（非路口格 = -1）；juncMask[cell] = 簇内全部路臂的并集
+    this.juncRep = new Int32Array(N).fill(-1);
+    this.juncMask = new Uint8Array(N);
+    this.juncClusters = [];
     this.facType = new Uint8Array(N); // 设施占用（FAC_DEF.id）
     this.facIdx = new Int16Array(N).fill(-1);
 
@@ -754,32 +761,54 @@ export class City {
 
   /** 该格的路口类型：返回有路的方向数（0..4）；≥3 即丁字/十字路口（默认配红绿灯） */
   junctionArms(cell) {
+    if (!this.inb(cell % GRID, (cell / GRID) | 0)) return 0;
     const m = this.roadMask ? this.roadMask[cell] : 0;
     return (m & 1 ? 1 : 0) + (m & 2 ? 1 : 0) + (m & 4 ? 1 : 0) + (m & 8 ? 1 : 0);
   }
-  /** 该格是否路口（≥3 个方向有路） */
-  isJunction(cell) { return this.road[cell] !== 0 && !isTrackRoad(this.road[cell]) && this.junctionArms(cell) >= 3; }
-  /** 该格红绿灯是否开启（路口默认开启；手动关闭为 false） */
+  /** 该格所属路口簇的代表格（非路口 / 未聚类返回 -1） */
+  junctionRepOf(cell) {
+    const rep = this.juncRep;
+    if (!rep || cell < 0 || cell >= N) return -1;
+    const r = rep[cell];
+    return r >= 0 ? r : -1;
+  }
+  /** 该格所在路口簇的路臂（相位按簇计算；非路口返回 0） */
+  junctionMask(cell) {
+    const jm = this.juncMask;
+    if (!jm || cell < 0 || cell >= N) return 0;
+    return jm[cell] || 0;
+  }
+  /**
+   * 该格是否属于「路口簇」（≥3 臂，且不是并行双排路的错位拼接）。
+   *   斜路/曲线与道路交叉会产生一串相邻的 ≥3 臂格，它们同属一个路口簇（只配一套红绿灯）。
+   */
+  isJunction(cell) {
+    return this.junctionRepOf(cell) >= 0;
+  }
+  /** 该格是否是路口簇的代表格（红绿灯状态与灯盘只记在代表格上） */
+  isSignalRep(cell) { return this.junctionRepOf(cell) === cell; }
+  /** 该格红绿灯是否开启（仅代表格；路口默认开启；手动关闭为 false） */
   signalOn(cell) { return this.signal[cell] === 1; }
-  /** 该格红绿灯是否被玩家手动关闭（仅对路口有效） */
+  /** 该格红绿灯是否被玩家手动关闭（仅代表格） */
   signalOff(cell) { return this.signal[cell] === 2; }
 
-  /** 该格是否可设置红绿灯（必须是路口：≥3 个方向有路）；返回 { ok, on, disabled } 供界面展示当前开关态 */
+  /** 该格是否可设置红绿灯（必须是路口簇代表格；返回 { ok, on, disabled } 供界面展示当前开关态） */
   canSignalAt(x, y) {
     if (!this.inb(x, y)) return { ok: false, reason: '超出地图' };
     const i = y * GRID + x;
     if (!this.road[i]) return { ok: false, reason: '只能装在道路路口上' };
     if (isTrackRoad(this.road[i])) return { ok: false, reason: '轨道不支持红绿灯' };
-    const m = this.roadMask ? this.roadMask[i] : 0;
-    const bits = (m & 1 ? 1 : 0) + (m & 2 ? 1 : 0) + (m & 4 ? 1 : 0) + (m & 8 ? 1 : 0);
-    if (bits < 3) return { ok: false, reason: '红绿灯只能装在路口（丁字/十字路口）' };
-    return { ok: true, on: this.signal[i] === 1, disabled: this.signal[i] === 2 };
+    const r = this.junctionRepOf(i);
+    if (r < 0) return { ok: false, reason: '红绿灯只能装在路口（丁字/十字路口）' };
+    const rep = this.signal[r];
+    return { ok: true, on: rep === 1, disabled: rep === 2, rep: r };
   }
 
   /**
    * 控制路口红绿灯开 / 关（默认路口自动开启，所以这里只需切换状态，不收安装费）：
    *   on = true  → 开启（signal = 1）：四向独立相位、车辆按灯停行、路口拥堵封顶、边权加等待
    *   on = false → 关闭（signal = 2）：保留路口但信号灯熄灯，车辆自由通行、不封顶拥堵、不加等待
+   *   注意：状态记在路口簇的代表格上——点击簇内任意路口格都会作用到同一个路口。
    * 返回 { ok, on, cost: 0 } 或失败原因（非路口 / 已是目标状态）。
    */
   setSignal(x, y, on = true) {
@@ -787,19 +816,18 @@ export class City {
     const i = y * GRID + x;
     if (!this.road[i]) return { ok: false, reason: '这里没有道路' };
     if (isTrackRoad(this.road[i])) return { ok: false, reason: '轨道不支持红绿灯' };
-    const m = this.roadMask ? this.roadMask[i] : 0;
-    const bits = (m & 1 ? 1 : 0) + (m & 2 ? 1 : 0) + (m & 4 ? 1 : 0) + (m & 8 ? 1 : 0);
-    if (bits < 3) return { ok: false, reason: '红绿灯只能装在路口（丁字/十字路口）' };
+    const r = this.junctionRepOf(i);
+    if (r < 0) return { ok: false, reason: '红绿灯只能装在路口（丁字/十字路口）' };
     if (on) {
-      if (this.signal[i] === 1) return { ok: false, reason: '该路口红绿灯已开启', already: true, on: true };
-      this.signal[i] = 1;
+      if (this.signal[r] === 1) return { ok: false, reason: '该路口红绿灯已开启', already: true, on: true };
+      this.signal[r] = 1;
       this.dirty.graph = true;
-      return { ok: true, cost: 0, on: true };
+      return { ok: true, cost: 0, on: true, rep: r };
     }
-    if (this.signal[i] !== 1) return { ok: false, reason: '该路口红绿灯已关闭', already: true, on: false };
-    this.signal[i] = 2;
+    if (this.signal[r] !== 1) return { ok: false, reason: '该路口红绿灯已关闭', already: true, on: false };
+    this.signal[r] = 2;
     this.dirty.graph = true;
-    return { ok: true, cost: 0, on: false };
+    return { ok: true, cost: 0, on: false, rep: r };
   }
 
   /** 切换某路口红绿灯的开 / 关状态（工具点击用）；返回 setSignal 结果并带 action:'on'|'off' */
@@ -807,11 +835,12 @@ export class City {
     if (!this.inb(x, y)) return { ok: false, reason: '超出地图' };
     const i = y * GRID + x;
     if (!this.road[i]) return { ok: false, reason: '这里没有道路' };
-    if (!this.isJunction(i)) return { ok: false, reason: '红绿灯只能装在路口（丁字/十字路口）' };
-    const on = this.signal[i] !== 1;
-    const r = this.setSignal(x, y, on);
-    if (r.ok) r.action = on ? 'on' : 'off';
-    return r;
+    const r = this.junctionRepOf(i);
+    if (r < 0) return { ok: false, reason: '红绿灯只能装在路口（丁字/十字路口）' };
+    const on = this.signal[r] !== 1;
+    const res = this.setSignal(x, y, on);
+    if (res.ok) res.action = on ? 'on' : 'off';
+    return res;
   }
 
   /** 设置某格道路的单行方向：dir = 0 双向 / 1=N / 2=E / 4=S / 8=W（与 roadMask 位一致） */
@@ -879,13 +908,8 @@ export class City {
     for (let k = 0; k < L.length; k++) { const i = L[k]; if (this.signal[i] === 2) n++; }
     return n;
   }
-  /** 路口总数（应配红绿灯的路口：≥3 个方向有路） */
-  junctionCount() {
-    let n = 0;
-    const L = this.ownedMapList;
-    for (let k = 0; k < L.length; k++) { const i = L[k]; if (this.isJunction(i)) n++; }
-    return n;
-  }
+  /** 路口总数（应配红绿灯的路口簇：相邻的 ≥3 臂路口格合并为一个路口） */
+  junctionCount() { return this.juncClusters ? this.juncClusters.length : 0; }
 
   /** 取消覆盖某格的曲线笔画（该格改由普通路带渲染；同时清掉该笔画的其余格标记以便重绘） */
   _dropStrokesAt(cell) {
@@ -2161,6 +2185,8 @@ export class City {
   _rebuildRoadMasks() {
     const road = this.road, mask = this.roadMask, link = this.roadLink;
     mask.fill(0);
+    const tmask = this.trackMask || (this.trackMask = new Uint8Array(N));
+    tmask.fill(0);
     const owns = this._ownedMapMask || (this._ownedMapMask = new Uint8Array(N));
     // 已拥有标记（按模拟格）：只有已购买地块上的道路参与路网
     owns.fill(0);
@@ -2169,7 +2195,8 @@ export class City {
       const x0 = (pi % PARCEL_GRID) * PARCEL, y0 = ((pi / PARCEL_GRID) | 0) * PARCEL;
       for (let y = y0; y < y0 + PARCEL; y++) { const row = y * GRID; for (let x = x0; x < x0 + PARCEL; x++) owns[row + x] = 1; }
     }
-    const has = (i) => owns[i] && road[i];
+    // 普通道路连通：轨道格不参与 roadMask（轨道紧邻道路不会被误判成路口/路臂；轨道与道路互不相交）
+    const has = (i) => owns[i] && road[i] && !isTrackRoad(road[i]);
     for (let y = 0; y < GRID; y++) {
       for (let x = 0; x < GRID; x++) {
         const i = y * GRID + x;
@@ -2195,6 +2222,21 @@ export class City {
         }
       }
     }
+    // 轨道连通掩码：只与同类型轨道相邻连通（渲染用：道床/钢轨走向）；与道路互不相连
+    for (let y = 0; y < GRID; y++) {
+      for (let x = 0; x < GRID; x++) {
+        const i = y * GRID + x;
+        if (!owns[i]) continue;
+        const t = road[i];
+        if (!t || !isTrackRoad(t)) continue;
+        const kind = trackKindOf(t);
+        const same = (j) => j >= 0 && j < N && owns[j] && road[j] && isTrackRoad(road[j]) && trackKindOf(road[j]) === kind;
+        if (y > 0 && same(i - GRID)) { tmask[i] |= 1; tmask[i - GRID] |= 4; }
+        if (x < GRID - 1 && same(i + 1)) { tmask[i] |= 2; tmask[i + 1] |= 8; }
+        if (y < GRID - 1 && same(i + GRID)) { tmask[i] |= 4; tmask[i + GRID] |= 1; }
+        if (x > 0 && same(i - 1)) { tmask[i] |= 8; tmask[i - 1] |= 2; }
+      }
+    }
     // 路口等级一致化：干道/高速 与 支路 相交时，交叉格按较高等级算（路口属于主干一侧）
     // 这样干道穿过支路十字口时不会断开、不会变窄，路网容量也按主路计。
     for (let y = 1; y < GRID - 1; y++) {
@@ -2215,15 +2257,112 @@ export class City {
         if (mx !== road[i]) road[i] = mx;
       }
     }
-    // 红绿灯默认规则：任何 ≥3 个方向有路的路口（丁字/十字）默认开启信号灯（signal=1）；
-    //   玩家手动关闭的保留 signal=2；不再是路口（拆路/改型）的清除（含关闭标记，以后重新成路口会再次默认开启）
-    const sgA = this.signal;
-    for (let k = 0; k < this.ownedMapList.length; k++) {
-      const i = this.ownedMapList[k];
+    // ---- 路口簇（Junction Cluster）：斜路/曲线与道路交叉会形成一串相邻的 ≥3 臂格，
+    //      它们其实是同一个路口（只应配一套红绿灯）。做法：把相邻（8 邻接）的 ≥3 臂路口格并成簇，
+    //      每簇选一个代表格（簇内靠中心/等级最高的那个），只有代表格 signal=1/2，其余簇成员 signal=0。
+    //      判定“路口格”还要求：至少有 3 个方向通向「真正的道路延伸」（排除并行双排路产生的错位拼接）：
+    //        - 每个路臂方向若只通向“互相平行的双排”，不算一个独立分支。
+    //      juncRep[cell] = 代表格；juncMask[cell] = 簇的路臂并集（供信号相位按簇计算）。
+    const rep = this.juncRep || (this.juncRep = new Int32Array(N).fill(-1));
+    rep.fill(-1);
+    const jmask = this.juncMask || (this.juncMask = new Uint8Array(N));
+    jmask.fill(0);
+    const clusters = this.juncClusters || (this.juncClusters = []);
+    clusters.length = 0;
+    const isJuncBase = (i) => {
+      if (!has(i)) return false;
       const m = mask[i];
-      const arms = m ? ((m & 1 ? 1 : 0) + (m & 2 ? 1 : 0) + (m & 4 ? 1 : 0) + (m & 8 ? 1 : 0)) : 0;
-      if (arms >= 3 && road[i] && !isTrackRoad(road[i])) { if (sgA[i] === 0) sgA[i] = 1; }
-      else if (sgA[i] !== 0) sgA[i] = 0;
+      const bits = (m & 1 ? 1 : 0) + (m & 2 ? 1 : 0) + (m & 4 ? 1 : 0) + (m & 8 ? 1 : 0);
+      if (bits < 3) return false;
+      // 并行双排路排除：四臂全通，但 4 个邻格都是“横向直通”（左右各连）的同一走廊 → 其实是两条并行路贴在一起
+      if (bits === 4) {
+        const nb = [i - GRID, i + 1, i + GRID, i - 1];
+        // 横向双排：上邻和下邻都是横向直通且与左右相连，左右邻也各自横向直通（整块 2 行并行路）
+        const isH = (j) => j > 0 && mask[j] && ((mask[j] & 2) && (mask[j] & 8)) && !((mask[j] & 1) && (mask[j] & 4));
+        const isV = (j) => j > 0 && mask[j] && ((mask[j] & 1) && (mask[j] & 4)) && !((mask[j] & 2) && (mask[j] & 8));
+        if (isH(nb[0]) && isH(nb[2]) && isH(nb[1]) && isH(nb[3])) return false;
+        if (isV(nb[0]) && isV(nb[2]) && isV(nb[1]) && isV(nb[3])) return false;
+      }
+      // 丁字（3 臂）里“并行错位”情况：两臂相对（直通）+ 侧臂只连到平行路中间，而该侧邻格是直通格 → 同属双排，不算路口
+      if (bits === 3) {
+        const hBoth = (m & 2) && (m & 8), vBoth = (m & 1) && (m & 4);
+        if (hBoth) {
+          // 横向直通 + 上或下：若上(下)邻格是竖向直通（上下连）而非横向 → 那是真丁字；若是横向直通格 → 双排路角落
+          const side = (m & 1) ? i - GRID : i + GRID;
+          const sm = mask[side] || 0;
+          if ((sm & 2) && (sm & 8) && !((sm & 1) && (sm & 4))) return false;
+        }
+        if (vBoth) {
+          const side = (m & 2) ? i + 1 : i - 1;
+          const sm = mask[side] || 0;
+          if ((sm & 1) && (sm & 4) && !((sm & 2) && (sm & 8))) return false;
+        }
+      }
+      return true;
+    };
+    // 8 邻接聚类（只对 ≥3 臂基础路口格）
+    const ML = this.ownedMapList;
+    const inCluster = this._juncSeen || (this._juncSeen = new Uint8Array(N));
+    inCluster.fill(0);
+    const qbuf = this._juncQ || (this._juncQ = new Int32Array(N));
+    for (let k = 0; k < ML.length; k++) {
+      const start = ML[k];
+      if (inCluster[start] || !isJuncBase(start)) continue;
+      let qh = 0, qt = 0;
+      qbuf[qt++] = start; inCluster[start] = 1;
+      const members = [];
+      while (qh < qt) {
+        const u = qbuf[qh++];
+        members.push(u);
+        const ux = u % GRID, uy = (u / GRID) | 0;
+        for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+          if (!dx && !dy) continue;
+          const nx = ux + dx, ny = uy + dy;
+          if (nx < 0 || ny < 0 || nx >= GRID || ny >= GRID) continue;
+          const v = ny * GRID + nx;
+          if (inCluster[v] || !isJuncBase(v)) continue;
+          inCluster[v] = 1; qbuf[qt++] = v;
+        }
+      }
+      // 代表格：簇内路臂数最多 → 等级最高 → 最靠几何中心 → 索引最小
+      let best = members[0], bestArms = -1, bestRank = -1, bestD = 1e9;
+      let sumX = 0, sumY = 0, um = 0;
+      for (const u of members) {
+        const m = mask[u];
+        const arms = (m & 1 ? 1 : 0) + (m & 2 ? 1 : 0) + (m & 4 ? 1 : 0) + (m & 8 ? 1 : 0);
+        um |= m;
+        sumX += u % GRID; sumY += (u / GRID) | 0;
+      }
+      const cx = sumX / members.length, cy = sumY / members.length;
+      for (const u of members) {
+        const m = mask[u];
+        const arms = (m & 1 ? 1 : 0) + (m & 2 ? 1 : 0) + (m & 4 ? 1 : 0) + (m & 8 ? 1 : 0);
+        const rk = roadRank(road[u]);
+        const dd = Math.abs((u % GRID) - cx) + Math.abs(((u / GRID) | 0) - cy);
+        if (arms > bestArms || (arms === bestArms && rk > bestRank) || (arms === bestArms && rk === bestRank && dd < bestD - 1e-6)) {
+          best = u; bestArms = arms; bestRank = rk; bestD = dd;
+        }
+      }
+      for (const u of members) { rep[u] = best; jmask[u] = um; }
+      clusters.push({ rep: best, cells: members, mask: um });
+    }
+    // 红绿灯默认规则：每个路口簇只在其代表格上默认开启（signal=1）；玩家手动关闭的保留 signal=2；
+    //   簇内任意一格（含旧代表）是关闭态（2）→ 新代表也是关闭态（代表格会随新并入/拆出的路口格变化，
+    //   若不迁移，玩家关掉的路口会因为代表格换了一格而被重新打开）；
+    //   非代表格 / 不再是路口（拆路/改型/并簇变化）的清除。
+    const sgA = this.signal;
+    for (const cl of clusters) {
+      let closed = false;
+      for (const u of cl.cells) if (sgA[u] === 2) closed = true;
+      for (const u of cl.cells) {
+        if (u === cl.rep) { if (closed) sgA[u] = 2; else if (sgA[u] === 0) sgA[u] = 1; }
+        else if (sgA[u] !== 0) sgA[u] = 0;
+      }
+    }
+    // 不在任何路口簇里的道路格（拆路/改型后的旧路口）清除信号状态
+    for (let k = 0; k < ML.length; k++) {
+      const i = ML[k];
+      if (rep[i] < 0 && sgA[i] !== 0) sgA[i] = 0;
     }
     // 单行方向清理：道路被拆/改型后，单行方向若指向已没有路臂的方向 → 清为双向（避免“单行到死路”）
     const rdir = this.roadDir;
@@ -2403,8 +2542,9 @@ export class City {
           const j = i + 1, rb = road[j];
           if (!rb || isTrackRoad(rb)) { /* 不连轨道 */ } else {
           eA[k] = i; eB[k] = j;
-          eTime[k] = Math.min(ROAD_DEF[ra].time, ROAD_DEF[rb].time) + (this.signal[i] === 1 || this.signal[j] === 1 ? SIGNAL.waitMin : 0);
-          eCap[k] = Math.min(ROAD_DEF[ra].cap, ROAD_DEF[rb].cap) * (this.signal[i] === 1 || this.signal[j] === 1 ? SIGNAL.capMul : 1) * this._laneCapFactor(i, j);
+          const sigHere = this.signal[i] === 1 || (this.juncRep && this.juncRep[i] >= 0 && this.signal[this.juncRep[i]] === 1) || this.signal[j] === 1 || (this.juncRep && this.juncRep[j] >= 0 && this.signal[this.juncRep[j]] === 1);
+          eTime[k] = Math.min(ROAD_DEF[ra].time, ROAD_DEF[rb].time) + (sigHere ? SIGNAL.waitMin : 0);
+          eCap[k] = Math.min(ROAD_DEF[ra].cap, ROAD_DEF[rb].cap) * (sigHere ? SIGNAL.capMul : 1) * this._laneCapFactor(i, j);
           eType[k] = Math.min(ra, rb);
           k++;
           }
@@ -2413,8 +2553,9 @@ export class City {
           const j = i + GRID, rb = road[j];
           if (!rb || isTrackRoad(rb)) { /* 不连轨道 */ } else {
           eA[k] = i; eB[k] = j;
-          eTime[k] = Math.min(ROAD_DEF[ra].time, ROAD_DEF[rb].time) + (this.signal[i] === 1 || this.signal[j] === 1 ? SIGNAL.waitMin : 0);
-          eCap[k] = Math.min(ROAD_DEF[ra].cap, ROAD_DEF[rb].cap) * (this.signal[i] === 1 || this.signal[j] === 1 ? SIGNAL.capMul : 1) * this._laneCapFactor(i, j);
+          const sigHere = this.signal[i] === 1 || (this.juncRep && this.juncRep[i] >= 0 && this.signal[this.juncRep[i]] === 1) || this.signal[j] === 1 || (this.juncRep && this.juncRep[j] >= 0 && this.signal[this.juncRep[j]] === 1);
+          eTime[k] = Math.min(ROAD_DEF[ra].time, ROAD_DEF[rb].time) + (sigHere ? SIGNAL.waitMin : 0);
+          eCap[k] = Math.min(ROAD_DEF[ra].cap, ROAD_DEF[rb].cap) * (sigHere ? SIGNAL.capMul : 1) * this._laneCapFactor(i, j);
           eType[k] = Math.min(ra, rb);
           k++;
           }
@@ -3124,8 +3265,9 @@ export class City {
         const c = f / ROAD_DEF[this.road[i]].cap;
         if (c > con[i]) con[i] = c;
       }
-      // 红绿灯路口：通行能力被封顶（不会无限恶化），但也意味着有上限延迟
-      if (this.signal[i] === 1 && con[i] > SIGNAL.capC) con[i] = SIGNAL.capC;
+      // 红绿灯路口：通行能力被封顶（不会无限恶化），但也意味着有上限延迟（簇内任意一格按代表格判断）
+      const sRep = this.junctionRep && this.juncRep[i] >= 0 ? this.juncRep[i] : i;
+      if (this.signal[sRep] === 1 && con[i] > SIGNAL.capC) con[i] = SIGNAL.capC;
       if (con[i] > 1.6) con[i] = 1.6;
     }
     // 道路格的行程时间系数（1 = 畅通）

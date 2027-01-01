@@ -691,7 +691,8 @@ export class WorldView {
     const backGeo = new THREE.CircleGeometry(1, 18);
     const poleGeo = new THREE.CylinderGeometry(0.075, 0.075, 3.0, 6);
     const barGeo = new THREE.BoxGeometry(1, 1, 1);
-    const cap = 4800;
+    // 容量按「最大 256×256 世界里的路口簇数」留足：每簇 ≤4 组灯（16 灯面 / 16 灯箱条 / 4 灯杆 / 4 停用牌）
+    const cap = 9600;
     this._sigCap = cap;
     // 灯面：自发光（MeshBasicMaterial），每实例颜色改灯色
     this._sigLampMesh = new THREE.InstancedMesh(lampGeo, new THREE.MeshBasicMaterial({ color: 0xffffff }), cap);
@@ -703,15 +704,15 @@ export class WorldView {
     this._sigBackMesh.count = 0; this._sigBackMesh.frustumCulled = false; this._sigBackMesh.renderOrder = 5;
     this.scene.add(this._sigBackMesh);
     // 灯杆
-    this._sigPoleMesh = new THREE.InstancedMesh(poleGeo, new THREE.MeshLambertMaterial({ color: 0x3a434e }), 1200);
+    this._sigPoleMesh = new THREE.InstancedMesh(poleGeo, new THREE.MeshLambertMaterial({ color: 0x3a434e }), 2400);
     this._sigPoleMesh.count = 0; this._sigPoleMesh.frustumCulled = false; this._sigPoleMesh.castShadow = true;
     this.scene.add(this._sigPoleMesh);
-    // 灯箱横梁（把各圆灯连成一体）
-    this._sigBarMesh = new THREE.InstancedMesh(barGeo, new THREE.MeshLambertMaterial({ color: 0x2b333d }), 1600);
+    // 灯箱横梁（把各圆灯连成一体）：每簇每方向 4 条（悬臂 / 外壳 / 前面板 / 遮阳檐）
+    this._sigBarMesh = new THREE.InstancedMesh(barGeo, new THREE.MeshLambertMaterial({ color: 0x2b333d }), 6400);
     this._sigBarMesh.count = 0; this._sigBarMesh.frustumCulled = false;
     this.scene.add(this._sigBarMesh);
     // 关闭态标牌（亮黄小牌，挂在灯箱下：提示此路口信号灯已关闭）
-    this._sigOffMesh = new THREE.InstancedMesh(barGeo, new THREE.MeshBasicMaterial({ color: 0xf2c037 }), 1600);
+    this._sigOffMesh = new THREE.InstancedMesh(barGeo, new THREE.MeshBasicMaterial({ color: 0xf2c037 }), 2400);
     this._sigOffMesh.count = 0; this._sigOffMesh.frustumCulled = false; this._sigOffMesh.renderOrder = 2;
     this.scene.add(this._sigOffMesh);
     this._sigDummy = new THREE.Object3D();
@@ -1383,7 +1384,7 @@ export class WorldView {
       const kind = trackKindOf(t);
       const def = ROAD_DEF[t];
       const x = i % GRID, y = (i / GRID) | 0;
-      const m = c.roadMask[i] || 0;
+      const m = c.trackMask ? (c.trackMask[i] || 0) : (c.roadMask[i] || 0);
       const px = wx(x), pz = wz(y);
       const elev = c.roadElev ? (c.roadElev[i] | 0) : 0;
       const gy = this.groundY(i) + elev * ELEV_H;
@@ -2206,7 +2207,8 @@ export class WorldView {
       this.hoverMesh.scale.set(1, 1, 1);
       this.hoverMesh.material.opacity = 0.42;
       this.hoverMesh.position.set(wx(x), this.groundY(cell) + 0.10, wz(y));
-      if (c.isJunction && c.isJunction(cell)) this.hoverMesh.material.color.setHex(c.signal[cell] === 1 ? 0x2ecc71 : 0x2f7de1);
+      const rep = c.junctionRepOf ? c.junctionRepOf(cell) : -1;
+      if (rep >= 0) this.hoverMesh.material.color.setHex(c.signal[rep] === 1 ? 0x2ecc71 : 0x2f7de1);
       else this.hoverMesh.material.color.setHex(0xd23b3b);
       if (this.facGhost) this.facGhost.visible = false;
     } else {
@@ -2593,7 +2595,7 @@ export class WorldView {
       const gyS = this.groundY(i);
       const elev = c.roadElev ? (c.roadElev[i] | 0) : 0;
       const baseY = gyS + elev * ELEV_H;
-      const mask = c.roadMask[i] || 15;
+      const mask = (c.juncMask && c.juncMask[i]) || c.roadMask[i] || 15;
       // 路缘位置：由路口内最宽道路宽度决定（灯杆不侵入行车道）
       const def = ROAD_DEF[c.road[i]] || ROAD_DEF[1];
       const curb = Math.min(0.5, Math.max(0.32, (def.width / CELL) * 0.5 + 0.06));

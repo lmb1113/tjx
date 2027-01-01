@@ -27,9 +27,13 @@ function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
 /**
  * 路口配时：返回 { mask, g:[N,E,S,W] 各自绿灯时长, y, r, T, order:[有路的方向] }
  * 只对 mask 中确有道路接入的方向分配绿灯（路口至少要 3 个方向才有红绿灯）。
+ *   路口簇（斜路/曲线交叉形成的多个相邻路口格）共用一套配时：mask 取簇的并集，相位差按代表格算。
  */
 export function signalPlan(city, cell) {
-  const mask = (city.roadMask ? city.roadMask[cell] : 0) | 0;
+  // 把簇内任意一格都归一到代表格（簇路臂并集 / 相位差 / 入口拥堵都以代表格为准）
+  const rep = city.junctionRepOf ? city.junctionRepOf(cell) : -1;
+  const c0 = rep >= 0 ? rep : cell;
+  const mask = (city.juncMask && city.juncMask[c0] ? city.juncMask[c0] : 0) | (rep >= 0 ? 0 : (city.roadMask ? city.roadMask[c0] : 0)) | 0;
   const con = city.congestion || null;
   const y = SIGNAL_TIMING.yellow, r = SIGNAL_TIMING.allRed;
   const g = [0, 0, 0, 0];
@@ -39,7 +43,7 @@ export function signalPlan(city, cell) {
     if (!(mask & SIG_BIT[d])) continue;
     // 该方向入口前一格的拥堵（越堵绿灯越长）
     const [dx, dy] = SIG_STEP[d];
-    const x = cell % GRID, yy = (cell / GRID) | 0;
+    const x = c0 % GRID, yy = (c0 / GRID) | 0;
     const nx = x + dx, ny = yy + dy;
     let c = 0;
     if (nx >= 0 && ny >= 0 && nx < GRID && ny < GRID && con) c = Math.min(1.6, con[ny * GRID + nx] || 0);
@@ -65,7 +69,9 @@ export function signalOffsetFrac(cell) {
 export function signalCycleAt(city, cell, t) {
   const pl = signalPlan(city, cell);
   const { g, y, r, T, order, mask } = pl;
-  const p0 = ((t + signalOffsetFrac(cell) * T) % T + T) % T;
+  const rep = city.junctionRepOf ? city.junctionRepOf(cell) : -1;
+  const c0 = rep >= 0 ? rep : cell;
+  const p0 = ((t + signalOffsetFrac(c0) * T) % T + T) % T;
   const states = { N: 'off', E: 'off', S: 'off', W: 'off' };
   for (const k of order) states[SIG_DIRS[k]] = 'red';
   let acc = 0, active = null, activeState = 'allred', phase = 0, remain = 0;
@@ -88,13 +94,18 @@ export function signalCycleAt(city, cell, t) {
 
 /** 某路口某方向在时刻 t 的灯色：'green' | 'yellow' | 'red' | 'off'（无灯 / 已关闭 / 该方向无路） */
 export function signalStateAt(city, cell, t, dir) {
+  // 信号状态记在路口簇的代表格上：簇内任意一格（含代表格）都按代表格的开关态判断
+  const rep = city.junctionRepOf ? city.junctionRepOf(cell) : -1;
+  const c0 = rep >= 0 ? rep : cell;
   // signal: 1 = 开启；0/2 = 无信号 / 玩家关闭 → 不限制车辆
-  if (!city.signal || city.signal[cell] !== 1) return 'off';
-  return signalCycleAt(city, cell, t).states[dir] || 'off';
+  if (!city.signal || city.signal[c0] !== 1) return 'off';
+  return signalCycleAt(city, c0, t).states[dir] || 'off';
 }
-/** 该路口红绿灯是否开启（1 = 开；2 = 手动关闭；0 = 非路口） */
+/** 该路口红绿灯是否开启（1 = 开；2 = 手动关闭；0 = 非路口）；簇内任意一格按代表格判断 */
 export function signalEnabled(city, cell) {
-  return !!(city.signal && city.signal[cell] === 1);
+  const rep = city.junctionRepOf ? city.junctionRepOf(cell) : -1;
+  const c0 = rep >= 0 ? rep : cell;
+  return !!(city.signal && city.signal[c0] === 1);
 }
 
 /**

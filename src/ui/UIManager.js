@@ -1118,12 +1118,13 @@ export class UIManager {
       rows.push(['单格容量', def.cap + ' 次/天']);
       rows.push(['行程时间系数', c.travelTime[cell].toFixed(2) + 'x']);
       if (onElev) rows.push(['结构', `高架 ${elevLv} 级 · 桥面 +${elevLv * 3} 单位（最高 ${3 * 3}）· 桥墩 + 引桥坡道`]);
-      const junc = c.isJunction ? c.isJunction(cell) : false;
-      const sv = c.signal ? (c.signal[cell] | 0) : 0;
+      const juncRep = c.junctionRepOf ? c.junctionRepOf(cell) : -1;
+      const junc = juncRep >= 0;
+      const sv = c.signal ? (c.signal[juncRep >= 0 ? juncRep : cell] | 0) : 0;
       if (junc && sv === 1) {
         // 四向独立相位：显示当前放行方向 / 倒计时 / 各方向灯色（红/黄/绿）
         const tt = this.app.world ? (this.app.world._simT || 0) : 0;
-        const cy = signalCycleAt(c, cell, tt);
+        const cy = signalCycleAt(c, juncRep, tt);
         const DIRN = { N: '北', E: '东', S: '南', W: '西' };
         const CN = { red: '红灯', yellow: '黄灯', green: '绿灯', off: '无路' };
         const stTxt = SIG_DIRS.map((d) => `${DIRN[d]}${CN[cy.states[d]]}`).join(' · ');
@@ -1183,10 +1184,11 @@ export class UIManager {
       rows.push(['分区细格', `${ZGRID}×${ZGRID} 格（每格 ${ZCELL} 世界单位，每模拟格 2×2）`]);
       desc = '空地。分区需贴着支路/干道两侧（纵深最多 ' + ZONE_DEPTH + ' 个分区格）；建筑只能从临街第一排分区格生长。';
     }
-    // 路口红绿灯开关按钮（查看模式下点选路口后出现）
+    // 路口红绿灯开关按钮（查看模式下点选路口后出现；点在路口簇的任意一格都会作用到同一个路口）
     let sigAction = '';
-    if (ft === 0 && c.road[cell] !== 0 && c.isJunction && c.isJunction(cell)) {
-      const sv = c.signal ? (c.signal[cell] | 0) : 0;
+    if (ft === 0 && c.road[cell] !== 0 && c.junctionRepOf && c.junctionRepOf(cell) >= 0) {
+      const sigRep = c.junctionRepOf(cell);
+      const sv = c.signal ? (c.signal[sigRep] | 0) : 0;
       const on = sv === 1;
       sigAction = `<div class="fac-act"><button class="btn-mini sig${on ? ' on' : ' off'}" id="btnSigToggle" data-sig-toggle="${cell}" title="切换该路口的红绿灯开关（路口默认开启）">${on ? '关闭红绿灯' : '开启红绿灯'}</button><span class="fac-hint">${on ? '当前：开启（红灯停/绿灯行）' : '当前：已关闭（自由通行）'}</span></div>`;
     }

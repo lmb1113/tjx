@@ -326,6 +326,7 @@ export function clampPolyline(pts) {
 export function roadCellKind(city, cell) {
   if (!(cell >= 0 && cell < GRID * GRID)) return null;
   if (!city.road[cell]) return null;
+  if (isTrackRoad(city.road[cell])) return null; // 轨道格不是普通道路节点（不参与修路吸附）
   const m = city.roadMask ? city.roadMask[cell] : 0;
   const bits = (m & 1 ? 1 : 0) + (m & 2 ? 1 : 0) + (m & 4 ? 1 : 0) + (m & 8 ? 1 : 0);
   if (bits <= 1) return 'endpoint';
@@ -361,6 +362,7 @@ export function snapToRoadNet(city, fx, fy, radius = 2.2, opts = {}) {
       const i = y * GRID + x;
       if (!city.road[i] || !owned(i)) continue;
       const kind = roadCellKind(city, i);
+      if (!kind) continue; // 轨道格不参与普通道路的吸附
       const d = Math.hypot(x - fx, y - fy);
       if (d > R) continue;
       if (kind === 'straight') {
