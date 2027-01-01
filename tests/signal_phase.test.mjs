@@ -150,3 +150,77 @@ test('红绿灯仍保留原有交通模型效果：路口拥堵封顶 + 存档/�
   const cy = signalCycleAt(d, cell, 1.0);
   assert.ok(SIG_DIRS.some((k) => cy.states[k] === 'green' || cy.states[k] === 'red'));
 });
+
+// ---------------------------------------------------------------------------
+// 回归：红绿灯的切换会跳
+//   ① 旧配时把「绿灯时长」直接按当日拥堵算 → 每天拥堵变一点，周期 T 就跟着变；
+//      而相位位置是 (t + offset·T) % T，T 一变相位就整体跳一大截（绿灯突然切方向、跳过黄灯）。
+//      修法：周期只由「有路方向数」决定（恒定），拥堵只用于在方向之间重新分配总绿灯预算。
+//   ② 切换红绿灯时调用 world.rebuildAll() → 车辆系统作废重建，所有车瞬移到新路径上（实测 30+ 辆、最远 240+ 单位）。
+//      修法：只刷新信号灯 + 承认新网络签名（ackNetwork），不重建车辆。
+// ---------------------------------------------------------------------------
+test('信号相位连续：周期 T 不随拥堵变化（按方向数固定），相位位置随时间连续推进、不跳', () => {
+  const c = town(140, 0);
+  const cell = c.ownedMapList.find((i) => c.road[i] && c.junctionRepOf(i) >= 0);
+  assert.ok(cell >= 0, '应有路口');
+  const pl0 = signalPlan(c, cell);
+  const n = pl0.order.length;
+  const expectT = n * (SIGNAL_TIMING.greenBase + SIGNAL_TIMING.yellow + SIGNAL_TIMING.allRed);
+  // 连续多天：拥堵在变，但周期恒定、绿灯总和恒定（= n × greenBase）
+  for (let d = 0; d < 8; d++) {
+    c.tickDay(1);
+    const pl = signalPlan(c, cell);
+    assert.ok(Math.abs(pl.T - expectT) < 1e-9, `第 ${d} 天周期应恒为 ${expectT}（实际 ${pl.T.toFixed(3)}）`);
+    let sum = 0;
+    for (const k of pl.order) { sum += pl.g[k]; assert.ok(pl.g[k] >= SIGNAL_TIMING.greenMin - 1e-9 && pl.g[k] <= SIGNAL_TIMING.greenMax + 1e-9, '绿灯应在上下限内'); }
+    assert.ok(Math.abs(sum - n * SIGNAL_TIMING.greenBase) < 1e-6, '绿灯总和应守恒（预算 = 方向数 × 基准绿灯）');
+  }
+  // 相位位置：t 连续推进 → cyclePos 连续（不出现大幅回跳）；状态变化只能是 绿→黄→全红→下一向绿 的顺序
+  const T = expectT;
+  let prevPos = null, prevPhase = null, badStep = 0, badOrder = 0, changes = 0;
+  for (let k = 0; k < 4000; k++) {
+    const t = 1000 + k * 0.01; // 用较大的时刻（旧实现里 T 微变会被 t/T 放大成整段跳变）
+    const cy = signalCycleAt(c, cell, t);
+    if (Math.abs(cy.cycleLen - T) > 1e-9) badStep++;
+    if (prevPos !== null) {
+      let d = cy.cyclePos - prevPos;
+      if (d < -T / 2) d += T; // 跨周期回绕
+      if (Math.abs(d - 0.01) > 1e-3) badStep++;
+    }
+    if (prevPhase !== null && cy.phase !== prevPhase) {
+      changes++;
+      const step = (cy.phase - prevPhase + n * 3) % (n * 3);
+      if (step !== 1) badOrder++; // 相位序号必须每次只前进 1（绿→黄→全红→下一向绿）
+    }
+    prevPos = cy.cyclePos; prevPhase = cy.phase;
+  }
+  assert.equal(badStep, 0, `相位位置应连续推进（异常 ${badStep} 步）`);
+  assert.equal(badOrder, 0, `相位切换必须按顺序逐个前进，不能跳相位（异常 ${badOrder} 次）`);
+  assert.ok(changes >= n * 3, '一个周期内应完整走完每个方向的绿/黄/全红');
+});
+
+test('信号配时：拥堵只在方向之间重新分配绿灯（拥堵方向绿灯更长，总预算不变）', () => {
+  const c = town(140, 1);
+  const cell = c.ownedMapList.find((i) => c.signal[i]);
+  const pl = signalPlan(c, cell);
+  assert.ok(pl.order.length >= 3);
+  const n = pl.order.length;
+  const con = c.congestion;
+  const saved = con.slice();
+  // 把某一方向入口的拥堵调高
+  const d = SIG_DIRS[pl.order[0]];
+  const [dx, dy] = ({ N: [0, -1], E: [1, 0], S: [0, 1], W: [-1, 0] }[d]);
+  const j = ((cell / GRID) | 0) + dy, i2 = cell % GRID + dx;
+  const inCell = j * GRID + i2;
+  for (const v of [1.6, 0.9, 0.3]) {
+    con.fill(0);
+    con[inCell] = v;
+    const p2 = signalPlan(c, cell);
+    let sum = 0;
+    for (const k of p2.order) sum += p2.g[k];
+    assert.ok(Math.abs(sum - n * SIGNAL_TIMING.greenBase) < 1e-6, '总绿灯预算不变（周期恒定）');
+    if (v === 1.6) assert.ok(p2.g[pl.order[0]] > p2.g[pl.order[1]], '拥堵方向应分到更多绿灯');
+  }
+  con.set(saved);
+  assert.ok(true);
+});

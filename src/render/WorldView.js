@@ -783,6 +783,21 @@ export class WorldView {
     this._sigDummy = new THREE.Object3D();
   }
 
+  /**
+   * 只刷新红绿灯（切换某路口开关时用，避免全量 rebuildAll 把车辆重置/瞬移）：
+   *   - 灯盘/灯杆/停用牌按当前 signal 状态重建（只动信号灯 InstancedMesh）
+   *   - 同步刷新道路签名，避免下一帧又因 roadSig 变化触发 _rebuildRoads（那会重置路面实例、也会让车辆重建）
+   * 注意：不调用 _vehSys.invalidate()，车辆保持原位；车道图/路网图已由 City._rebuildGraph 更新。
+   */
+  refreshSignals() {
+    if (!this.city) return;
+    this._rebuildSignals();
+    const sig = this._signatures();
+    this._lastRoadSig = sig.roadSig;
+    // 车辆系统：只承认新签名（不重建），车保持原位；车道图/边权已由 _rebuildGraph 按新开关重算
+    if (this._vehSys && this._vehSys.built) this._vehSys.ackNetwork();
+  }
+
   /** 清掉全部红绿灯对象（重建前调用；保留 InstancedMesh 只重置计数） */
   _clearSignals() {
     this._signalObjs = [];

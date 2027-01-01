@@ -1525,13 +1525,26 @@ export class TrafficSystem {
   /** 取某格附近（含自身）的所有车辆（调试/测试用：统计某路段车流） */
   vehiclesNear(cell) { return this._buckets.get(cell) || []; }
 
+  /** 当前网络签名串（供 _netChanged / ackNetwork 共用） */
+  _netSigStr() {
+    const c = this.city;
+    return (c._roadMetaSigVal || 0) + '|' + (c.facilities.length * 131 + c.lines.length * 17 + c.tracks.length * 7 + (c.routes ? c.routes.length * 29 : 0)) + '|' + (c.lines.length ? c.lines[c.lines.length - 1].cells.length : 0) + '|' + (c.tracks.length ? c.tracks[c.tracks.length - 1].cells.length : 0) + '|' + (c.routes && c.routes.length ? c.routes[c.routes.length - 1].cells.length : 0);
+  }
+
   /** 快速判断路网/设施/线路是否变了（用模拟层缓存的签名，避免每帧全量扫描） */
   _netChanged() {
-    const c = this.city;
-    const s = (c._roadMetaSigVal || 0) + '|' + (c.facilities.length * 131 + c.lines.length * 17 + c.tracks.length * 7 + (c.routes ? c.routes.length * 29 : 0)) + '|' + (c.lines.length ? c.lines[c.lines.length - 1].cells.length : 0) + '|' + (c.tracks.length ? c.tracks[c.tracks.length - 1].cells.length : 0) + '|' + (c.routes && c.routes.length ? c.routes[c.routes.length - 1].cells.length : 0);
+    const s = this._netSigStr();
     if (s !== this._netSig) { this._netSig = s; return true; }
     return false;
   }
+
+  /**
+   * 承认当前网络签名（只用于「路网拓扑/车道不变、仅信号开关变化」的场合）：
+   *   切换红绿灯时 _roadMetaSigVal 会变（里面混了 signal 位），但道路没变、车辆路径没变，
+   *   不该重建车辆系统（重建会让所有车瞬移到新路径上，看起来在跳）。
+   *   调用后 _netChanged() 返回 false，现有车辆保持原位继续行驶，只是开关状态已按新图生效。
+   */
+  ackNetwork() { this._netSig = this._netSigStr(); }
 
   /** 推进一帧 */
   step(dt, t) {

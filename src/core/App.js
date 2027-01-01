@@ -1360,10 +1360,11 @@ export class App {
     const r = c.toggleSignal(x, y);
     if (r.ok) {
       this._changed = true;
-      // 路网/车道图/信号相位都依赖开关状态：重算图 + 覆盖，再重建渲染（灯盘/灯杆）
+      // 路网边权/边容量依赖开关状态 → 重算路网图；渲染只刷新红绿灯（不触发车辆重建，避免切换瞬间车流瞬移）
       c.dirty.graph = true;
       c._rebuildGraph();
-      this.world.rebuildAll();
+      if (this.world.refreshSignals) this.world.refreshSignals();
+      else this.world.rebuildAll();
       this.ui.refreshAll();
       if (r.action === 'off') this.ui.toast('红绿灯 · 已关闭', `路口 (${x}, ${y})：信号灯熄灭，车辆自由通行（不再封顶拥堵、不增加等待）；再次点击可重新开启`, 'info', 2400);
       else this.ui.toast('红绿灯 · 已开启', `路口 (${x}, ${y})：四向独立红/黄/绿相位，车辆按灯色在停车线前停/行`, 'ok', 2200);

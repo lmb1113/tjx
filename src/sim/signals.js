@@ -33,6 +33,12 @@ function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
  * 路口配时：返回 { mask, g:[N,E,S,W] 各自绿灯时长, y, r, T, order:[有路的方向] }
  * 只对 mask 中确有道路接入的方向分配绿灯（路口至少要 3 个方向才有红绿灯）。
  *   路口簇（斜路/曲线交叉形成的多个相邻路口格）共用一套配时：mask 取簇的并集，相位差按代表格算。
+ *
+ * 关键：**周期 T 只由「有路的方向数」决定（固定不变）**，拥堵只用来在各方向之间**重新分配总绿灯时长**
+ *   （绿预算 = n × greenBase，按进口拥堵加权分给各方向，每向夹在 [greenMin, greenMax]）。
+ *   以前绿灯时长直接按拥堵算 → 每天拥堵一变 T 就变，而相位位置是 (t + offset·T) % T，
+ *   T 一变相位就整体跳一大截（亮着绿灯突然切到别的方向、跳过黄灯），看起来就是「红绿灯切换会跳」。
+ *   现在 T 恒定 → 相位位置随时间连续推进，只在绿灯段之间缓慢重新分配时长。
  */
 export function signalPlan(city, cell) {
   // 把簇内任意一格都归一到代表格（簇路臂并集 / 相位差 / 入口拥堵都以代表格为准）
@@ -43,20 +49,43 @@ export function signalPlan(city, cell) {
   const y = SIGNAL_TIMING.yellow, r = SIGNAL_TIMING.allRed;
   const g = [0, 0, 0, 0];
   const order = [];
+  const raw = [];
   for (let k = 0; k < 4; k++) {
     const d = SIG_DIRS[k];
     if (!(mask & SIG_BIT[d])) continue;
-    // 该方向入口前一格的拥堵（越堵绿灯越长）
+    // 该方向入口前一格的拥堵（越堵分到的绿灯越长）
     const [dx, dy] = SIG_STEP[d];
     const x = c0 % GRID, yy = (c0 / GRID) | 0;
     const nx = x + dx, ny = yy + dy;
     let c = 0;
     if (nx >= 0 && ny >= 0 && nx < GRID && ny < GRID && con) c = Math.min(1.6, con[ny * GRID + nx] || 0);
-    g[k] = clamp(SIGNAL_TIMING.greenBase * (0.78 + 0.55 * c), SIGNAL_TIMING.greenMin, SIGNAL_TIMING.greenMax);
+    raw.push(0.78 + 0.55 * c);
     order.push(k);
   }
-  let T = 0;
-  for (const k of order) T += g[k] + y + r;
+  const n = order.length;
+  if (n > 0) {
+    // 固定绿预算：n × greenBase（与拥堵无关 → 周期 T 恒定）；按各方向进口拥堵权重分配，
+    // 触到 [greenMin, greenMax] 的方向固定下来，剩余预算继续按权重分给未触界的方向
+    const budget = n * SIGNAL_TIMING.greenBase;
+    const gv = new Array(n).fill(0);
+    const free = new Array(n).fill(true);
+    let left = budget;
+    let remRaw = 0;
+    for (const w of raw) remRaw += w;
+    for (let it = 0; it < n; it++) {
+      let changed = false;
+      for (let q = 0; q < n; q++) {
+        if (!free[q]) continue;
+        const v = remRaw > 0 ? (left * raw[q]) / remRaw : left / n;
+        if (v < SIGNAL_TIMING.greenMin) { gv[q] = SIGNAL_TIMING.greenMin; free[q] = false; left -= gv[q]; remRaw -= raw[q]; changed = true; }
+        else if (v > SIGNAL_TIMING.greenMax) { gv[q] = SIGNAL_TIMING.greenMax; free[q] = false; left -= gv[q]; remRaw -= raw[q]; changed = true; }
+        else gv[q] = v;
+      }
+      if (!changed) break;
+    }
+    for (let q = 0; q < n; q++) g[order[q]] = gv[q];
+  }
+  const T = n * (SIGNAL_TIMING.greenBase + y + r);
   return { mask, g, y, r, T: T || 1, order };
 }
 

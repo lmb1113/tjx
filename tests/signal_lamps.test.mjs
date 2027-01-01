@@ -7,6 +7,7 @@ import { City } from '../src/sim/City.js';
 import { GRID, R_ARTERIAL } from '../src/sim/constants.js';
 import { SIGNAL_LAMPS_PER_GROUP, signalCycleAt } from '../src/sim/signals.js';
 import { WorldView } from '../src/render/WorldView.js';
+import { TrafficSystem } from '../src/sim/traffic.js';
 
 const I = (x, y) => y * GRID + x;
 
@@ -100,4 +101,71 @@ test('红绿灯关闭：灯面全部熄灭且挂停用牌，不点灯', () => {
   }
   assert.equal(lit, 0, '关闭态不应有亮灯面');
   assert.ok(w._sigOffMesh.count > 0, '关闭态应挂黄色停用牌');
+});
+
+// ---------------------------------------------------------------------------
+// 回归：切换红绿灯不能「跳」（灯组重建是正确的，但车流不该被重建/瞬移）
+//   旧实现：_toggleSignal 里调用 world.rebuildAll() → _vehSys.invalidate() → 下一帧 rebuild()
+//   所有车辆按新路径重新投放 → 车瞬间跳到别的位置（实测 30+ 辆、最远 240+ 单位）。
+// ---------------------------------------------------------------------------
+test('切换红绿灯不重建车流：旧车辆对象与位置都保持不变，只更新灯组/停用牌与边权', () => {
+  const c = crossCity();
+  for (let d = 0; d < 6; d++) c.tickDay(1);
+  const ts = new TrafficSystem(c);
+  ts.rebuild();
+  assert.ok(ts.list.length > 0, '应有车辆');
+  // 构造最小可用的渲染层：只需 refreshSignals 依赖的字段（信号灯 + 签名）
+  const w = Object.create(WorldView.prototype);
+  w.scene = new THREE.Scene();
+  w.city = c;
+  w.viewMode = 'none';
+  w._time = 0;
+  w._simT = 0;
+  w._signatures = WorldView.prototype._signatures;
+  w._vehSys = ts;
+  w._lastRoadSig = '';
+  w._initSignalLamps();
+  w._rebuildSignals();
+  w._rebuildRoads = () => {}; w._rebuildTracks = () => {}; w._rebuildTunnels = () => {};
+  w._rebuildBuildings = () => {}; w._rebuildFacilities = () => {}; w._syncFacRings = () => {};
+  w._rebuildBlocks = () => {}; w._rebuildTerrain = () => {}; w._rebuildOwnedBorder = () => {};
+  w._initUnowned = () => {}; w._rebuildConnections = () => {}; w._rebuildOverlay = () => {};
+  w._rebuildRoutes = () => {}; w._applyRoadTint = () => {}; w._recolorBlocks = () => {};
+  w._applyViewTint = () => {};
+  w.rebuildAll = () => { throw new Error('切换红绿灯不应触发全量 rebuildAll（会重置车辆）'); };
+  const rep = c.juncClusters && c.juncClusters[0] ? c.juncClusters[0].rep : I(24, 24);
+  const ids = ts.list.map((v) => v.id);
+  const refs = ts.list.slice();
+  const pos = ts.list.map((v) => ({ x: v.x, z: v.z }));
+  const dirty0 = ts.dirty;
+  // 走与 App._toggleSignal 相同的路径：toggle → 重算图 → refreshSignals
+  const r = c.toggleSignal(rep % GRID, (rep / GRID) | 0);
+  assert.equal(r.ok, true);
+  c.dirty.graph = true;
+  c._rebuildGraph();
+  w.refreshSignals();
+  assert.equal(ts.dirty, dirty0, '车流系统不应被标记重建');
+  assert.equal(ts.list.length, ids.length, '车辆数量不变');
+  for (let k = 0; k < refs.length; k++) {
+    assert.equal(ts.list[k], refs[k], '同一批车辆对象（不重建）');
+    assert.ok(Math.abs(ts.list[k].x - pos[k].x) < 1e-6 && Math.abs(ts.list[k].z - pos[k].z) < 1e-6, '车辆位置不变（不瞬移）');
+  }
+  // 再走一帧：_netChanged 应认账，不触发 rebuild
+  let rebuilt = false;
+  const oldRebuild = ts.rebuild.bind(ts);
+  ts.rebuild = (...a) => { rebuilt = true; return oldRebuild(...a); };
+  ts.step(1 / 60, 0.016);
+  assert.equal(rebuilt, false, '切换后车辆步进不应触发重建');
+  // 信号灯已按关闭态更新：停用牌出现、灯面全暗
+  assert.ok(w._sigOffMesh.count > 0, '关闭后应挂停用牌');
+  const cols = w._sigLampMesh.instanceColor.array;
+  let lit = 0;
+  for (let k = 0; k < w._sigLampMesh.count; k++) if (cols[k * 3] > 0.3 || cols[k * 3 + 1] > 0.3 || cols[k * 3 + 2] > 0.3) lit++;
+  assert.equal(lit, 0, '关闭后灯面不应亮');
+  // 再次打开 → 停用牌消失
+  const r2 = c.toggleSignal(rep % GRID, (rep / GRID) | 0);
+  assert.equal(r2.ok, true);
+  c.dirty.graph = true; c._rebuildGraph();
+  w.refreshSignals();
+  assert.equal(w._sigOffMesh.count, 0, '重新开启后停用牌应消失');
 });
