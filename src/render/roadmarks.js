@@ -6,6 +6,7 @@
 //   模拟格 (x, y) 的格心世界坐标 = ((x - GRID/2 + 0.5) * CELL, (y - GRID/2 + 0.5) * CELL)
 //   世界 x 向东、z 向南（y 轴向上）
 import { GRID, CELL, ROAD_DEF, roadRank, isTrackRoad, ELEV } from '../sim/constants.js';
+import { strokeRuns } from './strokegrid.js';
 
 /** 道路格分类 */
 export const KIND = { NONE: 0, END: 1, STRAIGHT: 2, NODE: 3 };
@@ -322,4 +323,247 @@ export function buildRoadMarks(city, net) {
 
 export function marksOfCell(marks, i, role) {
   return marks.filter((m) => m.i === i && (!role || m.role === role));
+}
+
+// ============================================================================
+// 笔画（拖拽 / 曲线修路）的道路标线。
+//   新画的路登记为 roadStroke（渲染用连续带状网格，见 strokegrid.js），因此不在 analyzeRoadNet 的
+//   整格路网里——这里单独按「笔画实际走线」生成中心黄线 / 车道白虚线 / 边线，以及接入路口一侧的
+//   斑马线 / 停止线 / 导向箭头。所有标线都按笔画的法线横向偏移、沿走线逐段贴合 → 弯道、斜线、坡道上
+//   标线跟着路带走，不会歪、不会断。
+// ============================================================================
+
+/**
+ * 沿笔画连续段生成标线图元：
+ *   strokegrid：strokeRuns() 结果数组（可选，缺省时内部按笔画现算；WorldView 会把 _rebuildStrokes 的缓存传进来）
+ *   输出与 buildRoadMarks 相同格式的图元：
+ *     rect（整格路网用）/ quad（笔画走线四边形，pts 四个世界坐标）/ tri（导向箭头）
+ *   规则与整格路一致：
+ *     - 2 车道双向：单黄中心实线；4+ 车道：双黄；单行不画黄线
+ *     - 2+ 车道：白色车道虚线（相位按弧长，跨格连续） + 两侧边线（距路缘 0.30）
+ *     - 步行街不画；高速/快速路/轨道不画人行设施
+ *     - 接入路口的一端（紧邻 NODE 且 junction）：留出 CLIP 距离，依次画斑马线 → 停止线 → 导向箭头
+ */
+export function buildStrokeMarks(city, net, strokegrid) {
+  const marks = [];
+  if (!city.roadStrokes || !city.roadStrokes.length) return marks;
+  const WHITE = MARK_COLORS.white, YELLOW = MARK_COLORS.yellow;
+  const mask = city.roadMask || [];
+  const road = city.road;
+  const LIFT = ROAD_LIFT + MARK_DY;
+
+  for (let si = 0; si < city.roadStrokes.length; si++) {
+    const st = city.roadStrokes[si];
+    const sg = (strokegrid && strokegrid[si]) || strokeRuns(city, st);
+    if (!sg) continue;
+    const def = sg.def;
+    if (!def || def.pedestrian) continue;
+    const w = sg.w;
+    const n = effLanes(city, 0, def); // 笔画默认取道路类型车道数（笔画格不支持逐格覆盖）
+    if (n < 2) continue;
+    // 单行道：整条笔画按所在格的方向统一判断（笔画一致单行；不一致时取首格）
+    let oneWay = false;
+    if (city.roadDir) {
+      for (const run of sg.runs) { for (const p of run) { if (city.roadDir[p.ci]) { oneWay = true; break; } } if (oneWay) break; }
+    }
+    const laneW = w / n;
+    const offs = [];
+    for (let kk = 1; kk < n; kk++) {
+      if (!oneWay && n % 2 === 0 && kk === n / 2) continue; // 中心已画黄线
+      offs.push(-w / 2 + kk * laneW);
+    }
+    const eo = w / 2 - 0.30;
+    const per = MARK.DASH + MARK.GAP;
+
+    for (const run of sg.runs) {
+      const m = run.length;
+      if (m < 2) continue;
+      // 累计弧长（供虚线相位与路口收口）
+      const acc = [0];
+      for (let k = 1; k < m; k++) acc.push(acc[k - 1] + Math.hypot(run[k].x - run[k - 1].x, run[k].z - run[k - 1].z));
+      const total = acc[m - 1];
+      if (total < 0.2) continue;
+
+      // ---- 与其它道路的接驳 / 交叉点（按所在模拟格判定） ----
+      //   · 笔画走线穿过「其它道路」的格（整格路，或同格里被另一条笔画登记）→ 该格是交叉口：
+      //     线路标线在格内收住，并在交叉口两侧画斑马线 / 停止线 / 导向箭头
+      //   · 笔画端点格紧邻整格路口（≥3 臂）→ 端点处同样补人行设施（接在路口边界）
+      const cellKind = (pt) => {
+        const gx = Math.max(0, Math.min(GRID - 1, Math.round(pt.gx)));
+        const gy = Math.max(0, Math.min(GRID - 1, Math.round(pt.gy)));
+        return gy * GRID + gx;
+      };
+      const isStrokeCell = (i2) => !!(city.roadStroke && city.roadStroke[i2]);
+      // 交点格：不是笔画格（整格路），或同格被另一条笔画登记
+      // 同一格只会登记到一条笔画（setRoad 改型/重复铺路会把该格从旧笔画摘掉），所以交叉格只可能是整格路
+      const isXingCell = (i2) => !!road[i2] && !isStrokeCell(i2);
+      const atEndpointJunction = (pt) => {
+        const i0 = cellKind(pt);
+        const m0 = mask[i0] || 0;
+        for (let d = 0; d < 4; d++) {
+          if (!(m0 & DIR[d].bit)) continue;
+          const nx = (i0 % GRID) + DIR[d].dx, ny = ((i0 / GRID) | 0) + DIR[d].dy;
+          if (nx < 0 || ny < 0 || nx >= GRID || ny >= GRID) continue;
+          const ni = ny * GRID + nx;
+          if (net && net.kind[ni] === KIND.NODE && net.junction[ni] === 1) return true;
+        }
+        return false;
+      };
+      const startAtJunction = atEndpointJunction(run[0]);
+      const endAtJunction = atEndpointJunction(run[m - 1]);
+      // 交叉口区间：连续 isXing 的采样点所在弧长范围 [x0, x1]（每处交叉一个；通常仅 1 格）
+      const xings = [];
+      {
+        let sCur = 0;
+        for (let k = 0; k < m; k++) {
+          if (k > 0) sCur = acc[k];
+          const isX = isXingCell(cellKind(run[k]));
+          if (!isX) continue;
+          const cellC = cellKind(run[k]);
+          // 该格覆盖的弧长区间 = 中点到两侧格边界
+          const sm = acc[k];
+          const halfC = 0.5 * CELL;
+          const a0 = Math.max(0, sm - halfC), a1 = Math.min(total, sm + halfC);
+          const last = xings[xings.length - 1];
+          if (last && last.cell === cellC) continue;
+          if (last && a0 <= last.s1 + 1e-3) { last.s1 = Math.max(last.s1, a1); last.cell = cellC; }
+          else xings.push({ s0: a0, s1: a1, cell: cellC });
+        }
+      }
+      const s0 = 0, s1 = total;
+      if (s1 - s0 < 0.3) continue;
+
+      // 在累计弧长 s 处插值取点（世界坐标 / 法线 / 高程 / 所在格）
+      const atS = (s) => {
+        let lo = 0, hi = m - 1;
+        while (hi - lo > 1) { const mid = (lo + hi) >> 1; if (acc[mid] <= s) lo = mid; else hi = mid; }
+        const a = run[lo], b = run[hi];
+        const seg = acc[hi] - acc[lo];
+        const t = seg > 1e-6 ? (s - acc[lo]) / seg : 0;
+        return {
+          x: a.x + (b.x - a.x) * t, z: a.z + (b.z - a.z) * t, y: a.y + (b.y - a.y) * t,
+          nx: a.nx + (b.nx - a.nx) * t, nz: a.nz + (b.nz - a.nz) * t,
+          gx: a.gx + (b.gx - a.gx) * t, gy: a.gy + (b.gy - a.gy) * t,
+          ci: t < 0.5 ? a.ci : b.ci,
+        };
+      };
+      const norm = (p) => { const l = Math.hypot(p.nx, p.nz) || 1; return { ...p, nx: p.nx / l, nz: p.nz / l }; };
+
+      /** 端点处沿走线向内避让的弧长（接入路口时避开圆角/方块） */
+      const cutStart = startAtJunction ? Math.min(MARK.CLIP, total * 0.5) : 0;
+      const cutEnd = endAtJunction ? Math.min(MARK.CLIP, total * 0.5) : 0;
+      const stripA = cutStart, stripB = total - cutEnd;
+
+      /** 沿弧长区间 [sa, sb] 推一条标线（横向偏移 lat，线宽 wid）
+       *  自适应分段：直路段合并（少顶点），转角处按切向变化切开 → 标线贴着走线折弯 */
+      const pushStrip = (role, sa, sb, lat, wid, color) => {
+        if (sb - sa < 0.06) return;
+        const MAXSEG = 6.0, TURN = 0.985;
+        const hw = wid / 2, a0 = lat - hw, a1 = lat + hw;
+        let a = sa;
+        let pa = norm(atS(a));
+        while (a < sb - 1e-6) {
+          let b = Math.min(sb, a + MAXSEG);
+          let pb = norm(atS(b));
+          const steps = Math.max(1, Math.ceil((b - a) / 0.5));
+          for (let q = 1; q <= steps; q++) {
+            const s2 = a + (b - a) * (q / steps);
+            const p2 = norm(atS(s2));
+            const dot = Math.abs(p2.nx * pa.nx + p2.nz * pa.nz);
+            if (q > 1 && dot < TURN) { b = a + (b - a) * ((q - 1) / steps); pb = norm(atS(b)); break; }
+            if (q === steps) pb = p2;
+          }
+          if (b - a < 1e-4) { a = Math.min(sb, a + 0.5); continue; }
+          const p = pa, p2 = pb;
+          // 落在交叉口区间内的分段不画线路标线（与整格路「路口格内部不画标线」一致）
+          if (xings.length && xings.some((x) => a < x.s1 - 1e-3 && b > x.s0 + 1e-3)) { a = b; pa = pb; continue; }
+          const pts = [
+            [p.x + p.nx * a0, p.y + LIFT, p.z + p.nz * a0],
+            [p.x + p.nx * a1, p.y + LIFT, p.z + p.nz * a1],
+            [p2.x + p2.nx * a1, p2.y + LIFT, p2.z + p2.nz * a1],
+            [p2.x + p2.nx * a0, p2.y + LIFT, p2.z + p2.nz * a0],
+          ];
+          marks.push({ type: 'quad', role, i: p.ci, pts, c: color });
+          a = b; pa = pb;
+        }
+      };
+
+      // ---- 中心黄线 ----
+      if (!oneWay) {
+        if (n === 2) pushStrip('center', stripA, stripB, 0, 0.16, YELLOW);
+        else {
+          pushStrip('center', stripA, stripB, 0.11, 0.13, YELLOW);
+          pushStrip('center', stripA, stripB, -0.11, 0.13, YELLOW);
+        }
+      }
+      // ---- 车道虚线（按弧长相位，跨格连续） ----
+      for (const off of offs) {
+        const first = Math.ceil(stripA / per) * per;
+        for (let s = first; s < stripB; s += per) {
+          const e0 = Math.max(stripA, s), e1 = Math.min(stripB, s + MARK.DASH);
+          if (e1 - e0 < 0.35) continue;
+          pushStrip('lane', e0, e1, off, 0.11, WHITE);
+        }
+      }
+      // ---- 边线（两侧） ----
+      pushStrip('edge', stripA, stripB, eo, 0.10, WHITE);
+      pushStrip('edge', stripA, stripB, -eo, 0.10, WHITE);
+
+      // ---- 接入路口端的人行设施（斑马线 / 停止线 / 导向箭头） ----
+      // travel = 行驶方向（+1 沿 +s，-1 沿 -s）；sBoundary = 路口边界所在弧长
+      const addApproach = (sBoundary, travel, endPt) => {
+        if (!def.zoning || def.kind === 'highway') return;
+        const pAt = (dist) => Math.max(0, Math.min(total, sBoundary - travel * dist));
+        // 右半幅（来向）：+n 为行进方向右侧（见 strokegrid 法线约定）
+        const rightSign = travel;
+        const laneOffs = [];
+        if (oneWay) { for (let kk = 0; kk < n; kk++) laneOffs.push(-w / 2 + (kk + 0.5) * laneW); }
+        else { const nHalf = Math.floor(n / 2); for (let kk = 0; kk < nHalf; kk++) laneOffs.push(rightSign * ((kk + 0.5) * laneW)); }
+        // 斑马线（白色条纹，横跨车行道）
+        {
+          const latMax = w / 2 - 0.32;
+          const stripe = 0.36, gap = 0.34, step = stripe + gap;
+          const cnt = Math.max(1, Math.floor((2 * latMax + gap) / step));
+          const totalW = cnt * stripe + (cnt - 1) * gap;
+          for (let kk = 0; kk < cnt; kk++) {
+            const off = -totalW / 2 + kk * step + stripe / 2;
+            const pa = pAt(MARK.ZEBRA_FAR), pb = pAt(MARK.ZEBRA_NEAR);
+            pushStrip('zebra', Math.min(pa, pb), Math.max(pa, pb), off, stripe, WHITE);
+          }
+        }
+        // 停止线
+        {
+          const pa = pAt(MARK.STOP_DIST + 0.19), pb = pAt(MARK.STOP_DIST - 0.19);
+          const sa2 = Math.min(pa, pb), sb2 = Math.max(pa, pb);
+          if (oneWay) pushStrip('stop', sa2, sb2, 0, Math.max(0.4, w - 0.6), WHITE);
+          else {
+            const inner = 0.24, outer = w / 2 - 0.30;
+            const sw = Math.max(0.4, outer - inner);
+            pushStrip('stop', sa2, sb2, rightSign * (inner + sw / 2), sw, WHITE);
+          }
+        }
+        // 导向箭头（直行）：来向每条车道一枚
+        {
+          const tipD = MARK.ARROW_DIST - MARK.ARROW_LEN / 2;
+          const baseD = MARK.ARROW_DIST + MARK.ARROW_LEN / 2;
+          const headLen = 0.72;
+          const headBaseD = tipD + headLen;
+          const pa = pAt(baseD), pb = pAt(headBaseD);
+          const sA = Math.min(pa, pb), sB = Math.max(pa, pb);
+          const atPt = (s, lat) => { const p = norm(atS(s)); return [p.x + p.nx * lat, p.y + LIFT, p.z + p.nz * lat]; };
+          for (const off of laneOffs) {
+            pushStrip('arrow', sA, sB, off, 0.16, WHITE);
+            // 箭头三角：头尖在 tipD（更靠近路口），两底角在 headBaseD
+            const tip = atPt(pAt(tipD), off);
+            const b1 = atPt(pAt(headBaseD), off + 0.32);
+            const b2 = atPt(pAt(headBaseD), off - 0.32);
+            marks.push({ type: 'tri', role: 'arrow', i: endPt.ci, pts: [tip, b1, b2], c: WHITE });
+          }
+        }
+      };
+      if (startAtJunction) addApproach(0, -1, run[0]);
+      if (endAtJunction) addApproach(total, +1, run[m - 1]);
+    }
+  }
+  return marks;
 }

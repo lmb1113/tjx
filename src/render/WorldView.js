@@ -22,7 +22,8 @@ import { isLargeVehicle } from '../sim/vehicleInfo.js';
 import { signalCycleAt, signalPlan, SIG_DIRS, SIG_BIT, phaseName, SIGNAL_LAMPS_PER_GROUP } from '../sim/signals.js';
 import { trafficTimeScale } from '../core/timeScale.js';
 import { MeshBuilder } from './roadmesh.js';
-import { analyzeRoadNet, buildRoadMarks, KIND, cellSurfY } from './roadmarks.js';
+import { analyzeRoadNet, buildRoadMarks, buildStrokeMarks, KIND, cellSurfY } from './roadmarks.js';
+import { strokeRuns, heightAtGrid } from './strokegrid.js';
 import { buildRoadSurface, ROAD_LIFT as RG_LIFT } from './roadgeom.js';
 
 /**
@@ -58,24 +59,6 @@ function makeGrowDepth() {
   };
   mat.customProgramCacheKey = () => 'bldgrow1d';
   return mat;
-}
-
-// 地形高度双线性采样（本地副本，避免和 sim/terrain.js 的循环依赖）
-//   x/y 为「逻辑格坐标」（格心 = 整数 0..GRID-1）；允许 ±0.5 的外推（地形网格最外圈顶点落在格边界上），
-//   最外 0.5 格按最近两格的差分线性延伸，避免边界处被压平成台阶导致与逻辑高度错位。
-function heightAtGrid(hgt, x, y) {
-  const fx = Math.max(-0.5, Math.min(GRID - 0.5, x));
-  const fy = Math.max(-0.5, Math.min(GRID - 0.5, y));
-  let x0 = Math.floor(fx), y0 = Math.floor(fy);
-  let tx = fx - x0, ty = fy - y0;
-  if (x0 < 0) { x0 = 0; tx = fx; }
-  else if (x0 > GRID - 2) { x0 = GRID - 2; tx = fx - x0; }
-  if (y0 < 0) { y0 = 0; ty = fy; }
-  else if (y0 > GRID - 2) { y0 = GRID - 2; ty = fy - y0; }
-  const x1 = x0 + 1, y1 = y0 + 1;
-  const a = hgt[y0 * GRID + x0], b = hgt[y0 * GRID + x1];
-  const c = hgt[y1 * GRID + x0], d = hgt[y1 * GRID + x1];
-  return (a * (1 - tx) + b * tx) * (1 - ty) + (c * (1 - tx) + d * tx) * ty;
 }
 
 // 施工台阶缓动（0..1）
@@ -559,7 +542,9 @@ export class WorldView {
       new THREE.MeshBasicMaterial({ vertexColors: true, toneMapped: false, side: THREE.DoubleSide, depthWrite: false })
     );
     this.laneMarkMesh.frustumCulled = false;
-    this.laneMarkMesh.renderOrder = 2;
+    // 标线必须画在「整格路面(1)」与「笔画路带(3)」之后：depthWrite=false 的半透明自发光平面，
+    // 若先画会被后画的笔画路带整片盖住（新画的路看不到虚实线）。
+    this.laneMarkMesh.renderOrder = 4;
     this.scene.add(this.laneMarkMesh);
     this._markBuilder = new MeshBuilder(8192);
     this._markObjs = [];
@@ -1189,9 +1174,14 @@ export class WorldView {
     }
 
     // ---- 3) 标线：roadmarks.js 生成图元 → 合并进 laneMarkMesh ----
+    //   整格路网（buildRoadMarks）+ 笔画/曲线路（buildStrokeMarks，走同一份 strokegrid 采样）
     let mk = 0;
     if (rebuildMarks) {
       const marks = buildRoadMarks(c, net);
+      if (c.roadStrokes && c.roadStrokes.length) {
+        const sm = buildStrokeMarks(c, net, this._strokeRuns);
+        for (let q = 0; q < sm.length; q++) marks.push(sm[q]);
+      }
       this._markObjs = marks;
     }
     {
@@ -1200,6 +1190,9 @@ export class WorldView {
         const m = marks[mi];
         if (m.type === 'rect') {
           mb.rectSlab(m.x, m.z, m.len, m.wid, m.along === 'x', m.y, m.slope, m.c[0], m.c[1], m.c[2]);
+          mk++;
+        } else if (m.type === 'quad') {
+          mb.quadFlat(m.pts[0], m.pts[1], m.pts[2], m.pts[3], m.c[0], m.c[1], m.c[2]);
           mk++;
         } else if (m.type === 'tri') {
           mb.triFlat(m.pts[0], m.pts[1], m.pts[2], m.c[0], m.c[1], m.c[2]);
@@ -1293,7 +1286,8 @@ export class WorldView {
     rk2.v = 0;
     this._roadColorMode = trafficView ? 1 : 0;
     this._lastMarkCount = mk;
-    this._rebuildStrokes(rebuildMarks);
+    // 笔画几何 / 标线采样缓存：每次重建路网都同步刷新（即使这次不重建标线图元）
+    this._rebuildStrokes();
   }
 
   /**
@@ -1302,7 +1296,7 @@ export class WorldView {
    *   - 顶面三角带 + 两侧立面（厚度 = 等级高度）→ 整条弧线是一张连续网格，完全无接缝、无锯齿
    *   - 顶点色按所在格拥堵/视图着色，随交通视图刷新
    */
-  _rebuildStrokes(rebuildMarks = true) {
+  _rebuildStrokes() {
     const c = this.city;
     // 清掉旧网格
     for (const o of this._strokeObjs) {
@@ -1311,121 +1305,31 @@ export class WorldView {
       o.mesh.material.dispose();
     }
     this._strokeObjs = [];
-    const colorAt = (gx, gy, lvl) => {
-      const gx2 = Math.max(0, Math.min(GRID - 1, Math.round(gx)));
-      const gy2 = Math.max(0, Math.min(GRID - 1, Math.round(gy)));
-      return this._roadColor(gy2 * GRID + gx2, lvl);
-    };
-    for (const st of c.roadStrokes) {
-      const lvl = st.t;
-      const def = ROAD_DEF[lvl];
-      if (!st.p || st.p.length < 2) continue;
-      // 采样点按格加密（直线笔画只有两个端点 → 一段跨几十格，无法按格判断「这段是不是被拆了」）
-      let P = st.p;
-      {
-        const D = [];
-        for (let k = 0; k < P.length - 1; k++) {
-          const a = P[k], b = P[k + 1];
-          const len = Math.hypot(b[0] - a[0], b[1] - a[1]);
-          const steps = Math.max(1, Math.ceil(len * 2));
-          for (let q = 0; q < steps; q++) { const t = q / steps; D.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]); }
-        }
-        D.push(P[P.length - 1]);
-        P = D;
-      }
-      const hw = def.width / 2;
-      const h = ROAD_LIFT; // 笔画路面顶面贴地，板厚（def.h）不再露出
-      const W = (gx, gy) => [(gx - GRID / 2 + 0.5) * CELL, (gy - GRID / 2 + 0.5) * CELL];
-      // 该笔画仍在册的「格」集合（拆除/改型时 City._dropStrokesAt 会把格从 st.cells 摘掉）。
-      // 只画这些格对应的片段：被拆掉的格不再被笔画网格“画回来”（拆了却看着还在）。
-      const alive = new Set();
-      for (const [cx2, cy2] of st.cells || []) alive.add(cy2 * GRID + cx2);
-      const cellOfPt = (k) => {
-        const gx = Math.max(0, Math.min(GRID - 1, Math.round(P[k][0])));
-        const gy = Math.max(0, Math.min(GRID - 1, Math.round(P[k][1])));
-        return gy * GRID + gx;
-      };
-      // 段 k（已按 0.5 格加密）：段中点落在仍在册的格里才算有效 —— 拆掉的格不会被笔画网格重新画出来。
-      // 采样点正差 0.5 落在格边界上时 Math.round 可能圆到相邻格（不在册）→ 单看一格会把连续斜路
-      // 误判成断段（中途被切成两截、端头错位凸出）。因此当「四舍五入所得格」已不在册时，再看
-      // 3×3 邻域里是否有在册格离中点 ≤ 0.72 格（只吸收边界舍入误差，不会把真正拆掉的格救活：
-      // 拆掉格的段中点离最近在册格中心 ≥ 0.75 格）。
-      const segAlive = (k) => {
-        const mx = (P[k][0] + P[k + 1][0]) * 0.5, my = (P[k][1] + P[k + 1][1]) * 0.5;
-        const cx = Math.max(0, Math.min(GRID - 1, Math.round(mx)));
-        const cy = Math.max(0, Math.min(GRID - 1, Math.round(my)));
-        if (alive.has(cy * GRID + cx)) return true;
-        for (let dy = -1; dy <= 1; dy++) {
-          const gy = cy + dy;
-          if (gy < 0 || gy >= GRID) continue;
-          for (let dx = -1; dx <= 1; dx++) {
-            const gx = cx + dx;
-            if (gx < 0 || gx >= GRID) continue;
-            if (!alive.has(gy * GRID + gx)) continue;
-            if (Math.hypot(mx - gx, my - gy) <= 0.72) return true;
-          }
-        }
-        return false;
-      };
-      // 采样点处的地面高度（带状网格贴着地形起伏）；高架笔画再叠加高度级别
-      // 地面笔画贴着纵断面设计高程（roadDeck，已削填）：路带连续、不会被山坡埋掉
-      const deckAtF = (gx, gy) => {
-        const x = Math.max(0, Math.min(GRID - 1, gx)), y = Math.max(0, Math.min(GRID - 1, gy));
-        const x0 = Math.floor(x), y0 = Math.floor(y);
-        const x1 = Math.min(GRID - 1, x0 + 1), y1 = Math.min(GRID - 1, y0 + 1);
-        const get = (j) => (c.roadDeck && c.roadDeck[j] > -900 ? c.roadDeck[j] : this.groundY(j));
-        const tx = x - x0, ty = y - y0;
-        const a = get(y0 * GRID + x0), b = get(y0 * GRID + x1), cc = get(y1 * GRID + x0), dd = get(y1 * GRID + x1);
-        return (a * (1 - tx) + b * tx) * (1 - ty) + (cc * (1 - tx) + dd * tx) * ty;
-      };
-      const hAt = (k) => {
-        const gx = P[k][0], gy = P[k][1];
-        const ci = cellOfPt(k);
-        if (!(c.roadElev && c.roadElev[ci])) return deckAtF(gx, gy);
-        return this.groundYF(gx, gy);
-      };
-      const elevAt = (k) => {
-        const ci = cellOfPt(k);
-        return (c.roadElev ? (c.roadElev[ci] | 0) : 0) * ELEV_H;
-      };
-
-      // 把采样点按「仍在册的连续段」分段（拆掉中间一段后，前后两截各自成一条带）
-      const n = P.length;
-      let k0 = 0;
-      const runs = [];
-      while (k0 < n - 1) {
-        while (k0 < n - 1 && !segAlive(k0)) k0++;
-        if (k0 >= n - 1) break;
-        let k1 = k0;
-        while (k1 < n - 1 && segAlive(k1)) k1++;
-        // 段 k0..k1-1 → 点 k0..k1
-        runs.push([k0, k1]);
-        k0 = k1;
-      }
-      for (const [ra, rb] of runs) {
-        const m = rb - ra + 1; // 该段点数
+    this._strokeRuns = [];
+    const colorAt = (ci, lvl) => this._roadColor(ci, lvl);
+    const h = ROAD_LIFT; // 笔画路面顶面贴地，板厚（def.h）不再露出
+    for (let si = 0; si < c.roadStrokes.length; si++) {
+      const st = c.roadStrokes[si];
+      // 几何采样（加密 / 裁剪 / 法线 / 高程）统一走 strokegrid.strokeRuns：标线生成复用同一份结果
+      const sgr = strokeRuns(c, st);
+      this._strokeRuns[si] = sgr;
+      if (!sgr || !sgr.runs.length) continue;
+      const lvl = sgr.lvl;
+      const hw = sgr.hw;
+      for (const run of sgr.runs) {
+        const m = run.length;
         if (m < 2) continue;
         const pos = [], nrm = [], col = [], idx = [];
         const right = [], left = [];
         for (let q = 0; q < m; q++) {
-          const k = ra + q;
-          const [cx, cz] = W(P[k][0], P[k][1]);
-          // 切向：中心差分（限制在本段内，避免用已被拆掉的一侧做差分把端头扭歪）
-          const k0i = Math.max(ra, k - 1), k1i = Math.min(rb, k + 1);
-          const [ax, az] = W(P[k0i][0], P[k0i][1]);
-          const [bx, bz] = W(P[k1i][0], P[k1i][1]);
-          let tx = bx - ax, tz = bz - az;
-          const tl = Math.hypot(tx, tz) || 1;
-          tx /= tl; tz /= tl;
-          // 左法线（世界 XZ 平面）：(-tz, tx)
-          const nx = -tz, nz = tx;
+          const p = run[q];
+          const cx = p.x, cz = p.z;
+          const nx = p.nx, nz = p.nz; // 左法线（strokegrid 约定：沿走线向前时 +n 侧为右）
           right.push([cx + nx * hw, cz + nz * hw]);
           left.push([cx - nx * hw, cz - nz * hw]);
-          // 为三角带记录：先 left 后 right
-          const cc = colorAt(P[k][0], P[k][1], lvl);
-          // 顶面点（两个）：地面高度 + 高架高度
-          const gy2 = hAt(k) + elevAt(k);
-          pos.push(left[q][0], gy2 + h, left[q][1], right[q][0], gy2 + h, right[q][1]);
+          const cc = colorAt(p.ci, lvl);
+          const gy2 = p.y + h; // p.y 已含地面/高架高程
+          pos.push(left[q][0], gy2, left[q][1], right[q][0], gy2, right[q][1]);
           nrm.push(0, 1, 0, 0, 1, 0);
           col.push(cc[0], cc[1], cc[2], cc[0], cc[1], cc[2]);
         }
@@ -1439,13 +1343,12 @@ export class WorldView {
           const base = pos.length / 3;
           for (let q = 0; q < m; q++) {
             const [ex, ez] = edge[q];
-            const k = ra + q;
-            const gyk = hAt(k);
-            const top = gyk + elevAt(k) + h;
-            const bot = elevAt(k) > 0 ? gyk + elevAt(k) : gyk;
+            const p = run[q];
+            const top = p.y + h;
+            const bot = p.y - 0.05; // 侧壁向下埋一点，避免坡道处露缝
             pos.push(ex, top, ez, ex, bot, ez);
-            nrm.push(sign * 0, 0.5, 0, 0, -0.2, 0); // 侧壁法线近似（Lambert 下足够）
-            const cc = colorAt(P[k][0], P[k][1], lvl);
+            nrm.push(0, 0.5, 0, 0, -0.2, 0); // 侧壁法线近似（Lambert 下足够）
+            const cc = colorAt(p.ci, lvl);
             const dk = 0.82;
             col.push(cc[0] * dk, cc[1] * dk, cc[2] * dk, cc[0] * dk, cc[1] * dk, cc[2] * dk);
           }
@@ -1459,12 +1362,12 @@ export class WorldView {
         // 端头封口（矩形面，每段两端）
         const addCap = (q, flip) => {
           const [lx, lz] = left[q], [rx, rz] = right[q];
-          const k = ra + q;
-          const gyk = hAt(k) + elevAt(k);
+          const p = run[q];
+          const gyk = p.y;
           const base = pos.length / 3;
           pos.push(lx, gyk + h, lz, rx, gyk + h, rz, rx, gyk, rz, lx, gyk, lz);
           nrm.push(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-          const cc = colorAt(P[k][0], P[k][1], lvl);
+          const cc = colorAt(p.ci, lvl);
           for (let t = 0; t < 4; t++) col.push(cc[0], cc[1], cc[2]);
           if (flip) idx.push(base, base + 1, base + 2, base, base + 2, base + 3);
           else idx.push(base, base + 2, base + 1, base, base + 3, base + 2);
@@ -1487,7 +1390,6 @@ export class WorldView {
       }
     }
   }
-
   /** 仅更新道路颜色（视图切换 / 拥堵变化），不重建几何：直接改合并网格的顶点色 */
   _recolorRoads() {
     const c = this.city;
@@ -1508,10 +1410,10 @@ export class WorldView {
     }
     colAttr.needsUpdate = true;
     this._roadColorMode = this._roadMode() === 'traffic' ? 1 : 0;
-    if (c.roadStrokes.length) this._rebuildStrokes(false);
+    if (c.roadStrokes.length) this._rebuildStrokes();
   }
   /** 只更新曲线笔画颜色（交通视图每 6 帧刷新时重建网格，量小可接受） */
-  _recolorStrokes() { this._rebuildStrokes(false); }
+  _recolorStrokes() { this._rebuildStrokes(); }
 
   /**
    * 建筑渲染：按 (分区, 等级, 变体) 选程序化模型，按地块矩形（沿街宽 × 进深）平铺到实例上。

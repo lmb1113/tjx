@@ -790,7 +790,7 @@ export class App {
         const r = this.city.setRoad(Math.round(sx0), Math.round(sy0), d.roadType, { elev: this.roadElev });
         if (r.ok) {
           this._changed = true;
-          this.city.addStroke(d.roadType, [{ x: sx0, y: sy0 }, { x: sx0 + 0.001, y: sy0 }], [[Math.round(sx0), Math.round(sy0)]]);
+          // 单击单格不登记曲线笔画：交给整格路网渲染（自动获得中心线 / 车道线 / 边线 / 路口设施）
         } else if (r.reason) this.ui.toast('无法施工', `${r.reason}（${Math.round(sx0)}, ${Math.round(sy0)}）`, 'warn');
       }
       this.world.clearRoadPreview();
@@ -845,7 +845,7 @@ export class App {
       const r = this.city.setRoad(Math.round(sx0), Math.round(sy0), roadType, { elev: this.roadElev });
       if (r.ok) {
         this._changed = true;
-        this.city.addStroke(roadType, [{ x: sx0, y: sy0 }, { x: sx0 + 0.001, y: sy0 }], [[Math.round(sx0), Math.round(sy0)]]);
+        // 单击单格不登记曲线笔画：交给整格路网渲染（自动获得中心线 / 车道线 / 边线 / 路口设施）
       } else if (r.reason) this.ui.toast('无法施工', `${r.reason}（${Math.round(sx0)}, ${Math.round(sy0)}）`, 'warn');
     }
     this.world.clearRoadPreview();

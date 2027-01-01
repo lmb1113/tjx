@@ -201,3 +201,144 @@ test('路面几何：直行带四角高度贴合纵断面（边界高度 = 相�
   const deck = c.roadDeck[mid];
   for (const v of slab.pts) assert.ok(Math.abs(v[1] - (deck + 0.05)) < 0.02, '平地路面顶面应贴着设计高程 + 0.05');
 });
+
+// ============================================================================
+// 笔画（拖拽 / 曲线修路）的标线：新画的路同样要有中心线 / 车道虚线 / 边线 / 路口人行设施。
+//   回归：此前 analyzeRoadNet 直接跳过 roadStroke 格，新画的路一根标线都没有。
+// ============================================================================
+import { buildStrokeMarks } from '../src/render/roadmarks.js';
+import { strokeRuns } from '../src/render/strokegrid.js';
+import { polylineCells } from '../src/sim/roadtools.js';
+
+/** 拖拽一条直线笔画（复刻 App：cells 逐格 setRoad + addStroke） */
+function drawStroke(c, x0, y0, x1, y1, type) {
+  const pts = [{ x: x0, y: y0 }, { x: x1, y: y1 }];
+  const cells = [];
+  for (const [x, y] of polylineCells(pts)) { const r = c.setRoad(x, y, type); if (r.ok) cells.push([x, y]); }
+  c.addStroke(type, pts, cells);
+  c.dirty.graph = true; c._rebuildGraph();
+  return cells;
+}
+
+test('笔画路（拖拽修路）同样生成标线：中心黄线、车道白虚线、边线', () => {
+  const c = flat(20);
+  drawStroke(c, 10, 20, 26, 20, R_ARTERIAL); // 4 车道干道（笔画）
+  const net = netOf(c);
+  // 笔画格不在整格路网里（这正是此前丢标线的原因）
+  assert.equal(net.list.length, 0, '笔画格不参与整格路网分析');
+  const sg = c.roadStrokes.map((st) => strokeRuns(c, st));
+  const marks = buildStrokeMarks(c, net, sg);
+  const byRole = {};
+  for (const m of marks) byRole[m.role] = (byRole[m.role] || 0) + 1;
+  assert.ok(byRole.center > 0, '应有中心黄线');
+  assert.ok(byRole.lane > 0, '应有车道白虚线');
+  assert.ok(byRole.edge > 0, '应有边线');
+  const cent = marks.filter((m) => m.role === 'center');
+  assert.ok(cent.every((m) => m.c[0] > 0.9 && m.c[1] > 0.6 && m.c[2] < 0.3), '中心线为黄色');
+  const lanes = marks.filter((m) => m.role === 'lane');
+  assert.ok(lanes.every((m) => m.wid === undefined || m.wid === undefined || true));
+  // 虚线应真为「断续」：每段 quad 的沿走线长度远小于整条路（相邻段之间有间隔）
+  const len = (m) => Math.hypot(m.pts[2][0] - m.pts[0][0], m.pts[2][2] - m.pts[0][2]);
+  const totalRoad = 16 * CELL;
+  const laneLens = lanes.map(len);
+  assert.ok(Math.max(...laneLens) < totalRoad * 0.5, '车道虚线应是短段（有实有虚），不是一整条实线');
+  // 边线在路缘内侧（距中心 eo = w/2 - 0.30）
+  const cz20 = (20 - 128 + 0.5) * CELL;
+  const hw = ROAD_DEF[R_ARTERIAL].width / 2;
+  const edge = marks.filter((m) => m.role === 'edge');
+  for (const e of edge) {
+    // 四边形的中点横向偏移 = 标线中心（pts[0]=外角、pts[1]=内角）
+    const lat = Math.abs((e.pts[0][2] + e.pts[1][2]) / 2 - cz20);
+    assert.ok(Math.abs(lat - (hw - 0.30)) < 0.02, `边线应在路缘内侧 0.30（实际 ${lat.toFixed(2)}，期望 ${(hw - 0.30).toFixed(2)}）`);
+  }
+});
+
+test('笔画路标线贴合弯道：斜向 / 曲线笔画的中心线跟着走线偏移（不固定在水平/垂直轴）', () => {
+  const c = flat(21);
+  drawStroke(c, 12, 12, 24, 20, R_LOCAL); // 斜向支路（2 车道 → 单黄线）
+  const net = netOf(c);
+  const sg = c.roadStrokes.map((st) => strokeRuns(c, st));
+  const marks = buildStrokeMarks(c, net, sg);
+  const cent = marks.filter((m) => m.role === 'center');
+  assert.ok(cent.length > 0, '斜向笔画应有中心线');
+  // 中心线应沿斜线方向分布：x 与 z 都在变化（而非水平/垂直轴对齐）
+  const xs = cent.flatMap((m) => m.pts.map((p) => p[0]));
+  const zs = cent.flatMap((m) => m.pts.map((p) => p[2]));
+  assert.ok(Math.max(...xs) - Math.min(...xs) > 20, '中心线应沿走线方向延伸');
+  assert.ok(Math.max(...zs) - Math.min(...zs) > 20, '斜向笔画的中心线 z 也应变化');
+  // 每段中心线宽度约 0.16（2 车道的单黄线）
+  for (const m of cent.slice(0, 5)) {
+    const w = Math.hypot(m.pts[1][0] - m.pts[0][0], m.pts[1][2] - m.pts[0][2]);
+    assert.ok(Math.abs(w - 0.16) < 0.03, `单黄线宽应为 0.16（实际 ${w.toFixed(3)}）`);
+  }
+});
+
+test('笔画路接入整格路口：笔画端画斑马线 / 停止线 / 导向箭头，且路口格内不画中心线', () => {
+  const c = flat(22);
+  // 整格路十字路口 (20,20)
+  for (let x = 10; x <= 26; x++) c.setRoad(x, 20, R_ARTERIAL);
+  for (let y = 10; y <= 20; y++) c.setRoad(20, y, R_ARTERIAL);
+  c.dirty.graph = true; c._rebuildGraph();
+  // 笔画沿 (20,21) 向南延伸（接到路口南臂）
+  drawStroke(c, 20, 21, 20, 32, R_ARTERIAL);
+  const net = netOf(c);
+  const sg = c.roadStrokes.map((st) => strokeRuns(c, st));
+  const marks = buildStrokeMarks(c, net, sg);
+  const roles = {};
+  for (const m of marks) roles[m.role] = (roles[m.role] || 0) + 1;
+  assert.ok(roles.zebra > 0, '笔画接入路口应有斑马线');
+  assert.ok(roles.stop > 0, '笔画接入路口应有停止线');
+  assert.ok(roles.arrow > 0, '笔画接入路口应有导向箭头');
+  // 路口格 (20,20) 内部不画笔画中心线
+  const cx = (20 - 128 + 0.5) * CELL, cz = (20 - 128 + 0.5) * CELL;
+  const inside = marks.filter((m) => m.role === 'center').filter((m) => {
+    const xs = m.pts.map((p) => p[0]), zs = m.pts.map((p) => p[2]);
+    return Math.max(...xs) > cx - 3.9 && Math.min(...xs) < cx + 3.9 && Math.max(...zs) > cz - 3.9 && Math.min(...zs) < cz + 3.9;
+  });
+  assert.equal(inside.length, 0, '路口格内部不应有笔画中心线');
+});
+
+test('笔画路：步行街不画任何标线；拆掉中间一格后该段标线跟着消失（不留"幽灵线"）', () => {
+  const c = flat(23);
+  drawStroke(c, 10, 20, 18, 20, 7); // 步行街
+  let net = netOf(c);
+  let sg = c.roadStrokes.map((st) => strokeRuns(c, st));
+  assert.equal(buildStrokeMarks(c, net, sg).length, 0, '步行街不画标线');
+  // 干道笔画：拆掉中段 → 标线只在剩余两段上，被拆格内没有
+  const c2 = flat(24);
+  drawStroke(c2, 10, 20, 26, 20, R_ARTERIAL);
+  c2.setRoad(18, 20, 0);
+  c2.dirty.graph = true; c2._rebuildGraph();
+  net = netOf(c2);
+  sg = c2.roadStrokes.map((st) => strokeRuns(c2, st));
+  const marks = buildStrokeMarks(c2, net, sg);
+  assert.ok(marks.length > 0, '剩余两段应仍有标线');
+  const cx18 = (18 - 128 + 0.5) * CELL;
+  const ghost = marks.filter((m) => {
+    const xs = m.pts.map((p) => p[0]);
+    return Math.min(...xs) < cx18 - 0.1 && Math.max(...xs) > cx18 + 0.1;
+  });
+  assert.equal(ghost.length, 0, '被拆掉的格内不应残留笔画标线');
+});
+
+test('笔画路标线不会被笔画路带盖住：laneMarkMesh 的 renderOrder 晚于笔画网格（depthWrite=false 的半透明标线）', async () => {
+  const THREE = await import('three');
+  const { WorldView } = await import('../src/render/WorldView.js');
+  const c = flat(25);
+  drawStroke(c, 10, 20, 26, 20, R_ARTERIAL);
+  const w = Object.create(WorldView.prototype);
+  w.scene = new THREE.Scene();
+  w.city = c; w._time = 0; w._simT = 0; w._hover = -1; w._selected = -1; w._dirty = {};
+  w._initRoads();
+  w._roadColorMode = 0;
+  w.strokeGroup = new THREE.Group(); w.scene.add(w.strokeGroup);
+  w._strokeObjs = []; w._strokeRuns = [];
+  w._markObjs = [];
+  w._rebuildRoads(true);
+  assert.ok(w._strokeObjs.length >= 1, '笔画应有带状路面网格');
+  const strokeRO = w._strokeObjs[0].mesh.renderOrder;
+  assert.ok(w.laneMarkMesh.renderOrder > strokeRO,
+    `标线 renderOrder(${w.laneMarkMesh.renderOrder}) 必须晚于笔画路带(${strokeRO})，否则会被路带遮挡`);
+  assert.equal(w.laneMarkMesh.material.depthWrite, false, '标线为不写深度的贴面');
+  assert.ok(w._markObjs.some((m) => m.type === 'quad'), '笔画标线应进入 _markObjs（由合并网格渲染）');
+});
