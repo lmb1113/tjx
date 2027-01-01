@@ -76,6 +76,9 @@ function easeStep(x) {
 }
 
 const HALF = GRID / 2;
+// 路面顶面相对设计高程（roadDeck / 削填后地面）的抬升：极小，避免与地形 z-fighting。
+// 路板本身厚度（ROAD_DEF[].h）全部埋在地面以下，地面之上只露一层很薄的路面。
+const ROAD_LIFT = 0.05;
 const wx = (x) => (x - HALF + 0.5) * CELL;
 const wz = (y) => (y - HALF + 0.5) * CELL;
 // 专题视图下道路压暗为中性灰（突出热力图）
@@ -1133,7 +1136,7 @@ export class WorldView {
           const hasR = (m & 2) && (wide[i + 1] || c.road[i + 1]) >= lvl && !c.roadStroke[i + 1];
           const lenX = CELL + (hasL ? 0.02 : 0) + (hasR ? 0.02 : 0);
           const shift = (hasL ? -0.01 : 0) + (hasR ? 0.01 : 0);
-          d.position.set(px + shift, ycH, pz);
+          d.position.set(px + shift, ycH + ROAD_LIFT - def.h, pz);
           // 横向路带沿 X 方向倾斜 → 绕 Z 轴（两端高度 eL / eR 与邻格无缝对接）
           d.rotation.set(0, 0, tiltX);
           d.scale.set(lenX, def.h, def.width);
@@ -1147,7 +1150,7 @@ export class WorldView {
           const hasD = (m & 4) && (wide[i + GRID] || c.road[i + GRID]) >= lvl && !c.roadStroke[i + GRID];
           const lenZ = CELL + (hasU ? 0.02 : 0) + (hasD ? 0.02 : 0);
           const shift = (hasU ? -0.01 : 0) + (hasD ? 0.01 : 0);
-          d.position.set(px, ycV, pz + shift);
+          d.position.set(px, ycV + ROAD_LIFT - def.h, pz + shift);
           d.rotation.set(tiltZ, 0, 0); // 纵向路带沿 Z 方向倾斜 → 绕 X 轴（两端 eU / eD 对接）
           d.scale.set(def.width, def.h, lenZ);
           d.updateMatrix();
@@ -1172,7 +1175,7 @@ export class WorldView {
             const isCenter = (effLanes % 2 === 0) && li === nLines / 2 - 1;
             const lenSeg = isCenter ? 1.6 : 1.1;
             // 标线贴合纵坡：横向（alongX）随 tiltX 绕 Z；纵向随 tiltZ 绕 X
-            d.position.set(px + (alongX ? off : 0), (alongX ? ycH : ycV) + def.h + 0.004, pz + (alongX ? 0 : off));
+            d.position.set(px + (alongX ? off : 0), (alongX ? ycH : ycV) + ROAD_LIFT + 0.004, pz + (alongX ? 0 : off));
             d.rotation.set(alongX ? 0 : tiltZ, 0, alongX ? tiltX : 0);
             d.scale.set(alongX ? lenSeg : 0.12, 0.03, alongX ? 0.12 : lenSeg);
             d.updateMatrix();
@@ -1188,7 +1191,7 @@ export class WorldView {
           const lw = def.width;
           const addStrip = (off, wWide, hgt, rgb) => {
             if (dk.v >= dm.instanceMatrix.count) return;
-            d.position.set(px + (alongX ? off : 0), (alongX ? ycH : ycV) + def.h + 0.02, pz + (alongX ? 0 : off));
+            d.position.set(px + (alongX ? off : 0), (alongX ? ycH : ycV) + ROAD_LIFT + hgt * 0.5, pz + (alongX ? 0 : off));
             d.rotation.set(alongX ? 0 : tiltZ, 0, alongX ? tiltX : 0);
             d.scale.set(alongX ? CELL : wWide, hgt, alongX ? wWide : CELL);
             d.updateMatrix();
@@ -1219,7 +1222,7 @@ export class WorldView {
         const elevLv = c.roadElev ? (c.roadElev[i] | 0) : 0;
         const y0 = elevLv ? this.groundY(i) + elevLv * ELEV_H : (c.roadDeck && c.roadDeck[i] > -900 ? c.roadDeck[i] : this.groundY(i));
         if (okK.v >= om.instanceMatrix.count) break;
-        d.position.set(wx(x), y0 + def.h + 0.12, wz(y));
+        d.position.set(wx(x), y0 + ROAD_LIFT + 0.12, wz(y));
         d.rotation.set(0, yaw, 0);
         d.scale.set(1, 1, 1);
         d.updateMatrix();
@@ -1280,7 +1283,7 @@ export class WorldView {
       const P = st.p;
       if (!P.length || P.length < 2) continue;
       const hw = def.width / 2;
-      const h = def.h;
+      const h = ROAD_LIFT; // 笔画路面顶面贴地，板厚（def.h）不再露出
       const W = (gx, gy) => [(gx - GRID / 2 + 0.5) * CELL, (gy - GRID / 2 + 0.5) * CELL];
       const n = P.length;
       // 采样点处的地面高度（带状网格贴着地形起伏）；高架笔画再叠加高度级别
@@ -2216,7 +2219,7 @@ export class WorldView {
       let py = v.y;
       if (v.kind === 'plane') py = v.y;
       else if (v.sea) py = v.y;
-      else py = v.y + 0.02;
+      else py = v.y + 0.06; // 路面顶面在设计高程上方 ROAD_LIFT（0.05），车底贴到路面上
       // 车身模型朝向：vehModels 车头朝 -z；v.yaw = atan2(dx, dz) 为行进方向（x 东、z 南）。
       //   把本地 -z 转到 (sin yaw, cos yaw) 需要绕 Y 旋转 (yaw + π)；该方向下车辆右侧为本地 -x 侧，
       //   恰好对应靠右行驶的车道偏移结果（路径已按右侧车道偏移，不再额外偏转）。
