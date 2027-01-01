@@ -8,7 +8,7 @@ import {
 import { VIEW_GROUPS, VIEW_BY_KEY, cssGradient } from '../sim/views.js';
 import { parcelPriceForRing, parcelOfMap } from '../sim/City.js';
 import { FONTS, FONT_BY_KEY, applyFont } from './fonts.js';
-import { subHtmlFor, catOf } from './subbar.js';
+import { subHtmlFor, catOf, roadTabFor } from './subbar.js';
 import { cursorKeyFor, cursorCss } from './cursors.js';
 import { signalCycleAt, phaseName, SIG_DIRS } from '../sim/signals.js';
 import { fmtClock, phaseOf, trafficLevel } from '../sim/daytime.js';
@@ -50,6 +50,7 @@ export class UIManager {
     this.setCityName(this.cityName);
     this._subbar = this.root.querySelector("#subbar");
     this._subOpen = null;
+    this._subTab = 'road'; // 交通大类当前 TAB：road(道路) / track(轨道) / opts(走线与吸附) / edit(精细编辑)
     this._bind();
     this._renderSubbar();
     this.syncTool();
@@ -308,6 +309,27 @@ export class UIManager {
     this.root.addEventListener('click', (e) => {
       const btn = e.target.closest('button');
       if (!btn) return;
+      if (btn.dataset.subtab) {
+        const key = btn.dataset.subtab;
+        // 点 TAB 同时切到该 TAB 对应的选择，避免「点了道路 TAB 却还选着地铁轨、点了轨道 TAB 却没有选中任何轨道」：
+        //   道路 → 若当前是轨道或精细工具则回到普通道路（沿用上次普通道路类型，默认支路）
+        //   轨道 → 选中地铁轨（已是铁路则保持铁路）
+        //   （走线与吸附 / 精细编辑 只切 TAB、不动当前工具）
+        if (key === 'road') {
+          const rt = (app.roadType === 9 || app.roadType === 10 || !(app.roadType >= 1 && app.roadType <= 10))
+            ? (this._lastRoadType >= 1 && this._lastRoadType < 9 ? this._lastRoadType : 1) : app.roadType;
+          app.setTool('road', { roadType: rt });
+        } else if (key === 'track') {
+          app.setTool('road', { roadType: app.roadType === 10 ? 10 : 9 });
+        } else if (key === 'opts') {
+          if (!(app.tool === 'road')) app.setTool('road', { roadType: (app.roadType >= 1 && app.roadType < 9) ? app.roadType : 2 });
+        }
+        this._subTab = key;
+        this._subTabManual = true; // 手动点 TAB：本次 syncTool 不自动改 TAB
+        this._renderSubbar();
+        this.syncTool();
+        return;
+      }
       if (btn.dataset.cat) {
         this._showCat(btn.dataset.cat);
         return;
@@ -585,7 +607,7 @@ export class UIManager {
   _renderSubbar() {
     const el = this._subbar;
     if (!el) return;
-    const html = subHtmlFor(this._subOpen, this.app);
+    const html = subHtmlFor(this._subOpen, this.app, this._subTab);
     el.innerHTML = html;
     el.classList.toggle('hidden', !html);
     if (this._subOpen === 'transit') this._refreshTransitInfo();
@@ -614,6 +636,14 @@ export class UIManager {
     const catNow = catOf(app.tool);
     this.root.querySelectorAll("#bottombar .cat").forEach((b) => b.classList.toggle("on", b.dataset.cat === catNow));
     if (!this._subOpen || !this._subbar) return;
+    // 交通 TAB 栏右侧的「当前选择」提示随工具/道路类型实时刷新（不重绘 DOM）
+    const curEl = this._subbar.querySelector('.sub-tab-cur');
+    if (curEl) {
+      const rd = app.tool === 'road' ? ROAD_DEF[app.roadType] : null;
+      const tn = { signal: '红绿灯', nodeedit: '节点编辑', oneway: '单行道', laneedit: '车道' }[app.tool] || '';
+      curEl.textContent = rd ? `${rd.name}${app.roadElev ? ` · 高架 ${app.roadElev} 级` : ''}` : tn;
+      curEl.style.display = curEl.textContent ? '' : 'none';
+    }
     this._subbar.querySelectorAll('.sub-btn').forEach((b) => {
       let on = false;
       if (b.dataset.tool === 'road') on = app.tool === 'road' && +b.dataset.road === app.roadType;
@@ -660,6 +690,16 @@ export class UIManager {
   // =====================================================================
   syncTool() {
     const app = this.app;
+    // 交通大类：工具 / 道路类型变化时自动切到对应 TAB（选轨道→轨道；红绿灯/单行道/车道/节点编辑→精细编辑；切回普通道路→道路），
+    //   用户手动点 TAB 时不会被强制弹回
+    let tabRedraw = false;
+    if (this._subOpen === 'road') {
+      if (this._subTabManual) this._subTabManual = false;
+      else {
+        const auto = roadTabFor(app, { tool: this._lastTool, roadType: this._lastRoadType });
+        if (auto && auto !== this._subTab) { this._subTab = auto; tabRedraw = true; }
+      }
+    }
     // 工具大类变化（点按钮 / 按快捷键）→ 自动展开对应细类面板（inspect/demolish 收起）
     const cat = catOf(app.tool);
     const toolChanged = app.tool !== this._lastTool;
@@ -672,8 +712,10 @@ export class UIManager {
       this._renderSubbar();
     } else {
       this._lastTool = app.tool;
+      if (tabRedraw) this._renderSubbar();
     }
     this._lastCatPrev = cat;
+    this._lastRoadType = app.roadType;
     this.syncCursor();
     this.root.querySelectorAll('.tool').forEach((b) => {
       const on = b.dataset.tool === app.tool &&

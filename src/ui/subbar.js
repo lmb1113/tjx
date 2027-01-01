@@ -12,99 +12,151 @@ function btn(attr, val, label, title, on) {
   return `<button class="sub-btn${on ? ' on' : ''}" ${attr}="${val}" title="${esc(title || '')}">${label}</button>`;
 }
 
-/** 道路大类：等级 / 红绿灯 / 修路模式 / 路面 / 角度吸附 / 笔刷 / 精细编辑（对齐·节点·单行·车道·长度） */
-export function roadSubHtml(app) {
+/** 交通（道路）大类的 TAB：道路类型 / 轨道 / 走线与吸附 / 精细编辑 —— 一次只显示一个 TAB 的内容，避免面板过高 */
+export const TRAFFIC_TABS = [
+  { key: 'road', label: '道路', title: '地面道路类型：街巷 / 集散·主干 / 快速·过境' },
+  { key: 'track', label: '轨道', title: '地铁轨 / 铁路轨（与道路同一套修路工具）' },
+  { key: 'opts', label: '走线与吸附', title: '修路模式（曲线/直线）、道路高度、角度吸附、对齐、长度吸附、端点吸附' },
+  { key: 'edit', label: '精细编辑', title: '红绿灯 / 节点编辑 / 单行道 / 车道 / 笔刷' },
+];
+
+/**
+ * 工具 / 道路选择发生变化后，交通面板应该「自动切到」哪个 TAB（返回 null = 保持用户当前 TAB）。
+ *   - 红绿灯 / 节点编辑 / 单行道 / 车道 → 精细编辑 TAB
+ *   - 选中轨道（地铁轨 9 / 铁路轨 10）→ 轨道 TAB
+ *   - 从轨道或精细编辑类工具切回普通道路 → 道路 TAB（否则看不到当前选中的路）
+ * 用户自己点 TAB 时不会被强制弹回（由 UIManager 只在工具/道路类型变化时调用本函数）。
+ */
+export function roadTabFor(app, prev = {}) {
+  const tool = app && app.tool;
+  if (tool === 'signal' || tool === 'oneway' || tool === 'laneedit' || tool === 'nodeedit') return 'edit';
+  if (tool === 'road') {
+    const isTrack = app.roadType === 9 || app.roadType === 10;
+    if (isTrack) return 'track';
+    const pt = prev.tool, pr = prev.roadType;
+    // 从别的工具大类（查看/分区/设施/公交…）切进交通 → 先给「道路」TAB
+    const fromOther = pt === undefined || !(pt === 'road' || pt === 'signal' || pt === 'oneway' || pt === 'laneedit' || pt === 'nodeedit');
+    const fromTrack = pt === 'road' && (pr === 9 || pr === 10);
+    const fromEdit = pt === 'signal' || pt === 'oneway' || pt === 'laneedit' || pt === 'nodeedit';
+    if (fromOther || fromTrack || fromEdit) return 'road';
+    return null;
+  }
+  return null;
+}
+
+/** 道路大类：多个 TAB 切换不同道路类型与工具，只渲染当前 TAB 的内容 */
+export function roadSubHtml(app, tab = 'road') {
   // 道路按“生活街巷 / 集散连接 / 主干快速”三组排列（ROAD_ORDER 控制显示顺序）
   const roadBtn = (t) => {
     const d = ROAD_DEF[t];
     if (!d) return '';
     const tip = `${d.name}：${d.lanes} 车道 · 路宽 ${d.width}（单车道 ${d.laneW.toFixed(1)}）· 容量 ${d.cap} 次/天 · 速度 ${d.speed} km/h · ${d.zoning ? `可临街 ≤ ${d.maxFrontage} 分区格` : '不临街'}\n${d.desc}`;
-    const cls = 'sub-btn rk' + (d.key === 'HIGHWAY' || d.key === 'EXPRESSWAY' ? ' hw' : d.key === 'ALLEY' ? ' al' : '');
+    const cls = 'sub-btn rk' + (d.key === 'HIGHWAY' || d.key === 'EXPRESSWAY' ? ' hw' : '') + (d.key === 'ALLEY' ? ' al' : '');
     return `<button class="${cls}${app.tool === 'road' && app.roadType === t ? ' on' : ''}" data-tool="road" data-road="${t}" title="${esc(tip)}">${d.name}<small>${d.lanes}车道</small></button>`;
   };
   const row = (label, ids) => `<div class="sub-row"><span class="sub-label">${label}</span>${ids.map(roadBtn).join('')}</div>`;
-  return `
-    ${row('街巷', [4, 1, 7])}
-    ${row('集散 / 主干', [6, 2, 5])}
-    ${row('快速 / 过境', [8, 3])}
-    ${row('轨道', [9, 10])}
-    <div class="sub-row sub-note"><span class="sub-tip">轨道已并入路网：与道路同一套工具（拖拽 / 角度吸附 / 对齐 / 曲线 / 高架 / 撤销 / 存档）。地铁轨独立路权不堵车、可从建筑下方穿过；铁路轨走空地，可修到边界接驳城际。铺好轨道后在「交通 → 站点线路」里串联站点设线。</span></div>
-    <div class="sub-row">
-      <span class="sub-label">其它</span>
-      <button class="sub-btn${app.tool === 'signal' ? ' on' : ''}" data-tool="signal" title="红绿灯：路口（丁字/十字，≥3 个方向有路）默认开启；点路口可关闭 / 重新开启。开启时四向独立相位放行、封顶拥堵；关闭时灯熄灭、车辆自由通行">红绿灯</button>
-      <span class="sub-tip">道路类型可在同一路段互相覆盖切换（按差价结算）；小巷最便宜、步行街最慢但商业氛围好、林荫大道沿线地价高、快速路/高速不临街</span>
-    </div>
-    <div class="sub-row">
-      <span class="sub-label">修路模式</span>
-      <button class="sub-btn${!app.roadStraightMode ? ' on' : ''}" data-curve="1" title="拖出线段后继续移动指针即可弯成圆弧">曲线</button>
-      <button class="sub-btn${app.roadStraightMode ? ' on' : ''}" data-curve="0" title="强制直线（不弯）">直线</button>
-    </div>
-    <div class="sub-row">
-      <span class="sub-label">道路高度</span>
-      <span class="sub-elev-tip">PageUp 升高 / PageDown 降低</span>
-      <button class="sub-btn${(app.roadElev | 0) === 0 ? ' on' : ''}" data-elev="0" title="地面道路（高度 0）">地面</button>
-      <button class="sub-btn${(app.roadElev | 0) === 1 ? ' on' : ''}" data-elev="1" title="高架 1 级（+3 单位）：可跨水；造价 ×1.7 + 700/格">+3</button>
-      <button class="sub-btn${(app.roadElev | 0) === 2 ? ' on' : ''}" data-elev="2" title="高架 2 级（+6 单位）">+6</button>
-      <button class="sub-btn${(app.roadElev | 0) === 3 ? ' on' : ''}" data-elev="3" title="高架 3 级（+9 单位，最高）">+9</button>
-      <span class="sub-sep"></span>
-      <span class="sub-label">选中高度</span>
-      <button class="sub-btn" data-elev-delta="-1" title="PageDown：降低一级">−1</button>
-      <button class="sub-btn" data-elev-delta="1" title="PageUp：升高一级">+1</button>
-    </div>
-    <div class="sub-row">
-      <span class="sub-label">角度吸附</span>
-      ${btn('data-snap', 0, '自由', '自由角度：任意角度画路（默认）', app.roadSnap === 0)}
-      ${btn('data-snap', 15, '15°', '每 15° 吸附', app.roadSnap === 15)}
-      ${btn('data-snap', 45, '45°', '每 45° 吸附', app.roadSnap === 45)}
-      ${btn('data-snap', 90, '90°', '仅横/竖（正交）', app.roadSnap === 90)}
-      <span class="sub-sep"></span>
-      <span class="sub-label">对齐</span>
-      ${btn('data-align', 1, '平行/垂直', '靠近已有道路时自动对齐（按住 Alt 临时关闭）', app.roadAlign !== false)}
-      ${btn('data-align', 0, '关', '关闭自动对齐', app.roadAlign === false)}
-      <span class="sub-sep"></span>
-      <span class="sub-label">长度吸附</span>
-      ${btn('data-lensnap', 0, '关', '不吸附长度', (app.roadLenSnap | 0) === 0)}
-      ${btn('data-lensnap', 4, '4格', '终点沿方向吸附到 4 格的整数倍', (app.roadLenSnap | 0) === 4)}
-      ${btn('data-lensnap', 8, '8格', '终点沿方向吸附到 8 格的整数倍', (app.roadLenSnap | 0) === 8)}
-    </div>
-    <div class="sub-row">
-      <span class="sub-label">端点吸附</span>
-      ${btn('data-snapradius', 0, '关', '不吸附到已有路网点', (app.roadSnapRadius | 0) === 0)}
-      ${btn('data-snapradius', 1.4, '近', '吸附半径 1.4 格：靠近端点/路口才吸', Math.abs((app.roadSnapRadius || 0) - 1.4) < 0.01)}
-      ${btn('data-snapradius', 2.2, '中', '吸附半径 2.2 格（默认）：起点/终点自动吸到附近的路口、端点、拐角或曲线点', Math.abs((app.roadSnapRadius || 0) - 2.2) < 0.01)}
-      ${btn('data-snapradius', 3.4, '远', '吸附半径 3.4 格', Math.abs((app.roadSnapRadius || 0) - 3.4) < 0.01)}
-      <span class="sub-tip">起笔/落笔自动吸到附近道路节点（绿环）或曲线点（黄环）</span>
-    </div>
-    <div class="sub-row">
-      <span class="sub-label">精细编辑</span>
-      <button class="sub-btn${app.tool === 'nodeedit' ? ' on' : ''}" data-tool="nodeedit" title="节点编辑：拖动白色圆环（端点/路口/拐角），相连道路自动重连">节点编辑</button>
-      <button class="sub-btn${app.tool === 'oneway' ? ' on' : ''}" data-tool="oneway" title="单行道：选择方向后点/拖道路，车辆只按该方向行驶">单行道</button>
-      <button class="sub-btn${app.tool === 'laneedit' ? ' on' : ''}" data-tool="laneedit" title="车道设置：选择车道数后点道路，覆盖该段默认车道数">车道</button>
-      <span class="sub-sep"></span>
-      <span class="sub-label">笔刷</span>
-      ${btn('data-brush', 1, '1×1', '分区笔刷 1×1 分区格（4 世界单位）', app.brush === 1)}
-      ${btn('data-brush', 3, '3×3', '分区笔刷 3×3 分区格', app.brush === 3)}
-      ${btn('data-brush', 5, '5×5', '分区笔刷 5×5 分区格', app.brush === 5)}
-      ${btn('data-brush', 9, '9×9', '分区笔刷 9×9 分区格 = 一整片街区', app.brush === 9)}
-    </div>
-    ${app.tool === 'oneway' ? `<div class="sub-row">
-      <span class="sub-label">单行方向</span>
-      ${btn('data-dirsel', 0, '双向', '双向通行（清除单行）', (app.dirSel | 0) === 0)}
-      ${btn('data-dirsel', 1, '北 ↑', '只允许向北行驶', (app.dirSel | 0) === 1)}
-      ${btn('data-dirsel', 2, '东 →', '只允许向东行驶', (app.dirSel | 0) === 2)}
-      ${btn('data-dirsel', 4, '南 ↓', '只允许向南行驶', (app.dirSel | 0) === 4)}
-      ${btn('data-dirsel', 8, '西 ←', '只允许向西行驶', (app.dirSel | 0) === 8)}
-      <span class="sub-tip">在道路上点击或拖拽设置；方向没有路臂会提示</span>
-    </div>` : ''}
-    ${app.tool === 'laneedit' ? `<div class="sub-row">
-      <span class="sub-label">车道数</span>
-      ${btn('data-lanesel', 0, '默认', '恢复该道路类型的默认车道数', (app.laneSel | 0) === 0)}
-      ${btn('data-lanesel', 2, '2 车道', '覆盖为 2 车道', (app.laneSel | 0) === 2)}
-      ${btn('data-lanesel', 4, '4 车道', '覆盖为 4 车道', (app.laneSel | 0) === 4)}
-      ${btn('data-lanesel', 6, '6 车道', '覆盖为 6 车道', (app.laneSel | 0) === 6)}
-      <span class="sub-tip">在道路上点击或拖拽设置（不能超过该类型 +2 车道）</span>
-    </div>` : ''}
-    <div class="sub-row sub-note"><span class="sub-tip">道路类型可随时切换（新工具覆盖旧路）：支路 2 车道 ↔ 干道 4 车道 ↔ 高速 6 车道，费用按差价结算；地块沿街宽受道路限宽约束（支路 ≤ 4、干道 ≤ 8 分区格）</span></div>`;
+  const active = TRAFFIC_TABS.some((t) => t.key === tab) ? tab : 'road';
+
+  const tabs = TRAFFIC_TABS.map((t) => `<button class="sub-tab${t.key === active ? ' on' : ''}" data-subtab="${t.key}" title="${esc(t.title)}">${t.label}</button>`).join('');
+  // TAB 栏右侧显示当前选中的道路（切到别的 TAB 也能看到当前在用哪条路）
+  const curRoad = app.tool === 'road' && ROAD_DEF[app.roadType] ? ROAD_DEF[app.roadType] : null;
+  const toolName = { signal: '红绿灯', nodeedit: '节点编辑', oneway: '单行道', laneedit: '车道' }[app.tool] || '';
+  const cur = curRoad ? `${curRoad.name}${app.roadElev ? ` · 高架 ${app.roadElev} 级` : ''}` : toolName;
+  const curTip = cur ? `<span class="sub-tab-cur" title="当前选择">${esc(cur)}</span>` : '';
+
+  let pane = '';
+  if (active === 'track') {
+    pane = `
+      ${row('轨道', [9, 10])}
+      <div class="sub-row sub-note"><span class="sub-tip">轨道已并入路网：与道路同一套工具（拖拽 / 角度吸附 / 对齐 / 曲线 / 高架 / 撤销 / 存档）。地铁轨独立路权不堵车、可从建筑下方穿过；铁路轨走空地，可修到边界接驳城际。铺好轨道后在「交通 → 站点线路」里串联站点设线。</span></div>`;
+  } else if (active === 'opts') {
+    pane = `
+      <div class="sub-row">
+        <span class="sub-label">修路模式</span>
+        <button class="sub-btn${!app.roadStraightMode ? ' on' : ''}" data-curve="1" title="拖出线段后继续移动指针即可弯成圆弧">曲线</button>
+        <button class="sub-btn${app.roadStraightMode ? ' on' : ''}" data-curve="0" title="强制直线（不弯）">直线</button>
+        <span class="sub-sep"></span>
+        <span class="sub-label">角度吸附</span>
+        ${btn('data-snap', 0, '自由', '自由角度：任意角度画路（默认）', app.roadSnap === 0)}
+        ${btn('data-snap', 15, '15°', '每 15° 吸附', app.roadSnap === 15)}
+        ${btn('data-snap', 45, '45°', '每 45° 吸附', app.roadSnap === 45)}
+        ${btn('data-snap', 90, '90°', '仅横/竖（正交）', app.roadSnap === 90)}
+        <span class="sub-sep"></span>
+        <span class="sub-label">对齐</span>
+        ${btn('data-align', 1, '平行/垂直', '靠近已有道路时自动对齐（按住 Alt 临时关闭）', app.roadAlign !== false)}
+        ${btn('data-align', 0, '关', '关闭自动对齐', app.roadAlign === false)}
+        <span class="sub-sep"></span>
+        <span class="sub-label">长度吸附</span>
+        ${btn('data-lensnap', 0, '关', '不吸附长度', (app.roadLenSnap | 0) === 0)}
+        ${btn('data-lensnap', 4, '4格', '终点沿方向吸附到 4 格的整数倍', (app.roadLenSnap | 0) === 4)}
+        ${btn('data-lensnap', 8, '8格', '终点沿方向吸附到 8 格的整数倍', (app.roadLenSnap | 0) === 8)}
+      </div>
+      <div class="sub-row">
+        <span class="sub-label">道路高度</span>
+        <span class="sub-elev-tip">PageUp 升高 / PageDown 降低</span>
+        <button class="sub-btn${(app.roadElev | 0) === 0 ? ' on' : ''}" data-elev="0" title="地面道路（高度 0）">地面</button>
+        <button class="sub-btn${(app.roadElev | 0) === 1 ? ' on' : ''}" data-elev="1" title="高架 1 级（+3 单位）：可跨水；造价 ×1.7 + 700/格">+3</button>
+        <button class="sub-btn${(app.roadElev | 0) === 2 ? ' on' : ''}" data-elev="2" title="高架 2 级（+6 单位）">+6</button>
+        <button class="sub-btn${(app.roadElev | 0) === 3 ? ' on' : ''}" data-elev="3" title="高架 3 级（+9 单位，最高）">+9</button>
+        <span class="sub-sep"></span>
+        <span class="sub-label">选中高度</span>
+        <button class="sub-btn" data-elev-delta="-1" title="PageDown：降低一级">−1</button>
+        <button class="sub-btn" data-elev-delta="1" title="PageUp：升高一级">+1</button>
+      </div>
+      <div class="sub-row">
+        <span class="sub-label">端点吸附</span>
+        ${btn('data-snapradius', 0, '关', '不吸附到已有路网点', (app.roadSnapRadius | 0) === 0)}
+        ${btn('data-snapradius', 1.4, '近', '吸附半径 1.4 格：靠近端点/路口才吸', Math.abs((app.roadSnapRadius || 0) - 1.4) < 0.01)}
+        ${btn('data-snapradius', 2.2, '中', '吸附半径 2.2 格（默认）：起点/终点自动吸到附近的路口、端点、拐角或曲线点', Math.abs((app.roadSnapRadius || 0) - 2.2) < 0.01)}
+        ${btn('data-snapradius', 3.4, '远', '吸附半径 3.4 格', Math.abs((app.roadSnapRadius || 0) - 3.4) < 0.01)}
+        <span class="sub-tip">起笔/落笔自动吸到附近道路节点（绿环）或曲线点（黄环）</span>
+      </div>`;
+  } else if (active === 'edit') {
+    pane = `
+      <div class="sub-row">
+        <span class="sub-label">红绿灯</span>
+        <button class="sub-btn${app.tool === 'signal' ? ' on' : ''}" data-tool="signal" title="红绿灯：路口（丁字/十字，≥3 个方向有路）默认开启；点路口可关闭 / 重新开启。开启时四向独立相位放行、封顶拥堵；关闭时灯熄灭、车辆自由通行">红绿灯</button>
+        <span class="sub-tip">路口默认有灯，点路口可切换开关</span>
+      </div>
+      <div class="sub-row">
+        <span class="sub-label">精细编辑</span>
+        <button class="sub-btn${app.tool === 'nodeedit' ? ' on' : ''}" data-tool="nodeedit" title="节点编辑：拖动白色圆环（端点/路口/拐角），相连道路自动重连">节点编辑</button>
+        <button class="sub-btn${app.tool === 'oneway' ? ' on' : ''}" data-tool="oneway" title="单行道：选择方向后点/拖道路，车辆只按该方向行驶">单行道</button>
+        <button class="sub-btn${app.tool === 'laneedit' ? ' on' : ''}" data-tool="laneedit" title="车道设置：选择车道数后点道路，覆盖该段默认车道数">车道</button>
+        <span class="sub-sep"></span>
+        <span class="sub-label">笔刷</span>
+        ${btn('data-brush', 1, '1×1', '分区笔刷 1×1 分区格（4 世界单位）', app.brush === 1)}
+        ${btn('data-brush', 3, '3×3', '分区笔刷 3×3 分区格', app.brush === 3)}
+        ${btn('data-brush', 5, '5×5', '分区笔刷 5×5 分区格', app.brush === 5)}
+        ${btn('data-brush', 9, '9×9', '分区笔刷 9×9 分区格 = 一整片街区', app.brush === 9)}
+      </div>
+      ${app.tool === 'oneway' ? `<div class="sub-row">
+        <span class="sub-label">单行方向</span>
+        ${btn('data-dirsel', 0, '双向', '双向通行（清除单行）', (app.dirSel | 0) === 0)}
+        ${btn('data-dirsel', 1, '北 ↑', '只允许向北行驶', (app.dirSel | 0) === 1)}
+        ${btn('data-dirsel', 2, '东 →', '只允许向东行驶', (app.dirSel | 0) === 2)}
+        ${btn('data-dirsel', 4, '南 ↓', '只允许向南行驶', (app.dirSel | 0) === 4)}
+        ${btn('data-dirsel', 8, '西 ←', '只允许向西行驶', (app.dirSel | 0) === 8)}
+        <span class="sub-tip">在道路上点击或拖拽设置；方向没有路臂会提示</span>
+      </div>` : ''}
+      ${app.tool === 'laneedit' ? `<div class="sub-row">
+        <span class="sub-label">车道数</span>
+        ${btn('data-lanesel', 0, '默认', '恢复该道路类型的默认车道数', (app.laneSel | 0) === 0)}
+        ${btn('data-lanesel', 2, '2 车道', '覆盖为 2 车道', (app.laneSel | 0) === 2)}
+        ${btn('data-lanesel', 4, '4 车道', '覆盖为 4 车道', (app.laneSel | 0) === 4)}
+        ${btn('data-lanesel', 6, '6 车道', '覆盖为 6 车道', (app.laneSel | 0) === 6)}
+        <span class="sub-tip">在道路上点击或拖拽设置（不能超过该类型 +2 车道）</span>
+      </div>` : ''}
+      <div class="sub-row sub-note"><span class="sub-tip">道路类型可随时切换（新工具覆盖旧路）：支路 2 车道 ↔ 干道 4 车道 ↔ 高速 6 车道，费用按差价结算</span></div>`;
+  } else {
+    pane = `
+      ${row('街巷', [4, 1, 7])}
+      ${row('集散 / 主干', [6, 2, 5])}
+      ${row('快速 / 过境', [8, 3])}
+      <div class="sub-row sub-note"><span class="sub-tip">道路类型可在同一路段互相覆盖切换（按差价结算）；小巷最便宜、步行街最慢但商业氛围好、林荫大道沿线地价高、快速路/高速不临街；地块沿街宽受道路限宽约束（支路 ≤ 4、干道 ≤ 8 分区格）</span></div>`;
+  }
+
+  return `<div class="sub-tabs">${tabs}${curTip}</div>${pane}`;
 }
 
 /** 分区大类：R/C/I + 取消分区 + 笔刷 */
@@ -204,8 +256,8 @@ export function terrainSubHtml(app) {
 }
 
 /** 大类 → 细类 HTML；inspect / demolish 没有细类（返回空串） */
-export function subHtmlFor(cat, app) {
-  if (cat === 'road') return roadSubHtml(app);
+export function subHtmlFor(cat, app, tab = 'road') {
+  if (cat === 'road') return roadSubHtml(app, tab);
   if (cat === 'zone') return zoneSubHtml(app);
   if (cat === 'facility') return facilitySubHtml(app);
   if (cat === 'transit') return transitSubHtml(app);

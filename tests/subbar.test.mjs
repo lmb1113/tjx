@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { subHtmlFor, catOf, roadSubHtml, zoneSubHtml, facilitySubHtml, transitSubHtml, landSubHtml, terrainSubHtml } from '../src/ui/subbar.js';
+import { subHtmlFor, catOf, roadSubHtml, roadTabFor, TRAFFIC_TABS, zoneSubHtml, facilitySubHtml, transitSubHtml, landSubHtml, terrainSubHtml } from '../src/ui/subbar.js';
 import { FAC_DEF, FAC_GROUPS, ZONE_DEF, Z_R, Z_C, Z_I } from '../src/sim/constants.js';
 
 const appState = (o = {}) => ({ tool: 'road', roadType: 1, zoneType: Z_R, facType: 1, transitKind: 'bus', brush: 1, roadSnap: 0, roadStraightMode: false, roadElev: false, ...o });
@@ -23,23 +23,81 @@ test('底栏大类：工具 → 大类映射正确（inspect/road/zone/facility/
   assert.equal(subHtmlFor(null, appState()), '');
 });
 
-test('细类面板（道路）：等级 / 红绿灯 / 修路模式 / 路面 / 吸附 / 笔刷齐全，高亮跟随当前状态', () => {
-  const html = roadSubHtml(appState({ tool: 'road', roadType: 2, roadSnap: 45, roadElev: true, brush: 3, roadStraightMode: true }));
-  for (const s of ['支路', '干道', '高速', '红绿灯', '曲线', '直线', '地面', '+3', '+6', '+9', 'PageUp', 'PageDown', '自由', '15°', '45°', '90°', '1×1', '3×3', '5×5']) {
-    assert.ok(html.includes(s), `道路细类应包含「${s}」`);
+test('交通细类面板：4 个 TAB 一次只显示一块内容（道路 / 轨道 / 走线与吸附 / 精细编辑）', () => {
+  // 默认 TAB = 道路：只有 8 种路面（分 3 组），不再把红绿灯/吸附/精细编辑/笔刷全堆在一起
+  const road = roadSubHtml(appState({ tool: 'road', roadType: 2 }));
+  for (const s of ['支路', '次干道', '干道', '林荫大道', '快速路', '高速', '步行街', '小巷']) assert.ok(road.includes(s), `道路 TAB 应包含「${s}」`);
+  assert.ok(road.includes('data-subtab="road"') && road.includes('data-subtab="track"') && road.includes('data-subtab="opts"') && road.includes('data-subtab="edit"'), '应有 4 个 TAB 按钮');
+  assert.ok(/class="sub-tab on"[^>]*data-subtab="road"/.test(road), '默认高亮「道路」TAB');
+  const roadPane = road.replace(/<div class="sub-tabs">[\s\S]*?<\/div>/, ''); // 去掉 TAB 栏（其 title 里会提到各 TAB 名称）
+  for (const s of ['红绿灯', '修路模式', '角度吸附', '节点编辑', '单行道', '笔刷', '地铁轨', '铁路轨']) {
+    assert.ok(!roadPane.includes(s), `道路 TAB 里不应出现另一个 TAB 的内容「${s}」`);
   }
-  // 高亮：干道 + 高度 1 级 + 直线 + 45° + 3×3（按钮 class 为 sub-btn rk on，用 [^>]* 兼容）
+  // 轨道 TAB：只有地铁轨 / 铁路轨
+  const track = roadSubHtml(appState({ tool: 'road', roadType: 1 }), 'track');
+  assert.ok(track.includes('地铁轨') && track.includes('铁路轨'));
+  const trackPane = track.replace(/<div class="sub-tabs">[\s\S]*?<\/div>/, '');
+  assert.ok(!trackPane.includes('data-tool="signal"') && trackPane.includes('data-road="9"') && trackPane.includes('data-road="10"'), '轨道 TAB 只显示轨道（不显示普通道路/工具）');
+  assert.ok(/class="sub-tab on"[^>]*data-subtab="track"/.test(track));
+  // 走线与吸附 TAB：修路模式 / 高度 / 吸附 / 对齐 / 长度 / 端点
+  const opts = roadSubHtml(appState({ tool: 'road', roadType: 2, roadSnap: 45, roadElev: 1, brush: 3, roadStraightMode: true, roadAlign: false, roadLenSnap: 4, roadSnapRadius: 3.4 }), 'opts');
+  for (const s of ['曲线', '直线', '地面', '+3', '+6', '+9', 'PageUp', 'PageDown', '自由', '15°', '45°', '90°', '平行/垂直', '4格', '8格', '近', '中', '远']) {
+    assert.ok(opts.includes(s), `走线与吸附 TAB 应包含「${s}」`);
+  }
+  const optsPane = opts.replace(/<div class="sub-tabs">[\s\S]*?<\/div>/, '');
+  assert.ok(!optsPane.includes('红绿灯') && !optsPane.includes('data-road="2"') && !optsPane.includes('data-tool="signal"'), '走线与吸附 TAB 不应显示道路类型/工具');
+  assert.ok(/class="sub-btn on"[^>]*data-curve="0"/.test(opts), '直线应高亮');
+  assert.ok(/class="sub-btn on"[^>]*data-snap="45"/.test(opts), '45° 应高亮');
+  assert.ok(/class="sub-btn on"[^>]*data-elev="1"/.test(opts), '高度 1 级应高亮');
+  assert.ok(!/class="sub-btn on"[^>]*data-elev="0"/.test(opts), '地面不应高亮');
+  assert.ok(/class="sub-btn on"[^>]*data-align="0"/.test(opts), '对齐关应高亮');
+  assert.ok(/class="sub-btn on"[^>]*data-lensnap="4"/.test(opts), '4 格长度吸附应高亮');
+  assert.ok(/class="sub-btn on"[^>]*data-snapradius="3.4"/.test(opts), '远处端点吸附应高亮');
+  // 事件委托依赖的属性齐全（分散在各 TAB 里都还在）
+  const all = (t) => subHtmlFor('road', appState(), t);
+  for (const attr of ['data-tool="road"', 'data-curve="1"', 'data-curve="0"', 'data-elev="0"', 'data-elev="1"', 'data-elev="2"', 'data-elev="3"', 'data-elev-delta="-1"', 'data-elev-delta="1"', 'data-snap="0"', 'data-brush="1"']) {
+    assert.ok(all('road').includes(attr) || all('opts').includes(attr) || all('edit').includes(attr) || all('track').includes(attr), `应有 ${attr}`);
+  }
+  // 精细编辑 TAB：红绿灯 / 节点编辑 / 单行道 / 车道 / 笔刷
+  const edit = roadSubHtml(appState({ tool: 'road', roadType: 1, brush: 3 }), 'edit');
+  for (const s of ['红绿灯', '节点编辑', '单行道', '车道', '1×1', '3×3', '5×5', '9×9']) assert.ok(edit.includes(s), `精细编辑 TAB 应包含「${s}」`);
+  assert.ok(!edit.includes('data-road="1"'), '精细编辑 TAB 不应显示道路类型');
+  assert.ok(/class="sub-btn on"[^>]*data-brush="3"/.test(edit), '3×3 应高亮');
+  assert.ok(/class="sub-btn on"[^>]*data-tool="signal"/.test(roadSubHtml(appState({ tool: 'signal' }), 'edit')), '红绿灯工具应高亮');
+  // 单行道工具 → 自动显示「单行方向」行；车道工具 → 显示「车道数」行
+  assert.ok(roadSubHtml(appState({ tool: 'oneway', dirSel: 2 }), 'edit').includes('data-dirsel="2"'));
+  assert.ok(roadSubHtml(appState({ tool: 'laneedit', laneSel: 4 }), 'edit').includes('data-lanesel="4"'));
+  // TAB 上有当前选择提示（切到别的 TAB 也能看到正在用哪条路 / 哪个工具）
+  assert.ok(roadSubHtml(appState({ tool: 'road', roadType: 2, roadElev: 1 }), 'opts').includes('sub-tab-cur') && roadSubHtml(appState({ tool: 'road', roadType: 2, roadElev: 1 }), 'opts').includes('干道 · 高架 1 级'));
+  // 高亮跟随当前状态
+  const html = roadSubHtml(appState({ tool: 'road', roadType: 2 }));
   assert.ok(/class="sub-btn[^"]* on"[^>]*data-road="2"/.test(html), '干道应高亮');
   assert.ok(!/class="sub-btn[^"]* on"[^>]*data-road="1"/.test(html), '支路不应高亮');
-  assert.ok(/class="sub-btn on"[^>]*data-elev="1"/.test(html), '高度 1 级应高亮');
-  assert.ok(!/class="sub-btn on"[^>]*data-elev="0"/.test(html), '地面不应高亮');
-  assert.ok(/class="sub-btn on"[^>]*data-curve="0"/.test(html), '直线应高亮');
-  assert.ok(/class="sub-btn on"[^>]*data-snap="45"/.test(html), '45° 应高亮');
-  assert.ok(/class="sub-btn on"[^>]*data-brush="3"/.test(html), '3×3 应高亮');
-  // 属性齐全：data-tool / data-* 都在（UI 事件靠这些委托）；高度按钮 0/1/2/3 + 升降按钮
-  for (const attr of ['data-tool="road"', 'data-tool="signal"', 'data-curve="1"', 'data-curve="0"', 'data-elev="0"', 'data-elev="1"', 'data-elev="2"', 'data-elev="3"', 'data-elev-delta="-1"', 'data-elev-delta="1"', 'data-snap="0"', 'data-brush="1"']) {
-    assert.ok(html.includes(attr), `应包含 ${attr}`);
-  }
+});
+
+test('交通 TAB 自动选择：选轨道 → 轨道 TAB；红绿灯/单行/车道/节点 → 精细编辑 TAB；回到普通道路 → 道路 TAB', () => {
+  // 红线 / 工具强制
+  assert.equal(roadTabFor({ tool: 'signal' }, 'road'), 'edit');
+  assert.equal(roadTabFor({ tool: 'oneway' }, 'road'), 'edit');
+  assert.equal(roadTabFor({ tool: 'laneedit' }, 'road'), 'edit');
+  assert.equal(roadTabFor({ tool: 'nodeedit' }, 'road'), 'edit');
+  // 选轨道 → 自动切到「轨道」TAB
+  assert.equal(roadTabFor({ tool: 'road', roadType: 9 }, { tool: 'road', roadType: 1 }), 'track');
+  assert.equal(roadTabFor({ tool: 'road', roadType: 10 }, { tool: 'road', roadType: 2 }), 'track');
+  // 从轨道改选普通道路 → 回「道路」TAB（否则看不到当前选中的路）
+  assert.equal(roadTabFor({ tool: 'road', roadType: 1 }, { tool: 'road', roadType: 9 }), 'road');
+  assert.equal(roadTabFor({ tool: 'road', roadType: 2 }, { tool: 'road', roadType: 10 }), 'road');
+  // 从精细编辑类工具切回普通道路 → 回「道路」TAB
+  assert.equal(roadTabFor({ tool: 'road', roadType: 2 }, { tool: 'signal' }), 'road');
+  assert.equal(roadTabFor({ tool: 'road', roadType: 2 }, { tool: 'oneway' }), 'road');
+  // 从别的工具大类（查看/分区/设施/公交…）进入交通 → 先显示「道路」TAB
+  assert.equal(roadTabFor({ tool: 'road', roadType: 2 }, { tool: 'inspect' }), 'road');
+  assert.equal(roadTabFor({ tool: 'road', roadType: 2 }, { tool: 'zone' }), 'road');
+  assert.equal(roadTabFor({ tool: 'road', roadType: 1 }, undefined), 'road');
+  // 只是切换普通道路类型（支路→干道→高速）→ 不强行改 TAB（返回 null = 保持用户当前 TAB）
+  assert.equal(roadTabFor({ tool: 'road', roadType: 2 }, { tool: 'road', roadType: 1 }), null);
+  assert.equal(roadTabFor({ tool: 'road', roadType: 10 }, { tool: 'road', roadType: 9 }), 'track'); // 轨道之间切换仍在轨道 TAB
+
 });
 
 test('细类面板（分区）：R/C/I + 取消分区 + 笔刷，颜色类与当前分区高亮', () => {
