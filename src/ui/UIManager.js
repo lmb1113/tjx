@@ -665,6 +665,9 @@ export class UIManager {
       else if (b.dataset.snapradius !== undefined) on = Math.abs(+b.dataset.snapradius - (app.roadSnapRadius || 0)) < 0.01;
       else if (b.dataset.dirsel !== undefined) on = +b.dataset.dirsel === (app.dirSel | 0);
       else if (b.dataset.lanesel !== undefined) on = +b.dataset.lanesel === (app.laneSel | 0);
+      else if (b.dataset.terrainMode !== undefined) on = (app.terrainMode || 'raise') === b.dataset.terrainMode;
+      else if (b.dataset.terrainRadius !== undefined) on = +b.dataset.terrainRadius === (app.terrainRadius || 3);
+      else if (b.dataset.terrainStrength !== undefined) on = +b.dataset.terrainStrength === (app.terrainStrength || 1);
       b.classList.toggle('on', on);
     });
   }

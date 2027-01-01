@@ -148,3 +148,28 @@ test('细类面板（地块）：包含购买提示与实时摘要容器；地�
   assert.ok(html.includes('256'), '应说明世界 16×16 = 256 块地块');
   assert.ok(subHtmlFor('land', appState({ tool: 'land' })).includes('landInfo'));
 });
+
+test('地形面板按钮在 _syncSubbar 里按 terrainMode / terrainRadius / terrainStrength 同步高亮（点选后「固定选中」）', async () => {
+  // 用户反馈「选了选项但没高亮、像没选中一样」：subbar HTML 生成时带了 on 类，
+  // 但 UIManager._syncSubbar 重新同步所有 .sub-btn 时没有处理 data-terrain-*，把已有的 on 又去掉了。
+  const fs = await import('node:fs');
+  const src = fs.readFileSync(new URL('../src/ui/UIManager.js', import.meta.url), 'utf8');
+  const i0 = src.indexOf('_syncSubbar() {');
+  const i1 = src.indexOf('鼠标指针跟随当前工具', i0);
+  assert.ok(i0 > 0 && i1 > i0, '应能定位 _syncSubbar');
+  const fn = src.slice(i0, i1);
+  assert.ok(/dataset\.terrainMode/.test(fn), '_syncSubbar 应处理 data-terrain-mode');
+  assert.ok(/dataset\.terrainRadius/.test(fn), '_syncSubbar 应处理 data-terrain-radius');
+  assert.ok(/dataset\.terrainStrength/.test(fn), '_syncSubbar 应处理 data-terrain-strength');
+  // 点击处理里改完状态必须调用 syncTool()，以保证高亮立刻刷新
+  const c0 = src.indexOf('btn.dataset.terrainMode');
+  const c1 = src.indexOf('btn.dataset.brush', c0);
+  const clickChunk = src.slice(c0, c1);
+  assert.ok(/app\.terrainMode = btn\.dataset\.terrainMode/.test(clickChunk), '点击地形模式应写入 app.terrainMode');
+  assert.ok(/this\.syncTool\(\)/.test(clickChunk), '修改地形选项后应调用 syncTool() 刷新高亮');
+  // 生成的 HTML 初始即带 on（首帧/面板重开时也高亮）
+  const html = terrainSubHtml(appState({ tool: 'terrain', terrainMode: 'flat', terrainRadius: 8, terrainStrength: 0.5 }));
+  assert.ok(/class="sub-btn tr on"[^>]*data-terrain-mode="flat"/.test(html), '整平应初始高亮');
+  assert.ok(/class="sub-btn on"[^>]*data-terrain-radius="8"/.test(html), '半径 8 应初始高亮');
+  assert.ok(/class="sub-btn on"[^>]*data-terrain-strength="0.5"/.test(html), '强度 弱 应初始高亮');
+});
