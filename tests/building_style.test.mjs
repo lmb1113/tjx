@@ -176,3 +176,46 @@ test('侧立面窗朝 ±x：高层住宅的侧窗贴在侧墙面上（x 在墙�
     }
   }
 });
+
+// ============================================================================
+// 工业烟囱不能悬空：烟囱的底面圆（圆心 + 8 方向采样）必须落在某个「实心屋面/墙体」的水平范围内，
+//   否则模型看起来像烟囱浮在半空（用户截图反馈：i5_0 烟囱 0.38 在厂房 x∈[-0.13,0.33] 之外）。
+//   屋面/墙体件 = 带墙脸色 / 屋面色、且 y 范围覆盖烟囱底面所在高度的部件（墙体 / 屋面片 / 锯齿片 / 女儿墙）。
+// ============================================================================
+const I_STACK = 0x9b9fa6;
+const SOLID_COLS = new Set([0xcfcfc7, 0xc2c5c3, 0xb7bbbf, 0xc9cbc8, 0x959ea8, 0x7a828c]);
+
+test('工业烟囱不能悬空：烟囱底圆必须被墙体/屋面完整托住（不越出屋面边缘）', () => {
+  let checked = 0;
+  for (const k of BLD_MODEL_KEYS) {
+    if (bldModelZone(k) !== 'I') continue;
+    const parts = bldModelParts(k);
+    const stacks = parts.filter((p) => p.col === I_STACK && Math.abs(p.w - p.d) < 1e-6 && p.h >= 4);
+    for (const s of stacks) {
+      checked++;
+      const y0 = s.y - s.h / 2, r = s.w / 2;
+      // 水平实心覆盖：墙面/屋面件，且其 y 范围覆盖烟囱底面（允许 0.3 的穿屋面余量）
+      const solid = parts.filter((q) => q !== s && (q.y - q.h / 2) <= y0 + 0.05 && (q.y + q.h / 2) >= y0 - 0.3 &&
+        SOLID_COLS.has(q.col) && q.w > 0.05 && q.d > 0.05);
+      const N = 16;
+      let miss = 0;
+      for (let i = 0; i < N; i++) {
+        const th = (i / N) * Math.PI * 2;
+        const px = s.x + Math.cos(th) * r, pz = s.z + Math.sin(th) * r;
+        if (!solid.some((q) => Math.abs(px - q.x) <= q.w / 2 + 1e-6 && Math.abs(pz - q.z) <= q.d / 2 + 1e-6)) miss++;
+      }
+      assert.equal(miss, 0, `${k} 烟囱(${s.x.toFixed(2)},${y0.toFixed(1)},${s.z.toFixed(2)}) 底圆有 ${miss}/${N} 个采样点悬空（无屋面/墙体支撑）`);
+    }
+  }
+  assert.ok(checked >= 10, `应检查到所有工业烟囱（实际 ${checked} 个）`);
+});
+
+test('工业烟囱底座在屋面内：i4_0 双烟囱与 i4_0 烟囱底 y 不高于屋面板（不悬在檐口之上）', () => {
+  const parts = bldModelParts('i4_0');
+  const stacks = parts.filter((p) => p.col === I_STACK && Math.abs(p.w - p.d) < 1e-6 && p.h >= 4);
+  assert.equal(stacks.length, 2, 'i4_0 应有 2 座烟囱');
+  for (const s of stacks) {
+    const y0 = s.y - s.h / 2;
+    assert.ok(y0 <= 9.0 + 1e-6, `i4_0 烟囱底面 y=${y0} 应落在屋檐（9.0）处或以下（原 9.4 悬空）`);
+  }
+});

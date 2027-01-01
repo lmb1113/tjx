@@ -1429,7 +1429,7 @@ function buildModelList() {
     // 前院冷却塔 ×2 + 烟囱
     coolingTower(b, -0.28, 0, -0.32, 0.15, 5.6, C.iWall2);
     coolingTower(b, 0.04, 0, -0.32, 0.13, 4.6, C.iWall2);
-    stack(b, 0.34, 6.6, cz + 0.04, 0.085, 14.0, C.iStack, C.iRed);
+    stack(b, 0.30, 6.6, cz + 0.04, 0.085, 14.0, C.iStack, C.iRed);
     pipeX(b, -0.3, 0.3, 3.2, -0.43, 0.035);
     b.box(0.2, 0.6, fr - 0.005, 0.28, 2.5, 0.035, C.iDark);
     rowZ(b, -0.42, -0.08, 2, fr, -1, 5.2, 1.3, C.iWin, { w: 0.095 }); // 只贴在左厂房正立面（右厂房另有窗，不跨两楼之间的缝）
@@ -1441,8 +1441,8 @@ function buildModelList() {
     b.box(0, 0.65, cz, W, 8.35, D, C.iWall1);                      // 檐口 9.0
     bandZ(b, 0, cz, W, D, 9.0, 0.6, C.iRoof, 0.025);
     // 两座高烟囱（穿屋面）
-    stack(b, -0.32, 9.4, cz + 0.02, 0.1, 21.0, C.iStack, C.iRed);  // 30.4
-    stack(b, 0.0, 9.4, cz + 0.02, 0.1, 17.0, C.iStack, C.iRed);    // 26.4
+    stack(b, -0.3, 9.0, cz + 0.02, 0.1, 21.4, C.iStack, C.iRed);   // 30.4（从屋檐 9.0 起，底圆在屋面内）
+    stack(b, 0.0, 9.0, cz + 0.02, 0.1, 17.4, C.iStack, C.iRed);    // 26.4
     // 前院：立罐 + 球罐 + 管廊
     tank(b, 0.32, 0, -0.31, 0.14, 7.0, C.iTank);
     ballTank(b, -0.1, 3.2, -0.34, 0.14, C.iTank);
@@ -1521,7 +1521,7 @@ function buildModelList() {
       b.cyl(x, 3.0, z, 0.115, 0.2, C.iMetal, 10);
     }
     // 大烟囱 + 管廊
-    stack(b, 0.38, 11.4, cz + 0.12, 0.1, 20.0, C.iStack, C.iRed);
+    stack(b, 0.24, 11.4, cz + 0.1, 0.1, 20.0, C.iStack, C.iRed); // 厂房顶（x∈[-0.13,0.33]）之内
     pipeX(b, -0.3, 0.36, 3.6, -0.42, 0.04);
     pipeX(b, -0.3, 0.36, 4.0, -0.42, 0.03);
     pipeRack(b, 0.06, -0.34, 4.0, 4.2);
@@ -1536,7 +1536,7 @@ function buildModelList() {
     b.box(0, 0, cz, 0.92, 0.7, D + 0.02, C.concrete);
     sawtooth(b, 0, 12.6, cz, 0.86, D, 4, 2.2, C.iRoof, C.sky);   // 14.8
     // 大烟囱（穿屋面）
-    stack(b, 0.34, 13.0, cz + 0.05, 0.11, 19.5, C.iStack, C.iRed);
+    stack(b, 0.30, 13.0, cz + 0.05, 0.11, 19.5, C.iStack, C.iRed);
     // 前院储罐 ×2 + 管廊
     tank(b, -0.3, 0, -0.33, 0.14, 7.0, C.iTank);
     tank(b, 0.0, 0, -0.35, 0.12, 5.6, C.iTank);
@@ -1582,7 +1582,7 @@ function buildModelList() {
     pipeX(b, -0.4, 0.42, 3.2, -0.44, 0.04);
     pipeZ(b, -0.42, 0.1, 3.2, 0.4, 0.04);
     b.box(-0.22, 0.6, fr - 0.005, 0.3, 2.6, 0.035, C.iDark);
-    stack(b, 0.38, 9.95, cz + 0.12, 0.07, 10.0, C.iStack, C.iRed);
+    stack(b, 0.26, 9.95, 0.1, 0.07, 10.0, C.iStack, C.iRed); // 落在料仓顶部平台
   });
 
   return M;
