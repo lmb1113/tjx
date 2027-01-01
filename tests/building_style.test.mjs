@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  BLD_MODEL_KEYS, BLD_VARIANTS, bldModelTop, bldModelTags, bldModelZone, bldModelColors,
+  BLD_MODEL_KEYS, BLD_VARIANTS, bldModelTop, bldModelTags, bldModelZone, bldModelColors, bldModelParts,
 } from '../src/render/bldModels.js';
 import { getBldGeometry } from '../src/render/bldModels.js';
 import { MAX_LV } from '../src/sim/constants.js';
@@ -119,6 +119,60 @@ test('等级越高体量越大：同区最大楼高与平均顶点数随等级�
       assert.ok(mx > prevH, `${z}${lv} 最大楼高应高于 ${lv - 1} 级：${mx} vs ${prevH}`);
       assert.ok(av > prevV, `${z}${lv} 平均顶点数应高于 ${lv - 1} 级：${av.toFixed(0)} vs ${prevV.toFixed(0)}`);
       prevH = mx; prevV = av;
+    }
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 回归：住宅/厂房侧立面窗曾被误用「朝 ±z 立面」的窗函数（floorsZ）来画 ——
+//   侧立面窗应朝 ±x，却把窗画到了 z=±(半楼宽) 的「正面外沿」上，结果楼侧面悬着一排突兀的窗户。
+//   审计规则：每个窗色部件（薄 z 或薄 x 的玻璃条）都必须紧贴某个实体墙/楼体部件（在其表面 0.08 内
+//   且背靠的墙覆盖自己的矩形范围）—— 找不到背靠墙的 = 悬空窗。
+// ---------------------------------------------------------------------------
+const WIN_COLS = new Set([0x7d9db6, 0x5f7f99, 0x8fbcdc, 0x648fae, 0x86a7bd, 0x6f98b8, 0x3d5873]);
+function floatingWindows(key) {
+  const parts = bldModelParts(key);
+  const solids = parts.filter((p) => !WIN_COLS.has(p.col));
+  const bad = [];
+  for (const w of parts) {
+    if (!WIN_COLS.has(w.col)) continue;
+    const wy0 = w.y - w.h / 2, wy1 = w.y + w.h / 2;
+    const thinZ = w.d < 0.03, thinX = w.w < 0.03;
+    if (!thinZ && !thinX) continue; // 玻璃体块（幕墙/门厅）不算窗条
+    let ok = false;
+    for (const s of solids) {
+      const sx0 = s.x - s.w / 2, sx1 = s.x + s.w / 2, sy0 = s.y - s.h / 2, sy1 = s.y + s.h / 2;
+      const sz0 = s.z - s.d / 2, sz1 = s.z + s.d / 2;
+      if (thinZ) {
+        if (w.x >= sx0 - 1e-6 && w.x <= sx1 + 1e-6 && wy0 >= sy0 - 1e-6 && wy1 <= sy1 + 1e-6
+          && sz0 - 0.08 <= w.z && w.z <= sz1 + 0.08) { ok = true; break; }
+      } else {
+        if (w.z >= sz0 - 1e-6 && w.z <= sz1 + 1e-6 && wy0 >= sy0 - 1e-6 && wy1 <= sy1 + 1e-6
+          && sx0 - 0.08 <= w.x && w.x <= sx1 + 0.08) { ok = true; break; }
+      }
+    }
+    if (!ok) bad.push(w);
+  }
+  return bad;
+}
+
+test('住宅/厂房立面窗都贴在墙上：没有悬空的一排窗（侧立面窗必须朝 ±x 贴在侧墙，不能画到正面外沿）', () => {
+  for (const k of ['r2_0', 'r3_0', 'r3_1', 'r4_0', 'r4_1', 'r5_0', 'r5_2', 'i3_2']) {
+    const bad = floatingWindows(k);
+    assert.equal(bad.length, 0, `${k} 有 ${bad.length} 扇悬空窗：${bad.slice(0, 3).map((w) => `(${w.x.toFixed(2)},${w.y.toFixed(1)},${w.z.toFixed(2)})`).join(' ')}`);
+  }
+  // 全库体检：除「凸出玻璃门厅」（c3_1 中央玻璃盒子）外不应有悬空窗
+  const badKeys = BLD_MODEL_KEYS.filter((k) => floatingWindows(k).length > 0);
+  assert.deepEqual(badKeys, ['c3_1'], `悬空窗只允许出现在凸出玻璃门厅 c3_1（实际：${badKeys.join(',')}）`);
+});
+
+test('侧立面窗朝 ±x：高层住宅的侧窗贴在侧墙面上（x 在墙外 0.006~0.03 内），不是画到 z 正面外沿', () => {
+  for (const [k, wallX] of [['r3_0', 0.41], ['r4_0', 0.3], ['r5_0', 0.31]]) {
+    const side = bldModelParts(k).filter((p) => WIN_COLS.has(p.col) && p.w < 0.03);
+    assert.ok(side.length > 0, `${k} 应有侧立面窗`);
+    for (const w of side) {
+      assert.ok(Math.abs(w.x) > wallX - 0.05 && Math.abs(w.x) < wallX + 0.05, `${k} 侧窗 x=${w.x.toFixed(2)} 应贴侧墙 x≈±${wallX}`);
+      assert.ok(Math.abs(w.z) < 0.35, `${k} 侧窗 z=${w.z.toFixed(2)} 应在楼体进深内（不能跑到正面外沿）`);
     }
   }
 });

@@ -131,6 +131,11 @@ function floorsZ(b, x0, x1, n, zf, dir, y0, nf, step, h, col = C.win, o = {}) {
   for (let f = 0; f < nf; f++) rowZ(b, x0, x1, n, zf, dir, y0 + f * step, h, col, o);
 }
 
+/** 多层整排侧窗（朝 ±x 的立面）：z∈[z0,z1] 均分 n 扇 —— 与 floorsZ 对应（z 向立面用 floorsZ，x 向立面用 floorsX） */
+function floorsX(b, z0, z1, n, xf, dir, y0, nf, step, h, col = C.win, o = {}) {
+  for (let f = 0; f < nf; f++) rowX(b, z0, z1, n, xf, dir, y0 + f * step, h, col, o);
+}
+
 /** 环绕楼体一圈的横向带（檐口 / 腰线 / 窗槛墙）：y 为带底面高度（世界单位），h 为高度 */
 function bandZ(b, cx, cz, w, d, y, h, col, t = 0.03) {
   b.box(cx, y, cz - d / 2 - t / 2, w + 2 * t, h, t, col);
@@ -471,7 +476,7 @@ function buildModelList() {
     balconyBands(b, -0.34, 0.34, fr, f0, nf, st);
     floorsZ(b, -0.32, 0.32, 6, fr, -1, f0 + 1.25, nf, st, 1.4, C.win, { w: 0.075, frame: C.white, sill: C.rTrim });
     // 侧立面窗（两列）
-    for (const sgn of [-1, 1]) floorsZ(b, cz - 0.24, cz + 0.2, 2, sgn * W / 2, sgn, f0 + 1.25, nf, st, 1.35, C.win, { w: 0.08, sill: C.rTrim });
+    for (const sgn of [-1, 1]) floorsX(b, cz - 0.24, cz + 0.2, 2, sgn * W / 2, sgn, f0 + 1.25, nf, st, 1.35, C.win, { w: 0.08, sill: C.rTrim });
     // 底层入口：雨棚 + 柱 + 门 + 台阶
     b.box(0, 3.15, fr - 0.13, 0.36, 0.16, 0.26, C.rTrim);
     b.box(-0.15, 0, fr - 0.24, 0.05, 3.15, 0.05, C.rTrim);
@@ -565,7 +570,7 @@ function buildModelList() {
     // 通长阳台带 + 每层整排窗 + 两列侧窗
     balconyBands(b, -0.4, 0.4, fr, f0, nf, st);
     floorsZ(b, -0.37, 0.37, 6, fr, -1, f0 + 1.35, nf, st, 1.45, C.win, { w: 0.075, frame: C.white, sill: C.rTrim });
-    for (const sgn of [-1, 1]) floorsZ(b, cz - 0.27, cz + 0.23, 2, sgn * W / 2, sgn, f0 + 1.35, nf, st, 1.4, C.win, { w: 0.08, sill: C.rTrim });
+    for (const sgn of [-1, 1]) floorsX(b, cz - 0.27, cz + 0.23, 2, sgn * W / 2, sgn, f0 + 1.35, nf, st, 1.4, C.win, { w: 0.08, sill: C.rTrim });
     // 入口雨棚 + 柱 + 门
     b.box(0, 3.3, fr - 0.12, 0.5, 0.18, 0.24, C.rTrim);
     b.box(-0.22, 0, fr - 0.23, 0.055, 3.3, 0.055, C.rTrim);
@@ -598,7 +603,7 @@ function buildModelList() {
     const tfr = tz - td / 2;
     balconyBands(b, -tw / 2 + 0.03, tw / 2 - 0.03, tfr, ty, nf, st, { dep: 0.12 });
     floorsZ(b, -tw / 2 + 0.05, tw / 2 - 0.05, 4, tfr, -1, ty + 1.35, nf, st, 1.4, C.win, { w: 0.07, frame: C.white, sill: C.rTrim });
-    for (const sgn of [-1, 1]) floorsZ(b, tz - td / 2 + 0.06, tz + td / 2 - 0.06, 2, sgn * tw / 2, sgn, ty + 1.35, nf, st, 1.35, C.win, { w: 0.075, sill: C.rTrim });
+    for (const sgn of [-1, 1]) floorsX(b, tz - td / 2 + 0.06, tz + td / 2 - 0.06, 2, sgn * tw / 2, sgn, ty + 1.35, nf, st, 1.35, C.win, { w: 0.075, sill: C.rTrim });
     // 塔楼冠顶 + 水箱 + 天线
     bandZ(b, 0, tz, tw, td, ty + th, 0.36, C.rTrim, 0.03);
     parapet(b, 0, tz, tw, td, ty + th + 0.36, 0.72, C.rTrim, 0.05);
@@ -678,7 +683,7 @@ function buildModelList() {
     const mfr = mz - md / 2;
     balconyBands(b, -0.27, 0.27, mfr, my, mnf, st, { dep: 0.12 });
     floorsZ(b, -0.26, 0.26, 4, mfr, -1, my + 1.3, mnf, st, 1.35, C.win, { w: 0.068, frame: C.white, sill: C.rTrim });
-    for (const sgn of [-1, 1]) floorsZ(b, mz - 0.24, mz + 0.24, 2, sgn * mw / 2, sgn, my + 1.3, mnf, st, 1.3, C.win, { w: 0.072, sill: C.rTrim });
+    for (const sgn of [-1, 1]) floorsX(b, mz - 0.24, mz + 0.24, 2, sgn * mw / 2, sgn, my + 1.3, mnf, st, 1.3, C.win, { w: 0.072, sill: C.rTrim });
     bandZ(b, 0, mz, mw, md, my + mh, 0.36, C.rTrim, 0.03);
     // 上段
     const uz = cz + 0.04, uw = 0.44, ud = 0.42, uy = my + mh, unf = 4, uh = unf * st + 0.6; // 10.2
@@ -711,7 +716,7 @@ function buildModelList() {
     floorsZ(b, -0.36, -0.08, 2, tfr, -1, b0 + 1.3, nfA, st, 1.35, C.win, { w: 0.065, frame: C.white, sill: C.rTrim });
     floorsZ(b, 0.08, 0.36, 2, tfr, -1, b0 + 1.3, nfB, st, 1.35, C.win, { w: 0.065, frame: C.white, sill: C.rTrim });
     for (const [tx, tf] of [[-0.22, nfA], [0.22, nfB]]) {
-      for (const sgn of [-1, 1]) floorsZ(b, cz - 0.18, cz + 0.18, 1, tx + sgn * 0.17, sgn, b0 + 1.3, tf, st, 1.3, C.win, { w: 0.075, sill: C.rTrim });
+      for (const sgn of [-1, 1]) floorsX(b, cz - 0.18, cz + 0.18, 1, tx + sgn * 0.17, sgn, b0 + 1.3, tf, st, 1.3, C.win, { w: 0.075, sill: C.rTrim });
     }
     // 空中连廊（两塔之间）
     b.box(0, b0 + 3 * st, cz, 0.16, 1.8, 0.24, C.rTrim);
@@ -766,7 +771,7 @@ function buildModelList() {
     const mfr = mz - md / 2;
     balconyBands(b, -0.28, 0.28, mfr, my, mnf, st, { dep: 0.12 });
     floorsZ(b, -0.27, 0.27, 4, mfr, -1, my + 1.3, mnf, st, 1.35, C.win, { w: 0.068, frame: C.white, sill: C.rTrim });
-    for (const sgn of [-1, 1]) floorsZ(b, mz - 0.25, mz + 0.25, 2, sgn * mw / 2, sgn, my + 1.3, mnf, st, 1.3, C.win, { w: 0.072, sill: C.rTrim });
+    for (const sgn of [-1, 1]) floorsX(b, mz - 0.25, mz + 0.25, 2, sgn * mw / 2, sgn, my + 1.3, mnf, st, 1.3, C.win, { w: 0.072, sill: C.rTrim });
     bandZ(b, 0, mz, mw, md, my + mh, 0.38, C.rTrim, 0.03);
     const uz = cz + 0.04, uw = 0.46, ud = 0.44, uy = my + mh, unf = 5, uh = unf * st + 1.2; // 13.45
     b.box(0, uy, uz, uw, uh, ud, C.rWall2);
@@ -818,7 +823,7 @@ function buildModelList() {
     floorsZ(b, -0.39, -0.09, 3, tfr, -1, b0 + 1.3, nfA, st, 1.35, C.win, { w: 0.065, frame: C.white, sill: C.rTrim });
     floorsZ(b, 0.09, 0.39, 3, tfr, -1, b0 + 1.3, nfB, st, 1.35, C.win, { w: 0.065, frame: C.white, sill: C.rTrim });
     for (const [tx, tf] of [[-0.24, nfA], [0.24, nfB]]) {
-      for (const sgn of [-1, 1]) floorsZ(b, cz - 0.2, cz + 0.2, 1, tx + sgn * 0.18, sgn, b0 + 1.3, tf, st, 1.3, C.win, { w: 0.075, sill: C.rTrim });
+      for (const sgn of [-1, 1]) floorsX(b, cz - 0.2, cz + 0.2, 1, tx + sgn * 0.18, sgn, b0 + 1.3, tf, st, 1.3, C.win, { w: 0.075, sill: C.rTrim });
     }
     // 空中花园连廊（玻璃 + 顶部绿化）
     const gy = b0 + 3 * st;
@@ -1427,7 +1432,7 @@ function buildModelList() {
     stack(b, 0.34, 6.6, cz + 0.04, 0.085, 14.0, C.iStack, C.iRed);
     pipeX(b, -0.3, 0.3, 3.2, -0.43, 0.035);
     b.box(0.2, 0.6, fr - 0.005, 0.28, 2.5, 0.035, C.iDark);
-    rowZ(b, -0.42, 0.06, 3, fr, -1, 5.2, 1.3, C.iWin, { w: 0.095 });
+    rowZ(b, -0.42, -0.08, 2, fr, -1, 5.2, 1.3, C.iWin, { w: 0.095 }); // 只贴在左厂房正立面（右厂房另有窗，不跨两楼之间的缝）
   });
 
   add('i4_0', 'I', 4, ['stack', 'tank', 'balltank', 'pipe'], (b) => {
@@ -1593,6 +1598,15 @@ for (const m of MODEL_LIST) META[m.key] = m;
 export function bldModelTags(key) { return (META[key] && META[key].tags) || []; }
 /** 模型所属分区（'R' | 'C' | 'I'） */
 export function bldModelZone(key) { return META[key] ? META[key].zone : null; }
+
+/** 模型的全部部件（供测试审计：窗/墙/阳台贴附关系） */
+export function bldModelParts(key) {
+  const m = META[key];
+  if (!m) return [];
+  const b = makeBuilder();
+  m.fn(b);
+  return b.parts;
+}
 
 /** 模型用到的颜色集合（十六进制），便于测试 / 说明 */
 export function bldModelColors(key) {
