@@ -101,3 +101,39 @@ test('风电是单台风力发电机（不是一组多台）：单座塔筒 + �
   // ④ 不越界
   for (let lv = 1; lv <= 3; lv++) assert.equal(facilityOutliers('CLEANPOWER', lv, 0.75).length, 0, `L${lv} 部件不应越出占地`);
 });
+
+// ============================================================================
+// 消防站内嵌消防车必须与路网上行驶的消防车同款同比例：
+//   此前站内消防车是手搭的大方块车（世界尺寸约 2.0×2.6×5.0），而路网消防车模型按 0.5 缩放只有
+//   1.16×1.51×3.09 —— 站内车大 1.6 倍，看起来比例不对。现改为直接复用 vehModels.firetruck 几何（0.5 缩放）。
+// ============================================================================
+test('消防站内嵌消防车与路网消防车同款同比例（复用 vehModels 几何，0.5 缩放）', async () => {
+  const { getVehicleGeometry, vehicleBounds } = await import('../src/render/vehModels.js');
+  const vb = vehicleBounds('firetruck');
+  const truckL = vb.l * 0.5, truckH = vb.h * 0.5, truckW = vb.w * 0.5;
+  // 站内第一辆车的范围（FIRE：fx=-5.2, fz=4.6；车头 -z，长 3.09 → z∈[3.11,6.2]）
+  // 注意避开旁边的旗杆（FIRE 的旗杆在 x=-5.8, z=5.8）与训练塔：只取车体宽度范围内的顶点
+  for (const [key, x0, x1, z0, z1] of [['FIRE', -5.6, -4.4, 3.0, 6.4], ['FIRE_STATION', -8.2, -6.6, 3.6, 7.0]]) {
+    const g = getFacilityGeometry(key, 1);
+    const p = g.attributes.position;
+    let ymin = 1e9, ymax = -1e9, zmin = 1e9, zmax = -1e9, xmin = 1e9, xmax = -1e9, n = 0;
+    for (let i = 0; i < p.count; i++) {
+      const x = p.getX(i), y = p.getY(i), z = p.getZ(i);
+      if (x >= x0 && x <= x1 && z >= z0 && z <= z1 && y >= 0.3) {
+        n++;
+        ymin = Math.min(ymin, y); ymax = Math.max(ymax, y);
+        zmin = Math.min(zmin, z); zmax = Math.max(zmax, z);
+        xmin = Math.min(xmin, x); xmax = Math.max(xmax, x);
+      }
+    }
+    assert.ok(n > 500, `${key} 停车区应有消防车几何（顶点 ${n}）`);
+    assert.ok(Math.abs((zmax - zmin) - truckL) < 0.1, `${key} 站内消防车长度应与路网消防车一致（${(zmax - zmin).toFixed(2)} vs ${truckL.toFixed(2)}）`);
+    // 车体高度：只统计「密集」的低区顶点（y<2.5）——避开旗杆/灯柱等细杆件穿插在车位上方的少数顶点
+    let lowMax = 0;
+    for (let i = 0; i < p.count; i++) {
+      const x = p.getX(i), y = p.getY(i), z = p.getZ(i);
+      if (x >= x0 && x <= x1 && z >= z0 && z <= z1 && y >= 0.3 && y < 2.5) lowMax = Math.max(lowMax, y);
+    }
+    assert.ok(Math.abs((lowMax - ymin) - truckH) < 0.15, `${key} 站内消防车高度应与路网消防车同比例（${(lowMax - ymin).toFixed(2)} vs ${truckH.toFixed(2)}）`);
+  }
+});

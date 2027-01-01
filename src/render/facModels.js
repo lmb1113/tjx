@@ -4,7 +4,8 @@
 // 渲染层按 (key, lv) 取合并后的 BufferGeometry，挂到设施组上；升级 / 扩建时自动换成高一级模型。
 // 等级差异（lv = 1..3）表现为：扩建附属建筑 / 增加池体、机组、股道、泊位、风机、储罐等，体量与高度同步上升。
 import * as THREE from 'three';
-import { CELL, FAC_BY_KEY, FAC_MAX_LV } from '../sim/constants.js';
+import { CELL, FAC_BY_KEY, FAC_MAX_LV, VEHICLE_DEF } from '../sim/constants.js';
+import { getVehicleGeometry } from './vehModels.js';
 
 const G_BOX = new THREE.BoxGeometry(1, 1, 1);
 const G_CYL = new THREE.CylinderGeometry(0.5, 0.5, 1, 12);
@@ -77,6 +78,8 @@ function makeBuilder() {
     rc: (x, yc, z, w, h, d, col, ry = 0, rz = 0, rx = 0) => parts.push({ g: G_BOX, x, y: yc, z, w, h, d, col, rx, ry, rz }),
     /** 球体（中心 y） */
     sph: (x, yc, z, w, h, d, col) => parts.push({ g: G_SPHERE, x, y: yc, z, w, h, d, col, rx: 0, ry: 0, rz: 0 }),
+    /** 路网车辆模型（与路上行驶的同一几何、同一 0.5 缩放；自带顶点色）：(x, 落地 y, z)，ry 旋转（车头本地 -z） */
+    veh: (kind, x, y, z, ry = 0, scale = 0.5) => parts.push({ g: getVehicleGeometry(kind), x, y, z, w: scale, h: scale, d: scale, own: true, tint: kind, rx: 0, ry, rz: 0 }),
   };
   return b;
 }
@@ -106,14 +109,21 @@ function mergeParts(parts) {
     m4.compose(v.set(p.x, p.y, p.z), q, s.set(p.w, p.h, p.d));
     nm.getNormalMatrix(m4);
     const gp = g.attributes.position, gn = g.attributes.normal;
-    const c = hexCol(p.col);
+    const gc = p.own && g.attributes.color ? g.attributes.color : null;
+    // 路网车辆几何的「车身」顶点是白色，靠实例色染成车型基色（VEHICLE_DEF.color）；这里同样乘上去
+    const tint = p.own && p.tint && VEHICLE_DEF[p.tint] ? hexCol(VEHICLE_DEF[p.tint].color) : null;
+    const c = gc ? null : hexCol(p.col);
     for (let i = 0; i < gp.count; i++) {
       v.fromBufferAttribute(gp, i).applyMatrix4(m4);
       pos[(off + i) * 3] = v.x; pos[(off + i) * 3 + 1] = v.y; pos[(off + i) * 3 + 2] = v.z;
       if (v.y > top) top = v.y;
       v.fromBufferAttribute(gn, i).applyMatrix3(nm).normalize();
       nrm[(off + i) * 3] = v.x; nrm[(off + i) * 3 + 1] = v.y; nrm[(off + i) * 3 + 2] = v.z;
-      col[(off + i) * 3] = c[0]; col[(off + i) * 3 + 1] = c[1]; col[(off + i) * 3 + 2] = c[2];
+      if (gc) {
+        const tr = tint ? tint[0] : 1, tg = tint ? tint[1] : 1, tb = tint ? tint[2] : 1;
+        col[(off + i) * 3] = gc.getX(i) * tr; col[(off + i) * 3 + 1] = gc.getY(i) * tg; col[(off + i) * 3 + 2] = gc.getZ(i) * tb;
+      }
+      else { col[(off + i) * 3] = c[0]; col[(off + i) * 3 + 1] = c[1]; col[(off + i) * 3 + 2] = c[2]; }
     }
     off += gp.count;
     g.dispose();
@@ -924,18 +934,11 @@ function mFire(b, S, lv) {
     b.box(tx + 1.43, 0.7 + k * 1.4, tz, 0.08, 0.8, 1.4, C.dark);
   }
   b.box(tx, 0.18 + th + 0.24, tz, 0.12, 1.6, 0.12, C.steel);
-  // 消防车（2 辆）
+  // 消防车（2 辆）：直接用路网行驶的同一款消防车模型（vehModels.firetruck，0.5 缩放）——
+  //   站内停放与出警上路的车比例一致（此前是手搭的大方块车，比路网车大 1.6 倍，比例不对）
   for (let k = 0; k < 2; k++) {
     const fx = -5.2 + k * 3.4, fz = 4.6;
-    b.box(fx, 0.2, fz, 2.0, 2.1, 5.0, C.red);
-    b.box(fx, 1.9, fz - 1.4, 1.9, 0.6, 1.5, C.glass);
-    b.box(fx, 2.2, fz + 0.4, 1.7, 0.42, 2.4, C.white);
-    b.box(fx, 2.62, fz - 0.6, 0.9, 0.2, 0.3, C.blue);
-    b.box(fx, 0.5, fz + 2.55, 1.9, 0.4, 0.16, C.steel);
-    for (const lz of [-1.6, 1.5]) for (const lx of [-1.02, 1.02]) b.box(fx + lx, 0.14, fz + lz, 0.22, 0.7, 0.8, C.black);
-    // 云梯（车顶）
-    b.rc(fx, 2.7, fz + 0.6, 0.5, 0.14, 4.2, C.metal, 0, 0, 0.06);
-    for (let j = 0; j < 5; j++) b.box(fx, 2.82, fz - 1.2 + j * 0.9, 0.56, 0.08, 0.1, C.steel);
+    b.veh('firetruck', fx, 0.2, fz);
   }
   flagPole(b, -5.8, 5.8, 4.4, C.metal, C.red);
   for (let k = 0; k < 3; k++) tree(b, 2.0 + k * 1.9, -5.8, 0.78, k % 2, 0.16);
@@ -985,21 +988,8 @@ function mFireStation(b, S, lv) {
   b.box(2.6, 0.18, -6.4, 2.4, 2.0, 2.6, C.wall2);
   b.box(2.6, 2.18, -6.4, 2.6, 0.18, 2.8, C.roofD);
   b.box(2.6, 0.9, -7.73, 1.6, 0.9, 0.08, C.dark);
-  // 消防车 3 辆 + 举高车
-  for (let k = 0; k < 3; k++) {
-    const fx = -7.4 + k * 3.0, fz = 5.2;
-    b.box(fx, 0.2, fz, 2.1, 2.2, 5.2, C.red);
-    b.box(fx, 2.0, fz - 1.4, 2.0, 0.62, 1.5, C.glass);
-    b.box(fx, 2.3, fz + 0.4, 1.8, 0.42, 2.4, C.white);
-    b.box(fx, 2.74, fz - 0.6, 0.9, 0.2, 0.3, C.blue);
-    b.box(fx, 0.5, fz + 2.66, 2.0, 0.4, 0.16, C.steel);
-    for (const lz of [-1.65, 1.55]) for (const lx of [-1.08, 1.08]) b.box(fx + lx, 0.14, fz + lz, 0.22, 0.74, 0.84, C.black);
-    if (k === 2) { // 举高臂
-      b.rc(fx, 3.1, fz + 0.8, 0.56, 0.16, 5.0, C.metal, 0, 0, 0.16);
-      b.rc(fx, 3.9, fz + 2.2, 0.5, 0.16, 3.4, C.metal, 0, 0, -0.3);
-      b.box(fx, 3.4, fz + 3.8, 0.9, 0.7, 1.2, C.steel);
-    }
-  }
+  // 消防车 3 辆：与路网同一款消防车模型（0.5 缩放，车顶自带云梯）
+  for (let k = 0; k < 3; k++) b.veh('firetruck', -7.4 + k * 3.0, 0.2, 5.2);
   if (lv >= 2) { // 训练场（跑道 + 障碍）
     b.box(0.8, 0.14, 8.2, 6.4, 0.06, 4.6, C.asphalt);
     b.box(0.8, 0.22, 8.2, 5.8, 0.05, 4.0, C.dark);
