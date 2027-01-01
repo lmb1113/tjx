@@ -1,21 +1,25 @@
 // 道路纵断面（纵坡）与隧道：把路网压成连续可行驶的坡道，并让地形配合削填
 // ---------------------------------------------------------------------------
-// 背景：此前道路只是「每格一块水平平板、按 hgt 贴地」，遇到坡地会出两个问题：
+// 背景：道路只是「每格一块平板、按 hgt 贴地」，遇到坡地会出两个问题：
 //   ① 相邻格的平板高度突变 → 路面断开成一串台阶/悬空板；
-//   ② 平板在格内是水平的，只有格心贴地 → 斜插进山坡里，路面与车道线被地形埋掉。
+//   ② 路格比周围地形低/高却被山坡斜插进来 → 路面与车道线被地形埋掉。
 // 现在的规则（参考《城市：天际线》的修路）：
-//   1) 每条道路有一条**连续的路面高程**（roadDeck[i]，世界单位）。相邻两格高差不得超过
-//      GRADE.maxGrade（≈12.5% 纵坡）—— 超过时自动**削方/填方**：削低山坡、垫高低处，
-//      地形（hgt）跟着路基改，路面永远露出来。
-//   2) 削填只影响路基走廊：路格本身压到设计线，两侧按 GRADE.cutPad / fillPad 横向放坡
-//      过渡回原地形（放坡斜率 ≤ GRADE.sideSlope）。每格削填量记在 roadCutFill[]（>0 削方，<0 填方）。
+//   1) 每条道路有一条**连续的路面设计高程**（roadDeck[i]，世界单位）。
+//      求解 = 带硬约束的平滑最小二乘（POCS 投影）：
+//        每轮 (a) 沿路网做拉普拉斯平滑（把自然地形的小起伏抹成顺直坡道，避免锯齿/尖峰坡）
+//             (b) 向自然地形松弛（尽量贴地）
+//             (c) 相邻两格高差投影到 ±GRADE.maxGrade（≈12.5% 纵坡上限）
+//      平滑这一步很关键：没有它时，路面会跟着每一格地形噪声抖动，坡顶变成尖峰，
+//      削填只在峰顶那一格发生、周边山体照样高过路面 → 看着还是把路埋了。
+//   2) 路基（削填）：
+//        · 路格本身压到设计高程（hgt = deck）；
+//        · 路肩环（与路格 8 邻接的一圈，GRADE.shoulder 宽）也整平到设计高程 ——
+//          形成路基平台，地形网格在线格附近不会因山坡而抬高；
+//        · 再向外按边坡坡度（≤ GRADE.sideSlope）逐步过渡回自然地形（band 圈内）；
+//      每格削填量记在 roadCutFill[]（>0 削方，<0 填方）。
 //   3) 若某格山体高出设计路面超过 GRADE.cutMax（挖方太深、削不动）→ 该格改为**隧道**
-//      （roadTunnel=1）：山体不动，路面埋在山体下，两端洞口衔接；隧道格不参与削填。
-//
-// 算法：纵断面 = 带硬约束的最小二乘（POCS 投影）：
-//   y 初值 = 自然地形；每轮 (a) 向自然地形松弛、(b) 把相邻两格高差投影到 ±maxGrade 内；
-//   收敛后得到「尽量贴地、又满足纵坡上限」的连续曲线。再做削填/隧道判定并写回地形。
-// 幂等：_gradeNat 记录每次计算前的自然地形、_gradeDelta 记录本次削填量；
+//      （roadTunnel=1）：山体不动，路面埋在山体下，两端洞口衔接；隧道格不参与削填/路肩。
+// 幂等：_gradeNat 记录自然地形快照、_gradeDelta 记录本次削填量；
 //   下次重算时先把上次改动还原（仅当 hgt 仍是改过的值，避免覆盖外部直接改写），再从自然地形重算。
 // 纯逻辑（不依赖 THREE / DOM），可在 Node 中直接测试。
 
@@ -59,42 +63,58 @@ export function buildRoadGrade(city) {
   ungradeRoads(city);
   for (let k = 0; k < L.length; k++) nat[L[k]] = city.hgt[L[k]];
 
-  // 2) 收集参与格（地面道路/轨道）
+  // 2) 收集参与格（地面道路/轨道；水域不参与——水上只能高架）
   const idx = city._gradeIdx || (city._gradeIdx = new Int32Array(N).fill(-1));
   const cells = [];
   for (let k = 0; k < L.length; k++) idx[L[k]] = -1;
   for (let k = 0; k < L.length; k++) {
     const i = L[k];
     if (!city._mapOwned(i) || !gradeCell(city, i)) continue;
+    if (city.terrain[i] === 2) continue; // 水域：保持自然，不参与纵断面
     idx[i] = cells.length;
     cells.push(i);
   }
   const n = cells.length;
-  const wet = (i) => city.terrain[i] === 2; // 水域不削填（水上只能高架）
+  city.roadDeck.fill(-999);
+  city.roadTunnel.fill(0);
+  city.roadCutFill.fill(0);
+  if (n === 0) { city.roadGradeSig = 0; return; }
 
-  // 3) 纵断面 POCS：松弛向自然地形 + 坡度硬约束投影
-  const y = city._gradeY || (city._gradeY = new Float32Array(N));
-  for (let k = 0; k < n; k++) y[k] = nat[cells[k]];
+  // 3) 纵断面 POCS：拉普拉斯平滑 + 向自然地形松弛 + 纵坡硬约束投影
+  //    邻接只走 4 邻（上下左右）的路格 —— 沿道路方向平滑，路口/网格交会处自然过渡
   const adj = city._gradeAdj || (city._gradeAdj = []);
   adj.length = 0;
-  for (let k = 0; k < n; k++) adj.push(null);
   for (let k = 0; k < n; k++) {
     const i = cells[k];
-    const x = i % GRID, yy = (i / GRID) | 0;
-    let list = null;
-    if (x > 0 && idx[i - 1] >= 0) (list || (adj[k] = [])).push(idx[i - 1]);
-    if (x < GRID - 1 && idx[i + 1] >= 0) (list || (adj[k] = [])).push(idx[i + 1]);
-    if (yy > 0 && idx[i - GRID] >= 0) (list || (adj[k] = [])).push(idx[i - GRID]);
-    if (yy < GRID - 1 && idx[i + GRID] >= 0) (list || (adj[k] = [])).push(idx[i + GRID]);
+    const x = i % GRID, y = (i / GRID) | 0;
+    let a = null;
+    if (x > 0 && idx[i - 1] >= 0) (a || (a = [])).push(idx[i - 1]);
+    if (x < GRID - 1 && idx[i + 1] >= 0) (a || (a = [])).push(idx[i + 1]);
+    if (y > 0 && idx[i - GRID] >= 0) (a || (a = [])).push(idx[i - GRID]);
+    if (y < GRID - 1 && idx[i + GRID] >= 0) (a || (a = [])).push(idx[i + GRID]);
+    adj.push(a);
   }
+  const y = city._gradeY || (city._gradeY = new Float32Array(N));
+  const z = city._gradeZ || (city._gradeZ = new Float32Array(N));
+  for (let k = 0; k < n; k++) y[k] = nat[cells[k]];
   const G = GRADE.maxGrade;
   const relax = GRADE.relax;
+  const smooth = GRADE.smooth;
   for (let it = 0; it < (GRADE.iters | 0); it++) {
-    for (let k = 0; k < n; k++) {
-      const i = cells[k];
-      if (wet(i)) { y[k] = nat[i]; continue; }
-      y[k] += relax * (nat[i] - y[k]);
+    // (a) 平滑：向邻格均值靠拢（抹平逐格地形噪声，坡道顺直、不出现尖峰）
+    if (smooth > 0) {
+      for (let k = 0; k < n; k++) {
+        const a = adj[k];
+        if (!a) { z[k] = y[k]; continue; }
+        let s = 0;
+        for (let q = 0; q < a.length; q++) s += y[a[q]];
+        z[k] = y[k] + smooth * (s / a.length - y[k]);
+      }
+      for (let k = 0; k < n; k++) y[k] = z[k];
     }
+    // (b) 向自然地形松弛（尽量贴地：高则削、低则填）
+    for (let k = 0; k < n; k++) y[k] += relax * (nat[cells[k]] - y[k]);
+    // (c) 纵坡硬约束：相邻高差 ≤ G（双扫：正向 + 反向）
     for (let pass = 0; pass < 2; pass++) {
       for (let k = 0; k < n; k++) {
         const a = adj[k]; if (!a) continue;
@@ -116,75 +136,156 @@ export function buildRoadGrade(city) {
   }
 
   // 4) 写回 roadDeck：逐格判隧道（挖方太深 → 不削山，改隧道）
-  city.roadDeck.fill(-999);
-  city.roadTunnel.fill(0);
-  city.roadCutFill.fill(0);
   const tunnel = city.roadTunnel;
   for (let k = 0; k < n; k++) {
     const i = cells[k];
     const deck = y[k];
     city.roadDeck[i] = deck;
-    const cut = nat[i] - deck; // >0：山体高出路面（要削）
-    if (!wet(i) && cut > GRADE.cutMax) tunnel[i] = 1; // 隧道：山体保留
+    if (nat[i] - deck > GRADE.cutMax) tunnel[i] = 1; // 隧道：山体保留
   }
-
-  // 5) 削填影响范围：路格压到设计线；两侧按放坡过渡回原地形（取最近路格的影响）
-  const padC = GRADE.cutPad, padF = GRADE.fillPad, sideSlope = GRADE.sideSlope;
-  const padDist = city._gradePadX || (city._gradePadX = new Float32Array(N));
-  const padDelta = city._gradePadD || (city._gradePadD = new Float32Array(N));
-  for (let k = 0; k < L.length; k++) { padDist[L[k]] = 1e9; padDelta[L[k]] = 0; }
-  for (let k = 0; k < n; k++) {
-    const i = cells[k];
-    if (tunnel[i]) continue;
-    const deck = y[k];
-    const cut = nat[i] - deck;
-    if (Math.abs(cut) < 1e-4) continue;
-    city.roadCutFill[i] = cut;
-    const cx = i % GRID, cy = (i / GRID) | 0;
-    const pad = cut > 0 ? padC : padF;
-    const R = Math.max(1, Math.ceil(pad));
-    for (let dy = -R; dy <= R; dy++) {
-      for (let dx = -R; dx <= R; dx++) {
-        if (!dx && !dy) continue;
-        const d = Math.hypot(dx, dy);
-        if (d > pad) continue;
-        const nx = cx + dx, ny = cy + dy;
-        if (nx < 0 || ny < 0 || nx >= GRID || ny >= GRID) continue;
-        const j = ny * GRID + nx;
-        if (!city._mapOwned(j)) continue;
-        if (idx[j] >= 0) continue; // 路格由设计线直接决定
-        if (d < padDist[j]) {
-          padDist[j] = d;
-          const w = 1 - d / pad; // 0..1：离路越远影响越小
-          const maxDelta = sideSlope * d;
-          let dlt = (deck - nat[i]) * w;
-          if (dlt > maxDelta) dlt = maxDelta; else if (dlt < -maxDelta) dlt = -maxDelta;
-          padDelta[j] = dlt;
-        }
+  // 隧道段合并：隧道格旁边若挖方仍较深（> tunnelMinCut），单独留一段「贴着隧道的深路堑」会很怪
+  //   → 沿路网的隧道格向外扩散，把连续深挖格并入隧道段（挖方 > tunnelMinCut 才并入）
+  if (GRADE.tunnelMinCut > 0) {
+    const q2 = city._gradeQ2 || (city._gradeQ2 = new Int32Array(n));
+    let qh2 = 0, qt2 = 0;
+    for (let k = 0; k < n; k++) if (tunnel[cells[k]]) q2[qt2++] = k;
+    while (qh2 < qt2) {
+      const k = q2[qh2++];
+      const a = adj[k]; if (!a) continue;
+      for (let q = 0; q < a.length; q++) {
+        const j = a[q];
+        if (tunnel[cells[j]]) continue;
+        if (nat[cells[j]] - y[j] <= GRADE.tunnelMinCut) continue;
+        tunnel[cells[j]] = 1;
+        q2[qt2++] = j;
       }
     }
   }
-  // 6) 应用：路格 → 设计线（不低于 0.05，避免被削成水面）；放坡格 → 自然地形 + 放坡量
+
+  // 5) 削填：
+  //    (a) 非隧道路格：地形压到设计线（hgt = deck）；
+  //    (b) 以所有非隧道路格为源做 8 邻 BFS（环距 d = 离最近路格的格数）：
+  //        d ≤ shoulder → 路基平台（hgt = 该路格设计高程，保证地形网格在路面范围内不会高于路面）；
+  //        shoulder < d ≤ band → 按边坡限坡过渡：hgt = clamp(自然地形, D - sideSlope*(d-shoulder), D + sideSlope*(d-shoulder))；
+  //        超出 band → 保持自然地形。
   for (let k = 0; k < n; k++) {
     const i = cells[k];
-    if (tunnel[i]) continue;
-    const deck = y[k];
-    if (Math.abs(deck - nat[i]) < 1e-4) continue;
-    const nh = Math.max(0.05, Math.min(22, deck));
+    if (tunnel[i]) continue; // 隧道格：山体保留
+    city.roadCutFill[i] = nat[i] - y[k];
+    const nh = Math.max(0.05, Math.min(22, y[k]));
     city.hgt[i] = nh;
     delta[i] += nh - nat[i];
   }
-  for (let k = 0; k < L.length; k++) {
-    const j = L[k];
-    if (padDist[j] >= 1e9) continue;
-    const dlt = padDelta[j];
-    if (Math.abs(dlt) < 1e-4) continue;
-    const nh = Math.max(0.05, Math.min(22, nat[j] + dlt));
+  const padDist = city._gradePadX || (city._gradePadX = new Int16Array(N));
+  const padBase = city._gradePadB || (city._gradePadB = new Float32Array(N));
+  const band = Math.max(0, GRADE.band | 0);
+  const shoulder = GRADE.shoulder;
+  const maxRing = Math.max(shoulder + band, 1);
+  const q = city._gradeQ || (city._gradeQ = new Int32Array(L.length + 1));
+  let qh = 0, qt = 0;
+  for (let k = 0; k < L.length; k++) padDist[L[k]] = 999;
+  for (let k = 0; k < n; k++) {
+    const i = cells[k];
+    if (tunnel[i]) continue;
+    if (padDist[i] === 0) continue;
+    padDist[i] = 0;
+    padBase[i] = y[k];
+    if (qt < q.length) q[qt++] = i;
+  }
+  while (qh < qt) {
+    const u = q[qh++];
+    const du = padDist[u];
+    if (du >= maxRing) continue;
+    const ux = u % GRID, uy = (u / GRID) | 0;
+    for (let dy = -1; dy <= 1; dy++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        if (!dx && !dy) continue;
+        const nx = ux + dx, ny = uy + dy;
+        if (nx < 0 || ny < 0 || nx >= GRID || ny >= GRID) continue;
+        const j = ny * GRID + nx;
+        if (!city._mapOwned(j)) continue;
+        if (padDist[j] <= du + 1) continue;
+        padDist[j] = du + 1;
+        padBase[j] = padBase[u];
+        if (qt < q.length) q[qt++] = j;
+      }
+    }
+  }
+  const sideSlope = GRADE.sideSlope;
+  // 平台/边坡基准高度 D：路格附近取「邻域内非隧道路格设计高程的最小值」。
+  //   地形网格用顶点插值（格心高度 ≈ 周边 3×3 格加权平均），若路肩取最近那一格的 deck，
+  //   在坡道上方一侧（邻格 deck 更高）平均后仍可能高过本格路面 → 还是会把路埋住。
+  //   取邻域最小 deck 作为基准，能保证任何坡段的路面都不会被平滑后的地形盖住；
+  //   外侧边坡再沿用这个基准（逐圈传递），避免出现台阶。
+  const R = Math.max(1, shoulder | 0);
+  const nearMinDeck = (ux, uy) => {
+    let mn = Infinity;
+    for (let dy = -R; dy <= R; dy++) {
+      const ny = uy + dy; if (ny < 0 || ny >= GRID) continue;
+      for (let dx = -R; dx <= R; dx++) {
+        const nx = ux + dx; if (nx < 0 || nx >= GRID) continue;
+        const j = ny * GRID + nx;
+        if (idx[j] >= 0 && !tunnel[j]) { const dk = city.roadDeck[j]; if (dk < mn) mn = dk; }
+      }
+    }
+    return mn;
+  };
+  // 第一遍：d ≤ shoulder 的平台格，基准 = 邻域最小 deck
+  const bandD = city._gradeBandD || (city._gradeBandD = new Float32Array(N));
+  for (let k = 0; k < L.length; k++) bandD[L[k]] = 0;
+  for (let t = 0; t < qt; t++) {
+    const j = q[t];
+    const d = padDist[j];
+    if (d === 0) continue;
+    if (d <= shoulder && !(city.road[j] && tunnel[j]) && city.terrain[j] !== 2) {
+      const mn = nearMinDeck(j % GRID, (j / GRID) | 0);
+      if (mn < Infinity) padBase[j] = mn;
+      bandD[j] = 1;
+    }
+  }
+  // 第二遍：外侧圈沿用内圈的基准（BFS 顺序保证内圈先处理）
+  for (let t = 0; t < qt; t++) {
+    const j = q[t];
+    const d = padDist[j];
+    if (d <= shoulder || d > shoulder + band) continue;
+    if (city.road[j] && tunnel[j]) continue;
+    if (city.terrain[j] === 2) continue;
+    if (bandD[j]) continue;
+    const ux = j % GRID, uy = (j / GRID) | 0;
+    let best = padBase[j];
+    let found = false;
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+      if (!dx && !dy) continue;
+      const nx = ux + dx, ny = uy + dy;
+      if (nx < 0 || ny < 0 || nx >= GRID || ny >= GRID) continue;
+      const v = ny * GRID + nx;
+      if (padDist[v] === d - 1) { if (!found || padBase[v] < best) { best = padBase[v]; found = true; } }
+    }
+    padBase[j] = best;
+    bandD[j] = 1;
+  }
+  for (let t = 0; t < qt; t++) {
+    const j = q[t];
+    const d = padDist[j];
+    if (d === 0) continue;
+    if (d > shoulder + band) continue;
+    if (city.road[j] && tunnel[j]) continue; // 别把隧道格（山体）削掉
+    if (city.terrain[j] === 2) continue;      // 水域不动
+    const D = padBase[j];
+    let nh;
+    if (d <= shoulder) {
+      nh = D; // 路基平台（基准 = 邻域最低设计高程）
+    } else {
+      const a = sideSlope * (d - shoulder);
+      nh = Math.max(D - a, Math.min(D + a, nat[j]));
+    }
+    nh = Math.max(0.05, Math.min(22, nh));
+    if (Math.abs(nh - nat[j]) < 1e-4) continue;
     city.hgt[j] = nh;
     delta[j] += nh - nat[j];
   }
-  for (let k = 0; k < L.length; k++) { padDist[L[k]] = 1e9; padDelta[L[k]] = 0; }
-  // 7) 签名（纵断面 + 隧道）
+
+  // 6) 签名（纵断面 + 隧道）
   let sig = 0;
   for (let k = 0; k < n; k++) {
     const i = cells[k];

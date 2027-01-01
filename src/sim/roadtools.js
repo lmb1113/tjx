@@ -125,35 +125,79 @@ export function evaluateRoute(city, cells, type, opts = {}) {
   const reasons = [];
   const counts = { water: 0, facility: 0, unowned: 0, money: 0, track: 0, road: 0 };
   let cost = 0, add = 0, upgrade = 0, blocked = 0;
-  // 纵坡预估（不改城市）：按路线自然地形跑一遍简化纵剖面：
-  //   相邻格高差超过 GRADE.maxGrade → 需要削/填方（削方过深 → 隧道）
+  // 纵坡预估（不改城市）：按路线自然地形跑一遍与正式求解同规则的简化纵剖面
+  //   （平滑 + 向地形松弛 + 相邻纵坡 ≤ maxGrade），再判削填与隧道：
+  //   挖方 > cutMax → 隧道；隧道格相邻、挖方 > tunnelMinCut 的深挖格并入隧道段。
   //   只做估算（不写回地形），用于读数条提示「削填 N 格 / 隧道 M 格」并在费用里计入隧道造价
   let cutN = 0, fillN = 0, tunN = 0, extraCost = 0;
   if (!elev) {
     const G = GRADE.maxGrade;
+    const nC = cells.length;
     const nat = cells.map(([x, y]) => (city.hgt[y * GRID + x] || 0));
     const yv = nat.slice();
-    for (let it = 0; it < 24; it++) {
-      for (let k = 0; k < yv.length; k++) yv[k] += 0.12 * (nat[k] - yv[k]);
-      for (let k = 1; k < yv.length; k++) {
-        const d = yv[k] - yv[k - 1];
-        if (d > G) yv[k] = yv[k - 1] + G; else if (d < -G) yv[k] = yv[k - 1] - G;
+    const z = new Float32Array(nC);
+    const rIdx = new Int32Array(GRID * GRID).fill(-1);
+    for (let k = 0; k < nC; k++) rIdx[cells[k][1] * GRID + cells[k][0]] = k;
+    // 路线相邻关系（4 邻）：同一格被重复列出时取首次
+    const adj = [];
+    for (let k = 0; k < nC; k++) {
+      const x = cells[k][0], y = cells[k][1];
+      const a = [];
+      if (x > 0 && rIdx[y * GRID + x - 1] >= 0 && rIdx[y * GRID + x - 1] !== k) a.push(rIdx[y * GRID + x - 1]);
+      if (x < GRID - 1 && rIdx[y * GRID + x + 1] >= 0 && rIdx[y * GRID + x + 1] !== k) a.push(rIdx[y * GRID + x + 1]);
+      if (y > 0 && rIdx[(y - 1) * GRID + x] >= 0 && rIdx[(y - 1) * GRID + x] !== k) a.push(rIdx[(y - 1) * GRID + x]);
+      if (y < GRID - 1 && rIdx[(y + 1) * GRID + x] >= 0 && rIdx[(y + 1) * GRID + x] !== k) a.push(rIdx[(y + 1) * GRID + x]);
+      adj.push(a);
+    }
+    for (let k = 0; k < nC; k++) rIdx[cells[k][1] * GRID + cells[k][0]] = -1;
+    const sm = GRADE.smooth != null ? GRADE.smooth : 0.35;
+    const rel = GRADE.relax != null ? GRADE.relax : 0.04;
+    const itN = Math.min(120, (GRADE.iters | 0) || 120);
+    for (let it = 0; it < itN; it++) {
+      if (sm > 0) {
+        for (let k = 0; k < nC; k++) {
+          const a = adj[k]; if (!a.length) { z[k] = yv[k]; continue; }
+          let s = 0; for (let q = 0; q < a.length; q++) s += yv[a[q]];
+          z[k] = yv[k] + sm * (s / a.length - yv[k]);
+        }
+        for (let k = 0; k < nC; k++) yv[k] = z[k];
       }
-      for (let k = yv.length - 2; k >= 0; k--) {
-        const d = yv[k] - yv[k + 1];
-        if (d > G) yv[k] = yv[k + 1] + G; else if (d < -G) yv[k] = yv[k + 1] - G;
+      for (let k = 0; k < nC; k++) yv[k] += rel * (nat[k] - yv[k]);
+      for (let pass = 0; pass < 2; pass++) {
+        for (let k = 0; k < nC; k++) { const a = adj[k]; for (let q = 0; q < a.length; q++) { const j = a[q]; const d = yv[k] - yv[j]; if (d > G) yv[k] = yv[j] + G; else if (d < -G) yv[k] = yv[j] - G; } }
+        for (let k = nC - 1; k >= 0; k--) { const a = adj[k]; for (let q = 0; q < a.length; q++) { const j = a[q]; const d = yv[k] - yv[j]; if (d > G) yv[k] = yv[j] + G; else if (d < -G) yv[k] = yv[j] - G; } }
       }
     }
-    for (let k = 0; k < cells.length; k++) {
+    const tun = new Uint8Array(nC);
+    for (let k = 0; k < nC; k++) {
+      const [x, y] = cells[k];
+      if (city.terrain[y * GRID + x] === 2) continue;
+      if (nat[k] - yv[k] > GRADE.cutMax) tun[k] = 1;
+    }
+    if (GRADE.tunnelMinCut > 0) {
+      const q = []; for (let k = 0; k < nC; k++) if (tun[k]) q.push(k);
+      let qh = 0;
+      while (qh < q.length) {
+        const k = q[qh++]; const a = adj[k];
+        for (let t = 0; t < a.length; t++) {
+          const j = a[t];
+          if (tun[j]) continue;
+          if (nat[j] - yv[j] <= GRADE.tunnelMinCut) continue;
+          tun[j] = 1; q.push(j);
+        }
+      }
+    }
+    for (let k = 0; k < nC; k++) {
       const [x, y] = cells[k];
       const i = y * GRID + x;
       if (city.terrain[i] === 2) continue;
       const cut = nat[k] - yv[k];
-      if (cut > GRADE.cutMax) { tunN++; extraCost += GRADE.tunnelCost; }
-      else if (cut > 0.05) cutN++;
+      if (tun[k]) {
+        tunN++; extraCost += GRADE.tunnelCost;
+        // 已存在且已是隧道的格不重复计费
+        if (city.road[i] && city.roadTunnel && city.roadTunnel[i]) extraCost -= GRADE.tunnelCost;
+      } else if (cut > 0.05) cutN++;
       else if (cut < -0.05) fillN++;
-      // 已存在且已是隧道的格不重复计费
-      if (city.road[i] && city.roadTunnel && city.roadTunnel[i] && cut > GRADE.cutMax) extraCost -= GRADE.tunnelCost;
     }
   }
   for (const [x, y] of cells) {

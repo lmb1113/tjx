@@ -58,12 +58,18 @@ function makeGrowDepth() {
 }
 
 // 地形高度双线性采样（本地副本，避免和 sim/terrain.js 的循环依赖）
+//   x/y 为「逻辑格坐标」（格心 = 整数 0..GRID-1）；允许 ±0.5 的外推（地形网格最外圈顶点落在格边界上），
+//   最外 0.5 格按最近两格的差分线性延伸，避免边界处被压平成台阶导致与逻辑高度错位。
 function heightAtGrid(hgt, x, y) {
-  const fx = Math.max(0, Math.min(GRID - 1, x));
-  const fy = Math.max(0, Math.min(GRID - 1, y));
-  const x0 = Math.floor(fx), y0 = Math.floor(fy);
-  const x1 = Math.min(GRID - 1, x0 + 1), y1 = Math.min(GRID - 1, y0 + 1);
-  const tx = fx - x0, ty = fy - y0;
+  const fx = Math.max(-0.5, Math.min(GRID - 0.5, x));
+  const fy = Math.max(-0.5, Math.min(GRID - 0.5, y));
+  let x0 = Math.floor(fx), y0 = Math.floor(fy);
+  let tx = fx - x0, ty = fy - y0;
+  if (x0 < 0) { x0 = 0; tx = fx; }
+  else if (x0 > GRID - 2) { x0 = GRID - 2; tx = fx - x0; }
+  if (y0 < 0) { y0 = 0; ty = fy; }
+  else if (y0 > GRID - 2) { y0 = GRID - 2; ty = fy - y0; }
+  const x1 = x0 + 1, y1 = y0 + 1;
   const a = hgt[y0 * GRID + x0], b = hgt[y0 * GRID + x1];
   const c = hgt[y1 * GRID + x0], d = hgt[y1 * GRID + x1];
   return (a * (1 - tx) + b * tx) * (1 - ty) + (c * (1 - tx) + d * tx) * ty;
@@ -207,9 +213,32 @@ export class WorldView {
     const N2 = GRID;
     for (let k = 0; k < pos.count; k++) {
       // PlaneGeometry 顶点顺序：行优先（y 从 +z 到 -z），每行 N2+1 个
+      // 网格顶点 ix=0..N2 落在世界边界上；逻辑格心 x 对应顶点坐标 (x + 0.5)
+      //   → 顶点 ix 处的逻辑格坐标为 (ix - 0.5)（即相邻两格高度的中点 → 连续曲面，且格心处正好等于 hgt）
       const ix = k % (N2 + 1), iz = Math.floor(k / (N2 + 1));
-      const gx = (ix / N2) * (GRID - 1), gy = (iz / N2) * (GRID - 1);
-      const h = heightAtGrid(hgt, gx, gy);
+      const gx = ix - 0.5, gy = iz - 0.5;
+      let h = heightAtGrid(hgt, gx, gy);
+      // 路面「不掩埋」保险：顶点被相邻道路格共用时（含斜向台阶/网格路口/隧道口），
+      // 若邻格路面比顶点高，地形网格会从路面上方斜插出来把车道盖住。
+      // 这里把顶点高度上限夹到「相邻道路格里最低的设计高程 + 2cm」（略低于路面顶面 ROAD_LIFT=5cm）。
+      if (c.road && c.roadDeck) {
+        const cx0 = ix - 1, cy0 = iz - 1;
+        let minDeck = Infinity;
+        for (let dy = 0; dy <= 1; dy++) {
+          const cy = cy0 + dy; if (cy < 0 || cy >= GRID) continue;
+          for (let dx = 0; dx <= 1; dx++) {
+            const cx = cx0 + dx; if (cx < 0 || cx >= GRID) continue;
+            const j = cy * GRID + cx;
+            if (!c.road[j]) continue;
+            if (c.roadTunnel && c.roadTunnel[j]) continue; // 隧道格山体保留，不参与「路面不掩埋」夹取
+            if (c.roadElev && c.roadElev[j]) continue;
+            const dk = c.roadDeck[j];
+            if (dk > -900 && dk < minDeck) minDeck = dk;
+          }
+        }
+        // 顶点只被「地面道路格」共用的情形下夹到路面以下；纯隧道格（山体）不受影响
+        if (minDeck < Infinity && h > minDeck + 0.02) h = minDeck + 0.02;
+      }
       // 顶面高度 = 地形高度（0 = 基准面）；水域显示为水下（略低于水面）
       pos.setY(k, h);
       // 顶点色：按高度/坡度/水域着色（白模风：浅灰平原、暖灰丘陵、蓝灰水域、山脊更亮）
