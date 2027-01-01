@@ -19,7 +19,7 @@ import { getFacilityGeometry, facilityModelTop } from './facModels.js';
 import { buildCraneParts } from './crane.js';
 import { TrafficSystem } from '../sim/traffic.js';
 import { isLargeVehicle } from '../sim/vehicleInfo.js';
-import { signalCycleAt, signalPlan, SIG_DIRS, SIG_BIT, phaseName } from '../sim/signals.js';
+import { signalCycleAt, signalPlan, SIG_DIRS, SIG_BIT, phaseName, SIGNAL_LAMPS_PER_GROUP } from '../sim/signals.js';
 import { trafficTimeScale } from '../core/timeScale.js';
 
 /**
@@ -696,12 +696,12 @@ export class WorldView {
 
   /**
    * 红绿灯圆形灯盘：每盏灯一个实例（InstancedMesh），按信号相位实时切换红/绿/黄/暗。
-   * 4 个方向各 1 组灯盘（红/黄/绿三色圆形），外加每向 1 枚绿色右转指示（圆环/圆盘）：
+   * 4 个方向各 1 组标准横式灯盘（红/黄/绿三色圆形，每向 3 个灯面）：
    *   - 灯盘朝向：让各方向来车能正面看到（按该方向驶入的朝向摆放）
    *   - 位置：路口中心四角（东北/东南/西南/西北），每个灯组面向自己方向的车流
    *   - 颜色叠加：自发光色（MeshBasicMaterial）在浅色白模里也很醒目；
    *     亮色饱和度更高、灭灯为深灰，状态切换一目了然。
-   * 用顶点色 + 实例色？——直接按灯组拆成 4 个 InstancedMesh（红/黄/绿/右转绿），每个实例只改颜色。
+   * 用顶点色 + 实例色？——所有灯面共用一个 InstancedMesh，按实例缩放与位置摆放，每帧只改实例颜色。
    */
   _initSignalLamps() {
     this.signalGroup = new THREE.Group();
@@ -2817,7 +2817,7 @@ export class WorldView {
   /**
    * 重建红绿灯：每个装灯路口放 4 组横向圆形三色灯盘（对应 4 个驶入方向 N/E/S/W）。
    * 每组灯盘（总体约 1.7 世界单位宽、0.4 高，像真实路口的横式信号灯）：
-   *   - 红 / 黄 / 绿 三个圆形灯面（半径 0.15）+ 右侧 1 枚更小的绿色右转圆盘
+   *   - 红 / 黄 / 绿 三个等径圆形灯面（半径 0.29）
    *   - 深色圆形背板 + 横梁灯箱 + 立在路口角上的灯杆
    *   - 灯面法线朝向该方向的来车；灯杆立在来车方向右侧路缘角上，灯箱向路缘上方伸出
    * 每帧 _updateSignals() 按 signals.js 的四向独立相位更新每个灯面的颜色（红/绿/黄/暗）。
@@ -2828,11 +2828,12 @@ export class WorldView {
     const MLs = c.ownedMapList || [];
     const dummy = this._sigDummy;
     let lampK = 0, poleK = 0, barK = 0, offK = 0;
-    // 灯箱：横式四灯（红 / 黄 / 绿 大圆 + 右转小圆），直径 0.58、间距 0.70，互不重叠
-    const LAMP_R = 0.29, SMALL_R = 0.20;
+    // 灯箱：标准横式三灯（红 / 黄 / 绿 三个等径圆灯），直径 0.58、间距 0.70，互不重叠
+    //   早期版本在绿灯右侧另加了一枚更小的「右转小圆」，绿灯亮时它也跟着亮，看起来像「两个绿圈」——
+    //   现已去掉，每个方向只保留标准三灯（红黄绿各一个）。
+    const LAMP_R = 0.29;
     const OFF_OFF = [-0.70, 0.0, 0.70];      // 红 / 黄 / 绿 相对灯箱中心的横向偏移
-    const RIGHT_OFF = 1.36;                  // 右转小圆偏移
-    const BOX_CX = 0.30, BOX_W = 2.62, BOX_H = 0.84, BOX_D = 0.26;
+    const BOX_CX = 0.30, BOX_W = 2.16, BOX_H = 0.84, BOX_D = 0.26;
     const ARM_LEN = 0.92;
     // 四个方向灯组：来车从哪侧驶入 → 灯面朝那侧；灯杆立在来车方向右侧路缘角上
     const groups = [
@@ -2906,13 +2907,10 @@ export class WorldView {
           dummy.updateMatrix();
           if (offK < this._sigOffMesh.instanceMatrix.count) this._sigOffMesh.setMatrixAt(offK++, dummy.matrix);
         }
-        // 灯面（红 / 黄 / 绿 大圆 + 右转小圆），贴在灯箱正面
+        // 灯面（红 / 黄 / 绿 三个等径圆灯），贴在灯箱正面
         const entries = [];
-        const faceX = hx + rx * BOX_CX + nx * (BOX_D * 0.5 + 0.03), faceZ = hz + rz * BOX_CX + nz * (BOX_D * 0.5 + 0.03);
-        const allOff = [
-          ...OFF_OFF.map((off) => ({ off, r: LAMP_R })),
-          { off: RIGHT_OFF, r: SMALL_R },
-        ];
+        const faceX = hx + rx * BOX_CX + nx * (BOX_D * 0.5 + 0.065), faceZ = hz + rz * BOX_CX + nz * (BOX_D * 0.5 + 0.065);
+        const allOff = OFF_OFF.slice(0, SIGNAL_LAMPS_PER_GROUP).map((off) => ({ off, r: LAMP_R }));
         for (const sp of allOff) {
           dummy.position.set(faceX + rx * sp.off, headY, faceZ + rz * sp.off);
           dummy.rotation.set(0, gr.yaw, 0);
@@ -2944,8 +2942,8 @@ export class WorldView {
 
   /**
    * 每帧切换红绿灯灯色（四向独立）：
-   *   每个路口的每个方向组：红/黄/绿三个圆灯按 signals.signalCycleAt 的状态点亮（亮色=高饱和，灭灯=暗炭灰），
-   *   右转绿盘跟随本方向绿灯。状态切换清晰：绿 → 黄 → 全红（各向都红）→ 下一方向绿。
+   *   每个路口的每个方向组：红/黄/绿三个圆灯按 signals.signalCycleAt 的状态点亮（亮色=高饱和，灭灯=暗炭灰）。
+   *   状态切换清晰：绿 → 黄 → 全红（各向都红）→ 下一方向绿。
    */
   _updateSignals() {
     if (!this._sigLampMesh || !this._signalObjs || this._signalObjs.length === 0) return;
@@ -2953,7 +2951,7 @@ export class WorldView {
     const t = this._simT || 0;
     const cols = this._sigLampMesh.instanceColor.array;
     // 亮灯用高饱和纯色（场景开了 ACES 色调映射，低饱和色会被洗成粉/灰）
-    const ON = { red: [1.0, 0.06, 0.03], yellow: [1.0, 0.72, 0.02], green: [0.05, 0.95, 0.26], right: [0.06, 0.62, 0.26] };
+    const ON = { red: [1.0, 0.06, 0.03], yellow: [1.0, 0.72, 0.02], green: [0.05, 0.95, 0.26] };
     const OFF = [0.07, 0.085, 0.10];
     for (let q = 0; q < this._signalObjs.length; q++) {
       const o = this._signalObjs[q];
@@ -2963,12 +2961,11 @@ export class WorldView {
         const g = o.groups[gi];
         if (!g) continue;
         const st = cy.states[g.dir];
-        const [redI, yelI, grnI, rgtI] = g.lamps;
+        const [redI, yelI, grnI] = g.lamps;
         const set = (idx, rgb) => { cols[idx * 3] = rgb[0]; cols[idx * 3 + 1] = rgb[1]; cols[idx * 3 + 2] = rgb[2]; };
         set(redI, st === 'red' ? ON.red : OFF);
         set(yelI, st === 'yellow' ? ON.yellow : OFF);
         set(grnI, st === 'green' ? ON.green : OFF);
-        set(rgtI, st === 'green' ? ON.right : OFF);
       }
     }
     this._sigLampMesh.instanceColor.needsUpdate = true;

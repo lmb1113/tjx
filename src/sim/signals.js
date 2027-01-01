@@ -8,6 +8,11 @@
 //   - 只有该方向确有道路接入时才给灯（否则该方向 = 'off' 熄灭）
 import { GRID } from './constants.js';
 
+/** 每个方向灯组（灯箱）的灯面数：标准横式三灯（红 / 黄 / 绿各一枚圆灯）。
+ *  历史：早期版本在绿灯右侧另加了一枚「右转小圆」，绿灯亮时它也跟着亮，看起来像「两个绿圈」；
+ *  现只保留三灯，渲染层（WorldView._rebuildSignals）与测试都引用这个常量。 */
+export const SIGNAL_LAMPS_PER_GROUP = 3;
+
 export const SIGNAL_TIMING = {
   greenBase: 2.4,   // 单方向基准绿灯（秒）
   greenMin: 1.2,

@@ -1364,7 +1364,7 @@ export class App {
       this.world.rebuildAll();
       this.ui.refreshAll();
       if (r.action === 'off') this.ui.toast('红绿灯 · 已关闭', `路口 (${x}, ${y})：信号灯熄灭，车辆自由通行（不再封顶拥堵、不增加等待）；再次点击可重新开启`, 'info', 2400);
-      else this.ui.toast('红绿灯 · 已开启', `路口 (${x}, ${y})：四向独立红/黄/绿相位（含右转），车辆按灯色在停车线前停/行`, 'ok', 2200);
+      else this.ui.toast('红绿灯 · 已开启', `路口 (${x}, ${y})：四向独立红/黄/绿相位，车辆按灯色在停车线前停/行`, 'ok', 2200);
       if (this.ui._inspectVehicleId < 0 && this.ui._inspectCell >= 0) this.ui.showInspect(this.ui._inspectCell, false);
     } else if (r.reason) {
       this.ui.toast('红绿灯', r.reason, 'warn', 1600);

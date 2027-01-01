@@ -1218,7 +1218,7 @@ export class UIManager {
         const stTxt = SIG_DIRS.map((d) => `${DIRN[d]}${CN[cy.states[d]]}`).join(' · ');
         rows.push(['信号灯', `开启 · ${phaseName(cy)} ${cy.remain.toFixed(1)}s（周期 ${cy.cycleLen.toFixed(1)}s）`]);
         rows.push(['四向灯色', stTxt]);
-        rows.push(['信号规则', '红停 · 黄判断 · 绿行；绿灯时长按该方向进口拥堵自适应；右转随本向绿灯']);
+        rows.push(['信号规则', '红停 · 黄判断 · 绿行；绿灯时长按该方向进口拥堵自适应；每向一组横式三灯（红/黄/绿各一）']);
       } else if (junc && sv === 2) {
         rows.push(['信号灯', '已关闭 · 车辆自由通行，不限灯、不封顶拥堵']);
       }
