@@ -103,6 +103,23 @@ export function strokeRuns(city, st, drop) {
     return (city.roadElev ? (city.roadElev[ci] | 0) : 0) * ELEV.height;
   };
 
+  // ---- 走向切向（全部采样点，不依赖在册格裁剪）：给高架桥墩 / 护栏对齐实际走线用 ----
+  //   切向 = 中心差分（首尾用相邻点）；法线 = 左法线 (nx, nz) = (-tz, tx)
+  const tang = new Array(P.length);
+  for (let k = 0; k < P.length; k++) {
+    const k0 = Math.max(0, k - 1), k1 = Math.min(P.length - 1, k + 1);
+    const [ax, az] = W(P[k0][0], P[k0][1]);
+    const [bx, bz] = W(P[k1][0], P[k1][1]);
+    let tx = bx - ax, tz = bz - az;
+    const tl = Math.hypot(tx, tz) || 1;
+    tx /= tl; tz /= tl;
+    tang[k] = { tx, tz, nx: -tz, nz: tx };
+  }
+  const samples = P.map((q, k) => {
+    const [x0, z0] = W(q[0], q[1]);
+    return { gx: q[0], gy: q[1], x: x0, z: z0, nx: tang[k].nx, nz: tang[k].nz };
+  });
+
   // 把采样点按「仍在册的连续段」分段（拆掉中间一段后，前后两截各自成一条带）
   const n = P.length;
   let k0 = 0;
@@ -136,7 +153,7 @@ export function strokeRuns(city, st, drop) {
     }
     runs.push(pts);
   }
-  return { lvl, def, w: def.width, hw, runs };
+  return { lvl, def, w: def.width, hw, runs, samples };
 }
 
 /**

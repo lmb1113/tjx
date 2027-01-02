@@ -584,7 +584,8 @@ export class WorldView {
     this.scene.add(this.roadDecorMesh);
     this._roadColorMode = 0; // 0 普通 / 1 交通视图
 
-    // ---- 高架桥：桥墩 / 引桥坡道（桥面带本身复用 roadMesh，只是抬高 y）----
+    // ---- 高架桥：桥墩 / 引桥坡道 / 桥面护栏（桥面带本身复用 roadMesh / strokeGroup，只是抬高 y）----
+    //   pierGeo：单位立方体，底部在 y=0（scale.y = 高度）→ 实例位置 (x, 地面, z)，rotation.y 用来对齐桥梁走向
     const pierGeo = new THREE.BoxGeometry(1, 1, 1);
     pierGeo.translate(0, 0.5, 0);
     this.elevPierMesh = new THREE.InstancedMesh(pierGeo, new THREE.MeshLambertMaterial({ color: PIER_COL }), N * 2);
@@ -597,6 +598,12 @@ export class WorldView {
     this.elevRampMesh.castShadow = true;
     this.elevRampMesh.frustumCulled = false;
     this.scene.add(this.elevRampMesh);
+    // 桥面护栏（两侧竖柱 + 横梁），实例化网格集中绘制；每格沿桥面走向放两侧
+    this.elevRailMesh = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshLambertMaterial({ color: 0xdfe4ea }), N * 8);
+    this.elevRailMesh.count = 0;
+    this.elevRailMesh.castShadow = false;
+    this.elevRailMesh.frustumCulled = false;
+    this.scene.add(this.elevRailMesh);
 
     // ---- 红绿灯：灯柱 + 灯箱（红/绿相位由 _updateSignals 每帧切换）----
     this.signalGroup = new THREE.Group();
@@ -1158,72 +1165,178 @@ export class WorldView {
     this._roadPrimVerts = polyV;
     this._roadPrimIdx = polyI;
 
-    // ---- 2) 高架桥墩 / 引桥坡道 ----
+    // ---- 2) 高架桥墩 / 引桥坡道 / 桥面护栏 ----
+    //   桥墩位置必须落在「桥面中心线」上（不能放在格心）：笔画/曲线高架沿任意角度的走线，
+    //   格心会偏离桥面中线（斜向时偏移可达 1.4 单位）→ 桥墩看起来飘在桥外。
+    //   做法：先给每条「高架笔画」按采样点做空间哈希（格 → 该格内的走线采样点），
+    //   桥墩/护栏取该格采样点的位置与切向法线；没有笔画的高架（整格直路 / 立交模板）用格心 + 轴向。
     const ML = c.ownedMapList || [];
     const pierK = this._pierK || (this._pierK = { v: 0 });
     const rampK = this._rampK || (this._rampK = { v: 0 });
-    const pm = this.elevPierMesh, rm = this.elevRampMesh;
-    /** 在 (px, pz) 立一根桥墩（高度到桥面顶） */
-    const addPier = (px, pz, gy, bridgeH) => {
-      if (pierK.v >= pm.instanceMatrix.count) return;
+    const railK = this._railK || (this._railK = { v: 0 });
+    const pm = this.elevPierMesh, rm = this.elevRampMesh, gm = this.elevRailMesh;
+    const railH = 0.44;    // 护栏高度（立柱 + 横梁）
+    const DECK_T = 0.30;   // 桥面梁厚（桥面顶到梁底）
+    const CAP_H = 0.16;    // 墩顶盖梁高度
+    /**
+     * 在 (px, pz) 立一根桥墩（细柱 + 横向盖梁），yaw = 0 沿 x / 1 沿 z（梁宽沿桥面横向展开）。
+     * 墩顶正好顶到桥面梁底（bridgeH - DECK_T），不会悬空或插进路面。
+     */
+    const addPier = (px, pz, gy, bridgeH, yaw = 0, deckW = 4.2, capYaw = null) => {
+      if (pierK.v + 1 >= pm.instanceMatrix.count) return;
+      const top = Math.max(0.5, bridgeH - DECK_T);
+      const capH = Math.min(CAP_H, Math.max(0.06, top * 0.4));
+      const shaftH = Math.max(0.3, top - capH);
+      // 柱身：细柱 0.46 × 0.46
       d.position.set(px, gy, pz);
       d.rotation.set(0, 0, 0);
-      d.scale.set(0.9, Math.max(0.4, bridgeH - 0.05), 0.9);
+      d.scale.set(0.46, shaftH, 0.46);
+      d.updateMatrix();
+      pm.setMatrixAt(pierK.v++, d.matrix);
+      // 盖梁：横跨桥面（宽约 0.62 × 桥宽），高 capH；朝向 = 桥面走向的横向（斜向时用 capYaw 精确对齐）
+      d.position.set(px, gy + shaftH, pz);
+      d.rotation.set(0, capYaw !== null ? capYaw : (yaw ? Math.PI / 2 : 0), 0);
+      d.scale.set(Math.max(0.9, Math.min(deckW * 0.72, deckW - 0.5)), capH, 0.42);
       d.updateMatrix();
       pm.setMatrixAt(pierK.v++, d.matrix);
     };
-    /** 从桥面格边缘到邻格（不同高度）之间的引桥坡道斜板 */
+    /**
+     * 引桥坡道斜板：从本格桥面边缘到邻格（高度不同）之间的斜板。
+     *   (px,pz) 本格桥面中心；dx,dz 指向邻格（单位向量）；nh 邻格高度；bridgeH 本格高度。
+     *   以两格边界为中点、沿 (dx,dz) 方向倾斜；板厚 0.3（与桥面梁同厚）。
+     */
     const addRamp = (px, pz, gy, dx, dz, nh, bridgeH, rw) => {
       if (rampK.v >= rm.instanceMatrix.count) return;
       const dh = bridgeH - nh;
       if (Math.abs(dh) < 0.05) return;
       const len = Math.hypot(CELL, Math.abs(dh));
       const slope = Math.atan2(Math.abs(dh), CELL);
-      d.position.set(px + dx * CELL * 0.5, gy + nh + dh * 0.5 - 0.05, pz + dz * CELL * 0.5);
+      const mx = px + dx * CELL * 0.5, mz = pz + dz * CELL * 0.5;
+      const my = gy + (nh + bridgeH) * 0.5 - 0.15;
+      d.position.set(mx, my, mz);
       if (dx !== 0) d.rotation.set(0, 0, -dx * slope * Math.sign(dh));
       else d.rotation.set(dz * slope * Math.sign(dh), 0, 0);
-      d.scale.set(dx !== 0 ? len : rw, 0.2, dz !== 0 ? len : rw);
+      d.scale.set(dx !== 0 ? len : rw, 0.3, dz !== 0 ? len : rw);
       d.updateMatrix();
       rm.setMatrixAt(rampK.v++, d.matrix);
     };
+    /**
+     * 桥面护栏（通用）：在桥面两侧（沿法线方向 ±offset）各放一条「细柱 + 上下横梁 + 中横档」护栏。
+     *   (cx, cz)：本格桥面中心（笔画格用走线中心，整格用格心）；
+     *   (tx, tz)：走线切向（单位向量，护栏沿它走 1 格 = CELL）；(nx, nz)：左法线（单位向量，两侧偏移沿它）；
+     *   halfW：桥面半宽；yTop：桥面顶面高度（护栏底部从这里起）。
+     */
+    const addRails = (cx, cz, tx, tz, nx, nz, halfW, yTop) => {
+      // 每格每侧 1 根立柱 + 2 道横梁 → 两侧共 6 个实例（立柱可只放中点一根，格间 8 单位一根才好看：这里用格中点 + 横梁跨满整格，相邻格连成一条）
+      if (railK.v + 6 > gm.instanceMatrix.count) return;
+      const sideOff = Math.max(0.30, halfW - 0.12);
+      const tilt = Math.atan2(tz, tx); // 绕 Y 旋转：局部 +x → (tx, tz)
+      // 护栏沿走线一段一格（立柱在两端），每格每侧 1 根立柱 + 2 道横梁
+      for (const sgn of [-1, 1]) {
+        const ox = nx * sideOff * sgn, oz = nz * sideOff * sgn;
+        // 立柱（细 0.06，高 railH）：每格一根，放在格中点（相邻格连成每隔 8 单位一根的等距立柱）
+        d.position.set(cx + ox, yTop, cz + oz);
+        d.rotation.set(0, 0, 0);
+        d.scale.set(0.06, railH, 0.06);
+        d.updateMatrix();
+        gm.setMatrixAt(railK.v++, d.matrix);
+        // 横梁（上弦 / 中横档）：长 1 格，沿走线，以格中点为心铺满本格
+        d.rotation.set(0, -tilt, 0);
+        d.position.set(cx + ox, yTop + railH - 0.035, cz + oz);
+        d.scale.set(CELL + 0.02, 0.07, 0.06);
+        d.updateMatrix();
+        gm.setMatrixAt(railK.v++, d.matrix);
+        d.position.set(cx + ox, yTop + railH * 0.5, cz + oz);
+        d.scale.set(CELL + 0.02, 0.045, 0.045);
+        d.updateMatrix();
+        gm.setMatrixAt(railK.v++, d.matrix);
+      }
+    };
+    // 高架笔画格由 ① 处理（按走线中心放墩/护栏）；② 只处理整格高架与跨线桥面
+    // ① 笔画高架：桥墩 / 护栏跟随「笔画走线」（每格一个桥墩 + 一节护栏，不按格心）
+    //   先按采样点把走线分到各格（一个格可能被走线穿过多个采样点 → 取均值位置 + 切向均值）
+    const strokeDone = new Set();
+    {
+      for (let si = 0; si < (c.roadStrokes || []).length; si++) {
+        const st = c.roadStrokes[si];
+        if (!st || !st.t || !ROAD_DEF[st.t]) continue;
+        const sgr = strokeRuns(c, st, crossSet) || (this._strokeRuns && this._strokeRuns[si]) || null;
+        const samples = sgr && sgr.samples ? sgr.samples : null;
+        if (!samples || !samples.length) continue;
+        // 只保留本笔画在册的格（被拆掉 / 改成整格路 / 交叉口让位的格不算）
+        const aliveS = new Set();
+        for (const [cx2, cy2] of st.cells || []) aliveS.add(cy2 * GRID + cx2);
+        const def = ROAD_DEF[st.t] || ROAD_DEF[1];
+        const rw = def.width;
+        // 逐格聚合（该笔画的采样点所在格）
+        const cellMap = new Map();
+        for (const p of samples) {
+          const gx = Math.max(0, Math.min(GRID - 1, Math.round(p.gx))), gy2 = Math.max(0, Math.min(GRID - 1, Math.round(p.gy)));
+          const ci = gy2 * GRID + gx;
+          if (!(c.roadElev && c.roadElev[ci])) continue;
+          if (!aliveS.has(ci)) continue;
+          if (strokeDone.has(ci)) continue;
+          let a = cellMap.get(ci);
+          if (!a) { a = { wx: 0, wz: 0, nx: 0, nz: 0, n: 0, gy: gy2 }; cellMap.set(ci, a); }
+          a.wx += p.x; a.wz += p.z; a.nx += p.nx; a.nz += p.nz; a.n++;
+        }
+        for (const [ci, a] of cellMap) {
+          strokeDone.add(ci);
+          const gy = this.groundY(ci);
+          const bridgeH = (elevOf(ci) || 1) * ELEV_H;
+          const cx = a.wx / a.n, cz = a.wz / a.n;
+          let nx = a.nx / a.n, nz = a.nz / a.n;
+          const nl = Math.hypot(nx, nz) || 1; nx /= nl; nz /= nl;
+          const tx = nz, tz = -nx; // 走向（沿走线）
+          const yaw = Math.abs(tx) >= Math.abs(tz) ? 0 : 1;
+          // 盖梁要「横跨桥面」：长边沿走线横向（法线方向）→ 局部 x 对齐横向
+          const capYaw = -Math.atan2(nz, nx);
+          addPier(cx, cz, gy, bridgeH, yaw, rw, capYaw);
+          addRails(cx, cz, tx, tz, nx, nz, rw / 2, gy + bridgeH + 0.05);
+        }
+      }
+    }
+    // ② 整格高架 + 跨线桥面（双层交叉格）：按格心 + 轴向
     for (let q = 0; q < ML.length; q++) {
       const i = ML[q];
+      if (strokeDone.has(i)) continue;
       const dual = isDual(c, i);
       if (!elevOf(i) && !dual) continue;
       const x = i % GRID, y = (i / GRID) | 0;
-      const px = wx(x), pz = wz(y), gy = this.groundY(i);
+      const gcx = wx(x), gcz = wz(y), gy = this.groundY(i);
       const lvl = dual ? (c.over[i] || 1) : (net.disp[i] || c.road[i]);
       const def = ROAD_DEF[lvl] || ROAD_DEF[1];
       const rw = def.width;
-      // 桥面层：桥墩 + 沿桥面轴两端 引桥 / 坡道（桥面轴 = overAxis）
       if (dual) {
         const ax = overAxisOf(c, i);
         const oe = c.overElev ? (c.overElev[i] | 0) : 1;
         const bridgeH = oe * ELEV_H;
-        addPier(px, pz, gy, bridgeH);
+        addPier(gcx, gcz, gy, bridgeH, ax, rw);
         for (const sgn of [-1, 1]) {
-          const nx = ax === 0 ? x + sgn : x, ny = ax === 1 ? y + sgn : y;
-          if (nx < 0 || ny < 0 || nx >= GRID || ny >= GRID) continue;
-          const ni = ny * GRID + nx;
-          if (!layerLinkOk(c, i, ni, ax)) continue; // 只与桥面/同高度高架相连
+          const nx2 = ax === 0 ? x + sgn : x, ny2 = ax === 1 ? y + sgn : y;
+          if (nx2 < 0 || ny2 < 0 || nx2 >= GRID || ny2 >= GRID) continue;
+          const ni = ny2 * GRID + nx2;
+          if (!layerLinkOk(c, i, ni, ax)) continue;
           const nh = (c.roadElev && c.roadElev[ni] ? (c.roadElev[ni] | 0) : (c.over && c.over[ni] ? (c.overElev[ni] | 0) : 0)) * ELEV_H;
-          addRamp(px, pz, gy, ax === 0 ? sgn : 0, ax === 1 ? sgn : 0, nh, bridgeH, rw);
+          addRamp(gcx, gcz, gy, ax === 0 ? sgn : 0, ax === 1 ? sgn : 0, nh, bridgeH, rw);
         }
+        addRails(gcx, gcz, ax === 0 ? 1 : 0, ax === 0 ? 0 : 1, ax === 0 ? 0 : 1, ax === 0 ? 1 : 0, rw / 2, gy + bridgeH + 0.05);
         continue;
       }
-      // 普通高架格：桥墩 + 四向坡道（邻格不能是双层格的桥面层——桥面层走 above 分支）
       const bridgeH = elevOf(i) * ELEV_H;
-      addPier(px, pz, gy, bridgeH);
+      const ax = net.axis[i] === 0 ? 0 : 1;
+      addPier(gcx, gcz, gy, bridgeH, ax, rw);
       for (const [dx, dz] of [[1, 0], [-1, 0], [0, -1], [0, 1]]) {
-        const nx = x + dx, ny = y + dz;
-        if (nx < 0 || ny < 0 || nx >= GRID || ny >= GRID) continue;
-        const ni = ny * GRID + nx;
+        const nx2 = x + dx, ny2 = y + dz;
+        if (nx2 < 0 || ny2 < 0 || nx2 >= GRID || ny2 >= GRID) continue;
+        const ni = ny2 * GRID + nx2;
         if (!c.road[ni]) continue;
-        const ax = dx !== 0 ? 0 : 1;
-        if (isDual(c, ni) && overAxisOf(c, ni) === ax) continue; // 由双层格自己 draw 坡道
+        const na = dx !== 0 ? 0 : 1;
+        if (isDual(c, ni) && overAxisOf(c, ni) === na) continue;
         const nh = (c.roadElev && c.roadElev[ni] ? (c.roadElev[ni] | 0) : 0) * ELEV_H;
-        addRamp(px, pz, gy, dx, dz, nh, bridgeH, rw);
+        addRamp(gcx, gcz, gy, dx, dz, nh, bridgeH, rw);
       }
+      addRails(gcx, gcz, ax === 0 ? 1 : 0, ax === 0 ? 0 : 1, ax === 0 ? 0 : 1, ax === 0 ? 1 : 0, rw / 2, gy + bridgeH + 0.05);
     }
 
     // ---- 3) 标线：roadmarks.js 生成图元 → 合并进 laneMarkMesh ----
@@ -1341,6 +1454,10 @@ export class WorldView {
     this.elevRampMesh.count = rk2.v;
     this.elevRampMesh.instanceMatrix.needsUpdate = true;
     rk2.v = 0;
+    const gk2 = this._railK || (this._railK = { v: 0 });
+    this.elevRailMesh.count = gk2.v;
+    this.elevRailMesh.instanceMatrix.needsUpdate = true;
+    gk2.v = 0;
     this._roadColorMode = trafficView ? 1 : 0;
     this._lastMarkCount = mk;
     // 笔画几何 / 标线采样缓存：每次重建路网都同步刷新（即使这次不重建标线图元）
@@ -1404,7 +1521,9 @@ export class WorldView {
             const [ex, ez] = edge[q];
             const p = run[q];
             const top = p.y + h;
-            const bot = p.y - 0.05; // 侧壁向下埋一点，避免坡道处露缝
+            // 高架桥面：侧壁向下做成梁高（DECK_T，约 0.3），让桥面看起来是一根梁而不是薄片
+            const isElevCell = !!(c.roadElev && c.roadElev[p.ci]);
+            const bot = p.y - (isElevCell ? 0.30 : 0.05); // 地面路只埋一点，高架露出梁高
             pos.push(ex, top, ez, ex, bot, ez);
             nrm.push(0, 0.5, 0, 0, -0.2, 0); // 侧壁法线近似（Lambert 下足够）
             const cc = colorAt(p.ci, lvl);
@@ -1424,7 +1543,9 @@ export class WorldView {
           const p = run[q];
           const gyk = p.y;
           const base = pos.length / 3;
-          pos.push(lx, gyk + h, lz, rx, gyk + h, rz, rx, gyk, rz, lx, gyk, lz);
+          const isElevCap = !!(c.roadElev && c.roadElev[p.ci]);
+          const botY = gyk - (isElevCap ? 0.30 : 0);
+          pos.push(lx, gyk + h, lz, rx, gyk + h, rz, rx, botY, rz, lx, botY, lz);
           nrm.push(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
           const cc = colorAt(p.ci, lvl);
           for (let t = 0; t < 4; t++) col.push(cc[0], cc[1], cc[2]);
