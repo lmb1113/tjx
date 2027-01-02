@@ -17,7 +17,7 @@ import { VIEW_KEYS, VIEW_GROUPS, VIEW_BY_KEY } from '../sim/views.js';
 
 const SAVE_KEY = 'modelforge-city-save-v1';
 
-// 俯仰（F 俯视 / R 仰视）的可调范围与手感：单位弧度。
+// 俯仰（R 俯视 / F 仰视）的可调范围与手感：单位弧度。
 // 注意：这里用的是 OrbitControls 的极角 polar（相机与 +Y 轴的夹角）：
 //   - polar 越小 → 相机越靠上 → 越是俯视（top-down）；polar = 0 就是正上方
 //   - polar ≈ π/2 → 相机与目标同高（平视）；polar > π/2 → 相机低于目标（仰视）
@@ -230,7 +230,7 @@ export class App {
       else if (k === '1') this.setTool('road', { roadType: 1 });
       else if (k === '2') this.setTool('road', { roadType: 2 });
       else if (k === '3') this.setTool('road', { roadType: 3 });
-      // 注意：R / F 已分配给相机俯仰（R 仰视、F 俯视），不再作为分区/设施工具切换键；
+      // 注意：R / F 已分配给相机俯仰（R 俯视、F 仰视），不再作为分区/设施工具切换键；
       // 住宅/商业/工业用 C / V / X 或底栏选择，服务设施从底栏「设施」进入
       else if (k === 'c') this.setTool('zone', { zoneType: Z_C });
       else if (k === 'v') this.setTool('zone', { zoneType: Z_I });
@@ -312,15 +312,15 @@ export class App {
   }
 
   /**
-   * 相机俯仰（F 俯视 / R 仰视）：F 让相机升高趋近正上方（俯视），R 让相机降低到目标下方（仰视）。
+   * 相机俯仰（F 仰视 / R 俯视）：F 让相机降低到目标下方（仰视），R 让相机升高趋近正上方（俯视）。
    * 与 Q/E 同一套「目标 + 指数平滑」：按住持续推进、松开收敛；只改极角，保持目标点 / 方位角 / 距离不变。
    * 极角是 OrbitControls 的 polar（与 +Y 夹角）：减小 = 抬高相机（俯视），增大 = 压低相机（仰视）。
    * 受 PITCH.min / PITCH.max 限制，不会翻到地下。
    */
   _applyPitch(dt) {
     const kr = this._keys.has('r'), kf = this._keys.has('f');
-    // F = 俯视（相机升高 → polar 减小）；R = 仰视（相机降低 → polar 增大）
-    const want = (kr ? 1 : 0) - (kf ? 1 : 0);
+    // R = 俯视（相机升高 → polar 减小）；F = 仰视（相机降低 → polar 增大）
+    const want = (kf ? 1 : 0) - (kr ? 1 : 0);
     if (this._qPitch === undefined) {
       this._qPitch = this.controls.getPolarAngle ? this.controls.getPolarAngle() : 0.82;
       this._qPitchTgt = this._qPitch;
