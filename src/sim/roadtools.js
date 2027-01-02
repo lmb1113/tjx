@@ -614,5 +614,6 @@ export function moveRoadNode(city, x, y, nx, ny, opts = {}) {
     if (r.ok) { added.push([sx, sy]); cost += r.cost || 0; }
   }
   city.dirty.graph = true;
+  city.dirty.coverage = true; // 移路/重连可能改变旁边设施的接路状态
   return { ok: true, removed, added, cost, type };
 }

@@ -1353,7 +1353,11 @@ export class App {
         if (this.world.refreshFacilities) this.world.refreshFacilities(); else this.world.onFacilityBuilt();
         this.city.markCoverageDirty();
         this.ui.refreshAll();
-        if (r.demolished > 0) this.ui.toast(def.name + ' 已建成', `覆盖并推倒了 ${r.demolished} 栋建筑、清理 ${r.cleared} 格分区`, 'info', 2200);
+        if (r.connected === false) {
+          this.ui.toast(def.name + ' 已建成 · 未接路', '设施占地外圈没有可通行地面道路 → 不工作（不提供覆盖 / 容量 / 服务车）。在设施旁铺一条路即可恢复', 'warn', 3600);
+        } else if (r.demolished > 0) {
+          this.ui.toast(def.name + ' 已建成', `覆盖并推倒了 ${r.demolished} 栋建筑、清理 ${r.cleared} 格分区`, 'info', 2200);
+        }
       } else if (r.reason) this.ui.toast(`${def.name} 无法建造`, r.reason, 'warn');
       return;
     }

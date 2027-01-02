@@ -17,6 +17,7 @@ import { POLICY_LIST, POLICY_BY_KEY, defaultPolicies, normalizePolicies, policyE
 import { FIRE, normalizeFire, fireRisk, fireFightProgress, fireSpreads } from './disaster.js';
 import { TOURISM, tourismModel, tourismHappy } from './tourism.js';
 import { isDual, dirAxis, overAxisOf, overNode, cellOfNode, isOverNode, trafficMaskOf, layerOnAxis, layerLinkOk, axisType } from './overpass.js';
+import { facilityConnected, facilityAccessCell } from './facaccess.js';
 
 const TAU = TRAFFIC.tau;
 const BPR_K = TRAFFIC.bprK;
@@ -710,7 +711,10 @@ export class City {
     }
     if (demolished > 0) this.dirty.coverage = true;
     if (def.cov === 'rail' || def.cov === 'metro' || def.cov === 'air' || def.cov === 'sea') this.dirty.transit = true;
-    return { ok: true, cost: def.cost, cleared, demolished };
+    // 接路判定：设施占地外圈紧邻可通行地面道路才生效（没有接路也能建，但不工作，铺一条路贴上即可恢复）
+    const connected = facilityConnected(this, this.facilities[idx]);
+    this.dirty.coverage = true;
+    return { ok: true, cost: def.cost, cleared, demolished, connected };
   }
 
   // =====================================================================
@@ -726,6 +730,28 @@ export class City {
   }
 
   /**
+   * 设施是否「接入道路」：占地外圈（边相邻）紧邻至少 1 格可通行地面道路（普通道路，非轨道 / 非高架 / 非隧道）。
+   * 未接路的设施不工作：不提供覆盖 / 容量 / 污染 / 噪声，不派服务车，也不能升级。
+   * cell 可以是设施占用的任意一格。
+   */
+  facilityConnected(cell) {
+    const f = this.facilityAt(cell);
+    return !!f && facilityConnected(this, f);
+  }
+  /** 设施接入的最近道路格（没有接路返回 -1） */
+  facilityAccessCell(cell) {
+    const f = this.facilityAt(cell);
+    return f ? facilityAccessCell(this, f) : -1;
+  }
+  /** 设施接入汇总 { total, on, off }（on = 已接路，off = 未接路不生效） */
+  facilityAccessStats() {
+    let on = 0;
+    const list = this.facilities || [];
+    for (let k = 0; k < list.length; k++) if (facilityConnected(this, list[k])) on++;
+    return { total: list.length, on, off: list.length - on };
+  }
+
+  /**
    * 升级指定设施到下一级。
    * 返回 { ok, lv, prev, cost, title?, text?, reason? }；满级/资金不足/未找到会 ok:false 并带 reason。
    * 升级会同步：dirty.coverage、公用事业、渲染 facSig（设施对象 lv 变化 → 渲染按新等级重建模型）。
@@ -734,6 +760,7 @@ export class City {
     const f = this.facilityAt(cell);
     if (!f) return { ok: false, reason: '此处没有可升级的设施' };
     const def = FAC_DEF[f.type];
+    if (!facilityConnected(this, f)) return { ok: false, reason: '设施未接入道路，无法升级（先在设施旁铺一条道路）' };
     const st = facStat(def, facLvOf(f));
     if (st.maxed) return { ok: false, reason: '已达最高等级', maxed: true, lv: st.lv };
     if (!free && !this.freeMode && this.money < st.upgradeCost) {
@@ -757,6 +784,11 @@ export class City {
     if (ev.day === undefined) ev.day = Math.floor(this.day);
     this.events.push(ev);
     if (this.events.length > 120) this.events.shift();
+  }
+
+  /** 路网变化后可能改变设施接路状态 → 需要重算覆盖（只在设施存在时） */
+  _markFacAccessCoverage() {
+    if (this.facilities.length > 0) this.dirty.coverage = true;
   }
 
   // =====================================================================
@@ -801,6 +833,7 @@ export class City {
       if (this.routes && this.routes.length) { this.pruneRoutes(); this.dirty.transit = true; }
       // 拆路后不再临街：原本贴着这条路规划的分区跟着清掉（连带拆掉这些格上的建筑）
       const pruned = this._pruneZonesNear(i);
+      this._markFacAccessCoverage();
       return { ok: true, cost: 40, action: 'remove', zonePruned: pruned };
     }
     const def = ROAD_DEF[type];
@@ -820,6 +853,7 @@ export class City {
       this.roadLanes[i] = 0;
       this.signal[i] = 0;
       this.money -= c0;
+      this._markFacAccessCoverage();
       return { ok: true, cost: c0, action: 'add' };
     }
     // 改等级 / 改高度级别（升/降几级都按差价结算）
@@ -839,6 +873,7 @@ export class City {
     // 改成不再临街的道路（高速/快速路/高架/轨道）→ 原本贴着这条路规划的分区跟着清掉
     const stillFront = elev === 0 && nd && nd.zoning && !nd.track;
     const zonePruned = stillFront ? 0 : this._pruneZonesNear(i);
+    this._markFacAccessCoverage();
     return { ok: true, cost, action: 'upgrade', zonePruned };
   }
 
@@ -1295,11 +1330,12 @@ export class City {
   // 公共交通：线路（公交 / 出租 / 货运）与轨道（地铁 / 铁路）
   // =====================================================================
 
-  /** 公共设施占用的「站点」列表（按类别） */
+  /** 公共设施占用的「站点」列表（按类别；未接路的站点不工作，不计入） */
   transitStops(kind) {
     const out = [];
     for (const f of this.facilities) {
       const d = FAC_DEF[f.type];
+      if (!facilityConnected(this, f)) continue; // 未接路设施不工作：不能当枢纽/站点
       if (kind === 'metro' && d.cov === 'metro') out.push({ x: f.x + (d.size - 1) / 2, y: f.y + (d.size - 1) / 2, f });
       else if (kind === 'rail' && d.cov === 'rail') out.push({ x: f.x + (d.size - 1) / 2, y: f.y + (d.size - 1) / 2, f });
       else if (kind === 'air' && d.cov === 'air') out.push({ x: f.x + (d.size - 1) / 2, y: f.y + (d.size - 1) / 2, f });
@@ -1655,6 +1691,7 @@ export class City {
       for (const f of this.facilities) {
         const d = FAC_DEF[f.type];
         if (!d) continue;
+        if (!facilityConnected(this, f)) continue; // 未接路的站点不工作，不能当线路站点
         if ((track === 'metro' && d.cov === 'metro') || (track === 'rail' && d.cov === 'rail')) {
           const cx = Math.floor(f.x + (d.size - 1) / 2), cy = Math.floor(f.y + (d.size - 1) / 2);
           out.push({ x: cx, y: cy, kind: 'station', f });
@@ -3019,6 +3056,7 @@ export class City {
     pol.fill(0);
     for (const f of this.facilities) {
       const def = FAC_DEF[f.type];
+      if (!facilityConnected(this, f)) continue; // 未接路设施不工作：不产生污染
       const fst = facStat(def, facLvOf(f));
       if (!fst.pollution) continue;
       const cx = f.x + (def.size - 1) / 2;
@@ -3047,6 +3085,7 @@ export class City {
     for (const f of this.facilities) {
       const def = FAC_DEF[f.type];
       if (!def.cov || def.cov === 'power' || def.cov === 'water') continue;
+      if (!facilityConnected(this, f)) continue; // 未接路设施不工作：不提供覆盖
       const field = this.cov[def.cov];
       const rad = facStat(def, facLvOf(f)).radius;
       const s = def.size;
@@ -3082,6 +3121,7 @@ export class City {
     for (const f of this.facilities) {
       const def = FAC_DEF[f.type];
       if (def.cov !== 'power' && def.cov !== 'water') continue;
+      if (!facilityConnected(this, f)) continue; // 未接路设施不工作：水电不覆盖
       const field = this.cov[def.cov];
       const rad = facStat(def, facLvOf(f)).radius;
       const cx = f.x + (def.size - 1) / 2;
@@ -3098,6 +3138,7 @@ export class City {
     nf.fill(0);
     for (const f of this.facilities) {
       const def = FAC_DEF[f.type];
+      if (!facilityConnected(this, f)) continue; // 未接路设施不工作：不产生噪声
       const lvF = facLvOf(f);
       const lvl = (def.key === 'POWER' ? 0.8 : def.key === 'AIRPORT' ? 0.5 : def.key === 'TREATMENT' ? 0.55 : def.key === 'TRASH' ? 0.45
         : def.key === 'PORT' ? 0.35 : def.key === 'TRAIN_STATION' ? 0.3 : def.key === 'METRO_STATION' ? 0.2
@@ -3988,7 +4029,9 @@ export class City {
     const sup = { power: 0, water: 0, trash: 0, school: 0, health: 0, police: 0 };
     for (const f of this.facilities) {
       const d = FAC_DEF[f.type];
-      if (d.cov in sup) sup[d.cov] += facStat(d, facLvOf(f)).capacity;
+      if (!(d.cov in sup)) continue;
+      if (!facilityConnected(this, f)) continue; // 未接路设施不工作：不计容量
+      sup[d.cov] += facStat(d, facLvOf(f)).capacity;
     }
     // 部门预算：拨款倍率 → 产能倍率（0.5→0.62、1→1、1.5→1.42）
     const bud = this.budget || normalizeBudget(null);

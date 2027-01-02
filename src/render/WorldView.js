@@ -26,6 +26,7 @@ import { analyzeRoadNet, buildRoadMarks, buildStrokeMarks, analyzeOverNet, build
 import { strokeRuns, heightAtGrid, analyzeStrokeNet } from './strokegrid.js';
 import { isDual, overAxisOf, layerLinkOk } from '../sim/overpass.js';
 import { buildRoadSurface, buildStrokeJunctions, buildOverSurface, ROAD_LIFT as RG_LIFT } from './roadgeom.js';
+import { facilityConnected, facilityAccessCell } from '../sim/facaccess.js';
 
 /**
  * 施工裁剪材质：按每实例的施工高度 aGrow 裁掉高于它的片元（世界高度 = 模型本地 y，因为 y 方向不做缩放）。
@@ -837,7 +838,8 @@ export class WorldView {
     }
     for (let k = 0; k < c.facilities.length; k++) {
       const f = c.facilities[k];
-      fs = (fs * 31 + f.type * 131 + f.x * 17 + f.y + ((f.lv | 0) || 1) * 997) | 0;
+      // 接路状态参与签名：设施旁边修/拆路时自动重建（未接路警告牌随之显隐）
+      fs = (fs * 31 + f.type * 131 + f.x * 17 + f.y + ((f.lv | 0) || 1) * 997 + (facilityConnected(c, f) ? 7 : 3)) | 0;
     }
     let rts = 0;
     for (const r of c.routes || []) rts = (rts * 31 + r.id * 131 + r.cells.length * 17 + (r.stops ? r.stops.length * 37 : 0) + (r.type === 'metro' ? 3 : r.type === 'rail' ? 5 : 7)) | 0;
@@ -2039,6 +2041,38 @@ export class WorldView {
     m.hook.setMatrixAt(counts.hook++, d.matrix);
   }
 
+  /** 「未接路」警告牌的底座描边材质（共享，懒创建） */
+  _facWarnBarMat() {
+    if (this._facWarnBarMatCache) return this._facWarnBarMatCache;
+    this._facWarnBarMatCache = new THREE.MeshBasicMaterial({ color: 0xd93a3a, transparent: true, opacity: 0.9, depthWrite: false });
+    return this._facWarnBarMatCache;
+  }
+
+  /** 「未接路」警告牌贴图材质（canvas：红底白字圆角牌），懒创建并缓存 */
+  _facWarnMat() {
+    if (this._facWarnMatCache) return this._facWarnMatCache;
+    const cv = document.createElement('canvas');
+    cv.width = 256; cv.height = 72;
+    const ctx = cv.getContext('2d');
+    const r = 16, x0 = 4, y0 = 4, x1 = 252, y1 = 68;
+    ctx.fillStyle = 'rgba(120, 22, 22, 0.94)';
+    ctx.beginPath();
+    ctx.moveTo(x0 + r, y0); ctx.lineTo(x1 - r, y0); ctx.quadraticCurveTo(x1, y0, x1, y0 + r);
+    ctx.lineTo(x1, y1 - r); ctx.quadraticCurveTo(x1, y1, x1 - r, y1);
+    ctx.lineTo(x0 + r, y1); ctx.quadraticCurveTo(x0, y1, x0, y1 - r);
+    ctx.lineTo(x0, y0 + r); ctx.quadraticCurveTo(x0, y0, x0 + r, y0); ctx.closePath(); ctx.fill();
+    ctx.strokeStyle = '#ff6b6b'; ctx.lineWidth = 4; ctx.stroke();
+    ctx.fillStyle = '#fff3f3';
+    ctx.font = 'bold 30px "Microsoft YaHei", sans-serif';
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText('未接路 · 不工作', 128, 37);
+    const tex = new THREE.CanvasTexture(cv);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthWrite: false, depthTest: false });
+    this._facWarnMatCache = mat;
+    return mat;
+  }
+
   _rebuildFacilities() {
     // 先把旧实例按坐标留档再摘掉旧组；旧组里未被复用的模型/自建几何在此释放（缓存几何不释放）
     const oldByKey = this._facOld || (this._facOld = new Map());
@@ -2128,8 +2162,28 @@ export class WorldView {
       }
       sel.visible = false;
       g.add(sel);
+      // ---- 未接路警告牌（设施占地外圈没有可通行地面道路 → 不工作：红色「未接路」标牌 + 占地底座描红）----
+      const connected = facilityConnected(c, f);
+      let warn = null;
+      if (!connected) {
+        warn = new THREE.Group();
+        const wW = def.size * CELL + 0.5, wT = 0.26, wH = 0.35;
+        const wMat = this._facWarnBarMat();
+        for (const [bx, bz, bw, bd] of [[0, -wW / 2, wW, wT], [0, wW / 2, wW, wT], [-wW / 2, 0, wT, wW], [wW / 2, 0, wT, wW]]) {
+          const m = new THREE.Mesh(new THREE.BoxGeometry(bw, wH, bd), wMat);
+          m.position.set(bx, 0.30, bz);
+          m.renderOrder = 6;
+          warn.add(m);
+        }
+        const spr = new THREE.Sprite(this._facWarnMat());
+        spr.position.set(0, Math.max(2.6, top + 1.6), 0);
+        spr.scale.set(3.4, 0.95, 1);
+        spr.renderOrder = 12;
+        warn.add(spr);
+        g.add(warn);
+      }
       this.facGroup.add(g);
-      this.facMeshes.push({ group: g, ring, sel, model, anim, x: f.x, y: f.y, s: def.size, type: f.type, lv, cx, cz, top, def, geoKey: def.key + '@' + lv });
+      this.facMeshes.push({ group: g, ring, sel, warn, connected, model, anim, x: f.x, y: f.y, s: def.size, type: f.type, lv, cx, cz, top, def, geoKey: def.key + '@' + lv });
     }
     // 释放未被复用的旧模型（已拆除 / 已升级换型）与旧 ring / 高亮几何
     const liveModels = new Set(this.facMeshes.map((m) => m.model).filter(Boolean));
@@ -2137,6 +2191,7 @@ export class WorldView {
       if (fm.model && !liveModels.has(fm.model) && fm.model.geometry && fm.model.geometry.userData.own) fm.model.geometry.dispose();
       if (fm.ring && fm.ring.geometry) fm.ring.geometry.dispose();
       if (fm.sel) for (const ch of fm.sel.children) { ch.geometry && ch.geometry.dispose(); }
+      if (fm.warn) for (const ch of fm.warn.children) { if (ch.geometry) ch.geometry.dispose(); }
     }
     // 清理已拆除设施的动画记录
     for (const k of [...this._facAnim.keys()]) if (!seen.has(k)) this._facAnim.delete(k);
@@ -2700,8 +2755,10 @@ export class WorldView {
     g.userData.facSize = def.size;
     const x = this._hover % GRID, y = (this._hover / GRID) | 0;
     g.position.set(wx(x) + (def.size - 1) * CELL / 2, this.groundYF(x, y) + 0.14, wz(y) + (def.size - 1) * CELL / 2);
-    const ok = this._canPlaceFacility(def, x, y);
-    g.material.color.setHex(ok ? 0x2f7de1 : 0xd23b3b);
+    const st = this._placeFacilityState(def, x, y);
+    // 蓝 = 可建且接路；橙 = 可建但未接路（建成后不工作，需在旁铺路）；红 = 不可建
+    g.material.color.setHex(st === 'ok' ? 0x2f7de1 : st === 'noroad' ? 0xe08a2f : 0xd23b3b);
+    g.userData.facState = st;
   }
 
   _canPlaceFacility(def, x, y) {
@@ -2713,6 +2770,13 @@ export class WorldView {
       if (c.terrain[i] === 2 || c.road[i] || c.facType[i]) return false;
     }
     return true;
+  }
+
+  /** 设施放置预览状态：'ok' 可建且接路 / 'noroad' 可建但外圈没有可通行地面道路（建成不工作） / 'bad' 不可建 */
+  _placeFacilityState(def, x, y) {
+    if (!this._canPlaceFacility(def, x, y)) return 'bad';
+    const c = this.city;
+    return facilityConnected(c, { x, y, s: def.size }) ? 'ok' : 'noroad';
   }
 
   setSelected(cell) {

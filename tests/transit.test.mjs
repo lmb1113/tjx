@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { City } from '../src/sim/City.js';
 import { applyPreset } from '../src/sim/preset.js';
-import { GRID, N, FAC_BY_KEY, TRANSIT, LINE_TYPES, VEHICLE_DEF, ROAD_DEF } from '../src/sim/constants.js';
+import { GRID, N, FAC_BY_KEY, FAC_DEF, TRANSIT, LINE_TYPES, VEHICLE_DEF, ROAD_DEF } from '../src/sim/constants.js';
 
 const I = (x, y) => y * GRID + x;
 
@@ -143,12 +143,28 @@ test('水运与航空：港口/机场可建并产生航线与航班', () => {
     if (c.buildFacility(FAC_BY_KEY.PORT.id, x, y).ok) { portOk = true; break outer; }
   }
   assert.ok(portOk, '河岸应能建港口');
+  // 设施必须接路才工作：在港口 / 机场占地外圈铺一小段支路
+  const wire = (f) => {
+    const sz = f.s || FAC_DEF[f.type].size;
+    const free = (px, py) => px >= 0 && py >= 0 && px < GRID && py < GRID && !c.road[py * GRID + px] && c.facType[py * GRID + px] === 0 && c.terrain[py * GRID + px] !== 2;
+    for (let dx = 0; dx < sz; dx++) {
+      if (free(f.x + dx, f.y - 1)) { c.setRoad(f.x + dx, f.y - 1, 1); return true; }
+      if (free(f.x + dx, f.y + sz)) { c.setRoad(f.x + dx, f.y + sz, 1); return true; }
+    }
+    for (let dy = 0; dy < sz; dy++) {
+      if (free(f.x - 1, f.y + dy)) { c.setRoad(f.x - 1, f.y + dy, 1); return true; }
+      if (free(f.x + sz, f.y + dy)) { c.setRoad(f.x + sz, f.y + dy, 1); return true; }
+    }
+    return false;
+  };
+  for (const f of c.facilities) if (FAC_DEF[f.type].key === 'PORT') assert.equal(wire(f), true, '港口旁应能铺路接路');
   // 机场
   let airOk = false;
   for (let y = 2; y < 40 && !airOk; y++) for (let x = 2; x < 40 && !airOk; x++) {
-    if (c.buildFacility(FAC_BY_KEY.AIRPORT.id, x, y).ok) airOk = true;
+    if (c.buildFacility(FAC_BY_KEY.AIRPORT.id, x, y).ok) { airOk = true; break; }
   }
   assert.ok(airOk, '应能建机场');
+  for (const f of c.facilities) if (FAC_DEF[f.type].key === 'AIRPORT') assert.equal(wire(f), true, '机场旁应能铺路接路');
   c.dirty.coverage = true; c._rebuildCoverage();
   for (let i = 0; i < 40; i++) c.tickDay(1);
   assert.ok((c._seaRoutes || []).length >= 1, '港口应生成水上航线');

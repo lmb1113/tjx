@@ -135,6 +135,9 @@ test('没有连接口 → 不长楼、不迁入（人和车不是凭空来的）
   const prev = c.freeMode; c.freeMode = true;
   const d0 = c.buildFacility(1, 6, 4); void d0; // 电厂
   c.buildFacility(2, 14, 4); // 水厂
+  // 设施必须接路才工作：在它们南侧各铺一条支路（不接到边界，依然是内部路）
+  for (let x = 6; x <= 8; x++) c.setRoad(x, 7, R_LOCAL);
+  for (let x = 14; x <= 15; x++) c.setRoad(x, 6, R_LOCAL);
   c.freeMode = prev;
   c.dirty.graph = true; c.dirty.coverage = true; c._rebuildGraph(); c._rebuildCoverage();
   c.demand.R = 100;

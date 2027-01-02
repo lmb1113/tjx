@@ -104,8 +104,9 @@ test('噪声场：工业建筑与设施噪声源会抬高周边噪音，住宅�
   assert.ok(noiseAt(20, 25) > 0.2, '工业建筑周边应有明显噪声');
   assert.ok(noiseAt(20, 25) > noiseAt(14, 25), '工业区应比住宅区吵');
   assert.ok(noiseAt(40, 10) < 0.15, '远离道路与工业的住宅应较安静');
-  // 电厂噪声源：在设施附近应写入 noiseFac
+  // 电厂噪声源：在设施附近应写入 noiseFac（设施必须接路才工作 → 在占地北侧铺一条支路）
   assert.equal(c.buildFacility(FAC_BY_KEY.POWER.id, 6, 6).ok, true);
+  for (let x = 6; x <= 8; x++) c.setRoad(x, 5, 1);
   c.dirty.coverage = true;
   c._rebuildCoverage();
   assert.ok(c.noiseFac[8 * GRID + 8] > 0.5, '燃煤电厂应产生强噪声源');

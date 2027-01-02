@@ -24,6 +24,10 @@ function flat() {
   c.dirty.coverage = true; c._rebuildCoverage();
   return c;
 }
+/** 在 (x,y) 处铺一段横向支路（用作车站接路；设施必须接路才工作） */
+function roadNear(c, x, y, len = 2) {
+  for (let dx = 0; dx < len; dx++) if (!c.road[I(x + dx, y)]) c.setRoad(x + dx, y, R_LOCAL);
+}
 
 test('轨道并入路网：地铁轨(9)/铁路轨(10) 是 ROAD_DEF 类型，参数完整且不承载汽车', () => {
   const metro = ROAD_DEF[9], rail = ROAD_DEF[10];
@@ -103,6 +107,7 @@ test('站点线路：地铁线需轨道连通且站点吸附轨道；不能连�
   for (let x = 6; x <= 34; x++) c.setRoad(x, 24, 9);
   c.dirty.graph = true; c._rebuildGraph();
   // 建两个地铁站（在轨道北侧）
+  roadNear(c, 10, 22); roadNear(c, 26, 22); // 车站旁铺支路（设施必须接路才工作）
   const m1 = c.buildFacility(FAC_BY_KEY.METRO_STATION.id, 10, 20);
   const m2 = c.buildFacility(FAC_BY_KEY.METRO_STATION.id, 26, 20);
   assert.equal(m1.ok && m2.ok, true, '能建两座地铁站');
@@ -135,6 +140,7 @@ test('站点线路：铁路线（站+铁轨）与公交线（道路）同样可�
   const c = flat();
   // 铁路：一条铁轨 + 两座火车站
   for (let x = 4; x <= 36; x++) c.setRoad(x, 30, 10);
+  roadNear(c, 6, 25, 3); roadNear(c, 26, 25, 3); // 车站旁铺支路接路
   c.buildFacility(FAC_BY_KEY.TRAIN_STATION.id, 6, 26);
   c.buildFacility(FAC_BY_KEY.TRAIN_STATION.id, 26, 26);
   const railStops = c.transitStops('rail').map((s) => [Math.floor(s.x), Math.floor(s.y)]);
@@ -160,6 +166,7 @@ test('站点线路：铁路线（站+铁轨）与公交线（道路）同样可�
 test('列车沿站点线路运行：地铁/火车车辆只走在轨道格、会移动、车辆数随线路生成', () => {
   const c = flat();
   for (let x = 6; x <= 34; x++) c.setRoad(x, 24, 9);
+  roadNear(c, 10, 22); roadNear(c, 26, 22);
   c.buildFacility(FAC_BY_KEY.METRO_STATION.id, 10, 20);
   c.buildFacility(FAC_BY_KEY.METRO_STATION.id, 26, 20);
   const stops = c.transitStops('metro').map((s) => [Math.floor(s.x), Math.floor(s.y)]);
@@ -190,6 +197,7 @@ test('列车沿站点线路运行：地铁/火车车辆只走在轨道格、会�
 test('存档往返：路网轨道 + 站点线路保留；旧 tracks 存档自动迁移到路网轨道', () => {
   const c = flat();
   for (let x = 6; x <= 30; x++) c.setRoad(x, 24, 9);
+  roadNear(c, 10, 22); roadNear(c, 24, 22);
   c.buildFacility(FAC_BY_KEY.METRO_STATION.id, 10, 20);
   c.buildFacility(FAC_BY_KEY.METRO_STATION.id, 24, 20);
   const stops = c.transitStops('metro').map((s) => [Math.floor(s.x), Math.floor(s.y)]);

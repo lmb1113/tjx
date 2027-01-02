@@ -21,6 +21,7 @@ import {
 } from './constants.js';
 import { signalStateAt } from './signals.js';
 import { DAY, levelOf, commuteSplit, advanceClock } from './daytime.js';
+import { facilityConnected } from './facaccess.js';
 
 const HALF = GRID / 2;
 const wx = (x) => (x - HALF + 0.5) * CELL;
@@ -609,6 +610,19 @@ const facilityRoad = (city, f) => {
   return best;
 };
 
+/** 能够派服务车的设施：必须接入道路（facilityRoad 找到的基地出入口必须可通行） */
+function serviceFacilities(city, cov) {
+  const out = [];
+  for (const f of city.facilities || []) {
+    const d = FAC_DEF[f.type];
+    if (!d || d.cov !== cov) continue;
+    if (!facilityConnected(city, f)) continue; // 未接路设施不工作：不派车
+    if (facilityRoad(city, f) < 0) continue;
+    out.push(f);
+  }
+  return out;
+}
+
 /** 设施/建筑可用的“服务点”道路格列表：建成区（有建筑的住宅/商业/工业）附近道路 */
 function serviceTargets(city, zones) {
   const out = [];
@@ -642,9 +656,8 @@ function randomRoadTarget(city, start, lo, hi, kind, rng) {
 
 /** 生成一次服务车任务（基地 → 服务点… → 基地）：返回 { cells, works, vmax } 或 null */
 function makeServiceMission(city, kind, role, rng) {
-    const facsOf = (cov) => (city.facilities || []).filter((f) => { const d = FAC_DEF[f.type]; return d && d.cov === cov; });
     const covOf = { garbage: 'trash', ambulance: 'health', fire: 'fire', police: 'police' }[role];
-    const facs = facsOf(covOf);
+    const facs = serviceFacilities(city, covOf);
     if (!facs.length) return null;
     const f = facs[Math.floor(rng() * facs.length)];
     const base = facilityRoad(city, f);
@@ -785,7 +798,6 @@ export function buildVehicles(city) {
   // ------------------------------------------------------------------
   // A) 特殊服务车辆：基地 ↔ 服务点（沿道路寻路）
   // ------------------------------------------------------------------
-  const facsOf = (cov) => (city.facilities || []).filter((f) => { const d = FAC_DEF[f.type]; return d && d.cov === cov; });
   const servicePlan = [
     ['garbage', 'garbageTruck', 3],
     ['ambulance', 'ambulance', 2],
@@ -793,7 +805,7 @@ export function buildVehicles(city) {
     ['police', 'policeCar', 2],
   ];
   for (const [role, kind, n] of servicePlan) {
-    const facs = facsOf({ garbage: 'trash', ambulance: 'health', fire: 'fire', police: 'police' }[role]);
+    const facs = serviceFacilities(city, { garbage: 'trash', ambulance: 'health', fire: 'fire', police: 'police' }[role]);
     if (!facs.length) continue;
     for (let q = 0; q < n; q++) {
       const m = makeServiceMission(city, kind, role, rng);
@@ -1249,8 +1261,7 @@ export class TrafficSystem {
     const conns = (c.connections || []).length;
     const inTarget = conns ? Math.round(Math.min(16, Math.max(2, conns * 2.2 + Math.min(8, base * 0.2))) * L.inbound) : 0;
     // 服务车辆（基地 ↔ 服务点）：各设施有对应车辆即持续值勤（夜间也保留值班车）
-    const facs = c.facilities || [];
-    const hasCov = (cov) => facs.some((f) => { const d = FAC_DEF[f.type]; return d && d.cov === cov; });
+    const hasCov = (cov) => serviceFacilities(c, cov).length > 0;
     const svc = {
       garbage: hasCov('trash') ? 3 : 0,
       ambulance: hasCov('health') ? 2 : 0,
@@ -2021,7 +2032,7 @@ export class TrafficSystem {
     const rng = this._rng;
     const role = v.role;
     const covOf = { garbage: 'trash', ambulance: 'health', fire: 'fire', police: 'police' }[role];
-    const facs = (c.facilities || []).filter((f) => { const d = FAC_DEF[f.type]; return d && d.cov === covOf; });
+    const facs = serviceFacilities(c, covOf);
     if (!facs.length) return false;
     const kind = v.kind;
     for (let attempt = 0; attempt < 3; attempt++) {

@@ -207,7 +207,8 @@ export function zoneSubHtml(app) {
 
 /** 设施大类：按 FAC_GROUPS 每组一行，图标 + 名称 + 造价 */
 export function facilitySubHtml(app) {
-  return '<div class="sub-row sub-note"><span class="sub-tip">设施可以建在分区/建筑上：建成时自动清掉分区、推倒范围内的房子（像天际线里把消防站塞进街区）</span></div>' + FAC_GROUPS.map((g) => {
+  return '<div class="sub-row sub-note"><span class="sub-tip">设施必须「接路」才工作：占地外圈边相邻至少一格可通行地面道路（普通道路，非轨道/高架/隧道）；未接路的设施不提供覆盖·容量·服务车、不能升级（预览橙色=可建但未接路，红框牌子提示）</span></div>'
+    + '<div class="sub-row sub-note"><span class="sub-tip">设施可以建在分区/建筑上：建成时自动清掉分区、推倒范围内的房子（像天际线里把消防站塞进街区）</span></div>' + FAC_GROUPS.map((g) => {
     const btns = g.ids.map((key) => {
       const def = FAC_DEF.find((d) => d && d.key === key);
       if (!def) return '';

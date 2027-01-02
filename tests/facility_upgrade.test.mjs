@@ -13,6 +13,19 @@ function flatCity() {
   c.dirty.coverage = true; c._rebuildCoverage();
   return c;
 }
+/** 设施必须接路才工作：在占地外圈（边相邻）铺一条支路（找不到空地返回 false） */
+function wire(c, x, y, s) {
+  const free = (px, py) => px >= 0 && py >= 0 && px < GRID && py < GRID && !c.road[I(px, py)] && c.facType[I(px, py)] === 0;
+  for (let dx = 0; dx < s; dx++) {
+    if (free(x + dx, y - 1)) { c.setRoad(x + dx, y - 1, 1); return true; }
+    if (free(x + dx, y + s)) { c.setRoad(x + dx, y + s, 1); return true; }
+  }
+  for (let dy = 0; dy < s; dy++) {
+    if (free(x - 1, y + dy)) { c.setRoad(x - 1, y + dy, 1); return true; }
+    if (free(x + s, y + dy)) { c.setRoad(x + s, y + dy, 1); return true; }
+  }
+  return false;
+}
 
 test('facStat：等级 1..3 的半径/容量/维护/污染/费用为纯函数且单调', () => {
   for (const d of FAC_DEF.filter((x) => x && x.id)) {
@@ -38,6 +51,9 @@ test('buildFacility 建出 1 级设施；upgradeFacility 升至 2→3 级并扣�
   const cell = I(18, 18);
   const f = c.facilityAt(cell);
   assert.equal(f.lv, 1, '新建设施应为 1 级');
+  assert.equal(r.connected, false, '孤立设施建出来时未接路（不工作）');
+  assert.equal(wire(c, 18, 18, coal.size), true, '在设施旁铺一条支路让它接路');
+  assert.equal(c.facilityConnected(cell), true, '铺路后设施接入道路');
   c.money = 1e6;
   const m0 = c.money;
   const u2 = c.upgradeFacility(cell);
@@ -67,6 +83,7 @@ test('buildFacility 建出 1 级设施；upgradeFacility 升至 2→3 级并扣�
     assert.ok(placed, `${d.key} 应能建出来`);
     const f2 = c2.facilities[c2.facilities.length - 1];
     const cell2 = f2.y * GRID + f2.x;
+    assert.equal(wire(c2, f2.x, f2.y, d.size), true, `${d.key} 旁应能铺路接路`);
     for (let lv = 2; lv <= FAC_MAX_LV; lv++) {
       const u = c2.upgradeFacility(cell2);
       assert.equal(u.ok, true, `${d.key} 应能升到 ${lv} 级：${u.reason}`);
@@ -79,6 +96,7 @@ test('升级带来的真实效果：覆盖半径扩大（远处格被覆盖）�
   const c = flatCity();
   const w = FAC_BY_KEY.WATER;
   assert.equal(c.buildFacility(w.id, 10, 10).ok, true);
+  assert.equal(wire(c, 10, 10, w.size), true, '水厂旁铺一条支路接路');
   c.dirty.coverage = true; c._rebuildCoverage();
   const st1 = facStat(w, 1), st3 = facStat(w, 3);
   // 找一个位于 1 级半径外、3 级半径内的格子（沿 x 方向）
@@ -102,6 +120,7 @@ test('资金不足时不能升级（不扣款、不改等级）', () => {
   const c = flatCity();
   const park = FAC_BY_KEY.POWER;
   assert.equal(c.buildFacility(park.id, 18, 18).ok, true);
+  assert.equal(wire(c, 18, 18, park.size), true);
   c.money = 1;
   c.freeMode = false;
   const cell = I(18, 18);
@@ -139,6 +158,7 @@ test('存档往返：设施等级保留；旧存档（无 lv）读入按 1 级',
   c.money = 1e6;
   const h = FAC_BY_KEY.HOSPITAL;
   assert.equal(c.buildFacility(h.id, 14, 14).ok, true);
+  assert.equal(wire(c, 14, 14, h.size), true);
   c.upgradeFacility(I(14, 14));
   const s = JSON.parse(JSON.stringify(c.toJSON()));
   const saved = s.fac.find((x) => x.t === h.id);

@@ -195,6 +195,7 @@ export function applyInterchange(city, key, cx, cy, rot = 0) {
   let freeFlow = 0;
   if (city.icMask) for (const op of plan.ops) city.icMask[op.y * GRID + op.x] = 1;
   city.dirty.graph = true;
+  city.markCoverageDirty(); // 新铺的路可能让旁边的设施接路 → 覆盖要重算
   city._rebuildGraph();
   const seenRep = new Set();
   for (const op of plan.ops) {

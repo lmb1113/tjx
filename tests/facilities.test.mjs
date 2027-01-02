@@ -14,6 +14,29 @@ function flatCity() {
 }
 const I = (x, y) => y * GRID + x;
 
+/** 给设施占地外圈铺一条支路（设施必须接路才工作：测试里手工补路） */
+function connectFacility(c, x, y, size = 1) {
+  for (let dx = 0; dx < size; dx++) {
+    const rx = x + dx, ry = y - 1;
+    if (ry >= 0 && !c.road[I(rx, ry)] && c.facType[I(rx, ry)] === 0) c.setRoad(rx, ry, 1);
+  }
+}
+
+/** 某设施已建成后，在它四周找一格空地铺支路让它接路（找不到返回 false） */
+function wireFacility(c, f) {
+  const s = f.s || 1;
+  const free = (x, y) => x >= 0 && y >= 0 && x < GRID && y < GRID && !c.road[I(x, y)] && c.facType[I(x, y)] === 0;
+  for (let x = f.x; x < f.x + s; x++) {
+    if (free(x, f.y - 1)) { c.setRoad(x, f.y - 1, 1); return true; }
+    if (free(x, f.y + s)) { c.setRoad(x, f.y + s, 1); return true; }
+  }
+  for (let y = f.y; y < f.y + s; y++) {
+    if (free(f.x - 1, y)) { c.setRoad(f.x - 1, y, 1); return true; }
+    if (free(f.x + s, y)) { c.setRoad(f.x + s, y, 1); return true; }
+  }
+  return false;
+}
+
 test('设施表：29 种、按 id 索引、覆盖类别都在 COV_KEYS 内', () => {
   const list = FAC_DEF.filter((d) => d && d.id);
   assert.equal(list.length, 29);
@@ -29,11 +52,13 @@ test('设施表：29 种、按 id 索引、覆盖类别都在 COV_KEYS 内', () 
 test('同类多设施：电容量相加（煤电+风电）；公园可叠加覆盖；污水处理压低污染', () => {
   const c = flatCity();
   const coal = FAC_BY_KEY.POWER, wind = FAC_BY_KEY.CLEANPOWER;
+  connectFacility(c, 20, 20, 3);
   assert.equal(c.buildFacility(coal.id, 20, 20).ok, true);
   c.dirty.coverage = true; c._rebuildCoverage();
   const coalCov = c.cov.power[I(10, 20)];
   assert.ok(coalCov > 0, '煤电应覆盖');
   // 风电放在煤电覆盖外
+  connectFacility(c, 4, 4, 2);
   assert.equal(c.buildFacility(wind.id, 4, 4).ok, true);
   c.dirty.coverage = true; c._rebuildCoverage();
   assert.equal(c.cov.power[I(4, 4)], 1, '风电应覆盖自身附近');
@@ -42,6 +67,8 @@ test('同类多设施：电容量相加（煤电+风电）；公园可叠加覆�
   assert.equal(polBefore, 0, '清洁电源不产生污染');
 
   // 公园叠加：两座小公园的覆盖强度应高于一座
+  connectFacility(c, 10, 10, 1);
+  connectFacility(c, 11, 10, 1);
   assert.equal(c.buildFacility(FAC_BY_KEY.PARK.id, 10, 10).ok, true);
   c.dirty.coverage = true; c._rebuildCoverage();
   const one = c.cov.park[I(10, 10)];
@@ -53,7 +80,8 @@ test('同类多设施：电容量相加（煤电+风电）；公园可叠加覆�
   // 污水处理厂：覆盖内 pollutionIn 降低
   c.freeMode = true;
   c.zone[I(20, 30)] = 3; c.bldLvl[I(20, 30)] = 3; c.dirty.coverage = true; c._rebuildCoverage();
-  // 找个远离电厂的地方放污水厂并人为加污染
+  // 找个远离电厂的地方放污水厂并人为加污染（先铺一条路让它接路）
+  connectFacility(c, 4, 30, 3);
   c.buildFacility(FAC_BY_KEY.TREATMENT.id, 4, 30);
   c.dirty.coverage = true; c._rebuildCoverage();
   c.pollution[I(3, 30)] = 60; c.pollution[I(4, 30)] = 60; c.pollution[I(5, 30)] = 60;
@@ -72,15 +100,19 @@ test('新设施全部可建造并可拆除；公用事业效率含风电与医�
   let placed = 0;
   for (const def of FAC_DEF) {
     if (!def || !def.id) continue;
-    // 从左上往右下找第一个可建位置
+    // 按 6 格间距选址（给每座设施留出外侧铺路 / 接路的空间），找到第一个可建位置后立刻在旁边铺一条支路
     let ok = false;
-    outer: for (let y = 2; y < 44; y += 1) for (let x = 2; x < 44; x += 1) {
+    outer: for (let y = 2; y < 44; y += 6) for (let x = 2; x < 44; x += 6) {
       const r = c.buildFacility(def.id, x, y);
-      if (r.ok) { ok = true; placed++; break outer; }
+      if (r.ok) {
+        wireFacility(c, c.facilities[c.facilities.length - 1]);
+        ok = true; placed++; break outer;
+      }
     }
     assert.ok(ok, `${def.name} 应能找到位置建造`);
   }
   assert.equal(placed, 29);
+  c.dirty.coverage = true; c._rebuildCoverage();
   // 拆除一个设施：应释放占地并减少计数
   const f = c.facilities[c.facilities.length - 1];
   const cell = f.y * GRID + f.x;
