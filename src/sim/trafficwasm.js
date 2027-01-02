@@ -96,6 +96,13 @@ export class TrafficWasm {
     add2('outMod', 65536 * 4); add2('outCommute', 65536 * 4); add2('outBorder', 65536 * 4);
     add2('odS', OD_MAX * 4); add2('odD', OD_MAX * 4); add2('odK', OD_MAX * 4); add2('odA', OD_MAX * 4); add2('odCount', 4);
     add2('stats', 8 * 4);
+    // 分帧分配的状态缓冲区：rDijk 累计已做 Dijkstra 的组数、progress 原子式进度标记（0 未完成 / 1 完成）、
+    // rStamp 每个 R 组自己的 stamp（断点续跑时用来查组首的 dist / top2）
+    add2('rDijk', 4); add2('progress', 4); add2('rStamp', R_MAX * 4);
+    this.rDijk = new Int32Array(this.mem.buffer, this.ptr2.rDijk, 1);
+    this.progress = new Int32Array(this.mem.buffer, this.ptr2.progress, 1);
+    this.rStamp = new Int32Array(this.mem.buffer, this.ptr2.rStamp, R_MAX);
+    this._dataPtrs = null;
     this.ctlPtr = ex.alloc(64 * 4);
     const b = this.mem.buffer;
     this.ctl = new Int32Array(b, this.ctlPtr, 64);
@@ -118,6 +125,62 @@ export class TrafficWasm {
     this.ready = true;
     this.graphKey = (NN + ':' + ec);
     return true;
+  }
+
+  /**
+   * 分帧分配：把本轮输入写进 wasm 并 begin；之后用 chunk() 按预算续跑。
+   * 返回 { done, resume } 阶段信息；done=true 时表示已全部完成（同步路径）。
+   */
+  assignBegin(city, data) {
+    if (!this.ready) return null;
+    const v = this.v, ctl = this.ctl, cf = this.ctlF, p2 = this.ptr2, L = this.lim;
+    const wN = Math.min(data.wN, L.W_MAX), gN = Math.min(data.gN, L.W_MAX), rN = Math.min(data.rN, L.R_MAX);
+    const iN = Math.min(data.iN, L.I_MAX), cN = Math.min(data.cN, L.C_MAX);
+    const put = (dst, src, n) => { if (n > 0) dst.set(src.length !== undefined && n === src.length ? src : (src.subarray ? src.subarray(0, n) : Array.prototype.slice.call(src, 0, n))); };
+    put(v.wNodes, data.wNodes, wN); put(v.wAtt, data.wAtt, wN); put(v.wCap, data.wCap, wN);
+    put(v.gNodes, data.gNodes, gN); put(v.gAtt, data.gAtt, gN);
+    put(v.rOrigin, data.rOrigin, rN); put(v.rTransit, data.rTransit, rN);
+    put(v.rCommuters, data.rCommuters, rN); put(v.rMode, data.rMode, rN); put(v.rAnchor, data.rAnchor, rN);
+    put(v.iOrigin, data.iOrigin, iN); put(v.iJobs, data.iJobs, iN); put(v.iMode, data.iMode, iN);
+    put(v.cCells, data.cCells, cN);
+    this.edgeFlowW.fill(0);
+    ctl[0] = wN; ctl[1] = p2.wNodes; ctl[2] = p2.wAtt; ctl[3] = p2.wCap;
+    ctl[4] = gN; ctl[5] = p2.gNodes; ctl[6] = p2.gAtt;
+    ctl[7] = rN; ctl[8] = p2.rOrigin; ctl[9] = p2.rTransit; ctl[10] = p2.rCommuters; ctl[11] = p2.rMode;
+    ctl[12] = p2.rOutReach; ctl[13] = p2.rOutD1; ctl[14] = p2.rOutD2; ctl[15] = p2.rOutT1; ctl[16] = p2.rOutT2;
+    ctl[17] = iN; ctl[18] = p2.iOrigin; ctl[19] = p2.iJobs; ctl[20] = p2.iMode;
+    ctl[21] = p2.iOutD1; ctl[22] = p2.iOutD2; ctl[23] = p2.iOutT1; ctl[24] = p2.iOutT2;
+    ctl[25] = cN; ctl[26] = p2.cCells; ctl[27] = p2.cOutD1; ctl[28] = p2.cOutD2; ctl[29] = p2.cOutT1; ctl[30] = p2.cOutT2;
+    ctl[31] = p2.outMod; ctl[32] = p2.outCommute; ctl[33] = p2.outBorder;
+    ctl[34] = L.OD_MAX; ctl[35] = p2.odS; ctl[36] = p2.odD; ctl[37] = p2.odK; ctl[38] = p2.odA; ctl[39] = p2.odCount;
+    cf[40] = data.relief; cf[41] = data.perConn;
+    ctl[42] = data.startStamp | 0; ctl[43] = 0; ctl[44] = p2.stats;
+    ctl[45] = p2.rAnchor;
+    try {
+      const rc = this.ex.assignBegin(this.ctlPtr);
+      if (rc !== 0) return null;
+    } catch (e) { this.ready = false; this.err = String(e && e.message || e); return null; }
+    this._chunkMeta = { wN, gN, rN, iN, cN };
+    return { wN, gN, rN, iN, cN };
+  }
+
+  /** 续跑分帧分配：maxK 个源点/连接口；返回 1 = 完成，0 = 还有剩余，null = 失败 */
+  chunk(maxK = 0) {
+    if (!this.ready) return null;
+    try {
+      return this.ex.assignChunk(this.ctlPtr, maxK);
+    } catch (e) { this.ready = false; this.err = String(e && e.message || e); return null; }
+  }
+
+  /** 读取分帧完成后的结果（与 runAssign 的返回值同形） */
+  collectResult() {
+    const v = this.v, ctl = this.ctl, m = this._chunkMeta || {};
+    return {
+      wN: m.wN, gN: m.gN, rN: m.rN, iN: m.iN, cN: m.cN,
+      newStamp: ctl[43] | 0,
+      odCount: v.odCount[0] | 0,
+      stats: v.stats,
+    };
   }
 
   /** 每 tick：把上一轮流量写回 wasm（BPR 权重），运行分配。data 为 JS 侧小数组视图 */

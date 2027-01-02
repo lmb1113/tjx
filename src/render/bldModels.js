@@ -1669,7 +1669,55 @@ function mergeParts(parts) {
 }
 
 const GEO_CACHE = new Map();
+const LOD_CACHE = new Map();
 const TOP_CACHE = {};
+/** LOD 部件预算：按体量（归一化底面积 × 世界高度）从大到小挑部件，直到三角形数达到预算或部件数达上限 */
+export const BLD_LOD_TRI_BUDGET = 100;
+export const BLD_LOD_MAX_PARTS = 6;
+const BLD_LOD_MIN_VOL = 0.05; // 再小的零件（窗框/栏杆/门把手）一律不进 LOD
+/**
+ * 取某个模型的 LOD 合并几何（远景/大城用）：按体量保留主楼体、屋顶、大构件（最多 6 个部件、约 100 三角形），
+ * 总三角形数约为精细模型的 1/14；与精细几何共用同一套本地坐标系与楼高（y 不缩放）。
+ */
+export function getBldLodGeometry(key) {
+  let g = LOD_CACHE.get(key);
+  if (g) return g;
+  const m = META[key];
+  if (!m) return null;
+  const b = makeBuilder();
+  m.fn(b);
+  const trisOf = (p) => (p.g.index ? p.g.index.count : p.g.attributes.position.count) / 3;
+  const cand = b.parts
+    .filter((p) => p.w * p.h * p.d >= BLD_LOD_MIN_VOL)
+    .sort((p, q) => q.w * q.h * q.d - p.w * p.h * p.d);
+  // 极端情况：一个候选都没有 → 退回体量最大的那个部件
+  const src = cand.length ? cand : [b.parts.slice().sort((p, q) => q.w * q.h * q.d - p.w * p.h * p.d)[0]];
+  const picked = [];
+  let tris = 0;
+  for (const p of src) {
+    if (picked.length >= BLD_LOD_MAX_PARTS) break;
+    const t = trisOf(p);
+    if (picked.length > 0 && tris + t > BLD_LOD_TRI_BUDGET) break;
+    picked.push(p);
+    tris += t;
+  }
+  const r = mergeParts(picked);
+  LOD_CACHE.set(key, r.geo);
+  return r.geo;
+}
+
+/**
+ * LOD 几何缓存键：同一 key 的 LOD 与精细几何各存一份；这里用于测试/诊断输出
+ * 返回 { full: 三角形数, lod: 三角形数, ratio }
+ */
+export function bldLodStats(key) {
+  const full = getBldGeometry(key), lod = getBldLodGeometry(key);
+  if (!full || !lod) return null;
+  const tf = (full.index ? full.index.count : full.attributes.position.count) / 3;
+  const tl = (lod.index ? lod.index.count : lod.attributes.position.count) / 3;
+  return { full: tf, lod: tl, ratio: tf > 0 ? tl / tf : 0 };
+}
+
 /** 取某个模型的合并几何（首次调用时构建，并缓存楼高） */
 export function getBldGeometry(key) {
   let g = GEO_CACHE.get(key);

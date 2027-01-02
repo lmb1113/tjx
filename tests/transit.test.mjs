@@ -45,7 +45,10 @@ test('OD 样本：通勤与货运有真实起点与终点，并解析出真实�
   const resolved = od.filter((o) => Array.isArray(o.path));
   const internal = resolved.filter((o) => o.d >= 0);
   const ext = resolved.filter((o) => o.d < 0);
-  assert.ok(resolved.length <= 95, '只解析有代表性的 OD 子集（含外部通勤），避免每 tick 做上百次最短路：' + resolved.length);
+  // 现在解析全部 OD 样本（wasm route() 约 1.5ms 解析 500+ 条），让车辆直接用现成真实路径、
+  // 不在 VehicleSystem.rebuild 里逐车现场 A*（大城 A* ≈ 8ms/次，会让重建卡 0.5 秒）；这里只断言“有解析且不超过全部样本”
+  assert.ok(resolved.length <= od.length, '解析数不应超过样本总数：' + resolved.length);
+  assert.ok(resolved.length >= Math.min(od.length, 80), '应有足够多的 OD 解析出路径，实际 ' + resolved.length);
   assert.ok(internal.length > 5, '应有内部通勤/货运 OD');
   for (const o of internal) {
     assert.ok(c.road[o.s] && c.road[o.d], 'OD 起终点必须落在道路上');

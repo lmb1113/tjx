@@ -97,6 +97,8 @@ export function makeRng(seed = 1) {
 
 const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
 
+const perfNow = () => ((typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now());
+
 export class City {
   constructor(seed = 20261231) {
     this.seed = seed;
@@ -621,7 +623,7 @@ export class City {
         this._destroyBuilding(root);
         cleared.bld++;
       }
-      if (clearZone) this.zone[zi] = 0;
+      if (clearZone) { this.zone[zi] = 0; this._activeDirty = true; }
     }
     // 设施
     const fi = this.facIdx[i];
@@ -714,6 +716,7 @@ export class City {
       if (root >= 0 && this.bldLvl[root] > 0 && !counted.has(root)) { counted.add(root); demolished++; }
       if (this.zone[zi] !== 0) cleared++;
       this.zone[zi] = 0;
+      this._activeDirty = true;
       this._removeLotAt(zi);
     }
     if (demolished > 0) this.dirty.coverage = true;
@@ -905,14 +908,14 @@ export class City {
       if (this.roadStroke[i]) this._dropStrokesAt(i);
       // 地面层新增这段路 → 清掉格子上的分区/建筑
       const zcells = mapToZoneCells(i, this._zcTmp || (this._zcTmp = [0, 0, 0, 0]));
-      for (const zi of zcells) { this.zone[zi] = 0; this._removeLotAt(zi); }
+      for (const zi of zcells) { this.zone[zi] = 0; this._activeDirty = true; this._removeLotAt(zi); }
       this._markFacAccessCoverage();
       return { ok: true, cost, action: 'under' };
     }
     // add：空地上新建
     // 道路占满整个模拟格：把该格 2×2 分区细格全部清掉并拆掉被压到的建筑
     const zcells = mapToZoneCells(i, this._zcTmp || (this._zcTmp = [0, 0, 0, 0]));
-    for (const zi of zcells) { this.zone[zi] = 0; this._removeLotAt(zi); }
+    for (const zi of zcells) { this.zone[zi] = 0; this._activeDirty = true; this._removeLotAt(zi); }
     this.road[i] = type;
     this.roadElev[i] = elev;
     this.roadDir[i] = 0;
@@ -1343,6 +1346,7 @@ export class City {
           if (this.zone[zi] === 0) continue;
           if (this._zoneDepth(zi) < ZONE_DEPTH) continue; // 仍能临到别的可建道路 → 保留
           this.zone[zi] = 0;
+          this._activeDirty = true;
           this._removeLotAt(zi);
           pruned++;
         }
@@ -1388,6 +1392,7 @@ export class City {
     const cost = zone === 0 ? 0 : ZONE_COST;
     if (this.money < cost && !this.freeMode) return { ok: false, reason: '资金不足' };
     this.zone[zi] = zone;
+    this._activeDirty = true;
     this.money -= cost;
     this._removeLotAt(zi); // 改变分区会拆除该分区格所属的已生长建筑
     return { ok: true, cost, zone, cell: zi };
@@ -3323,7 +3328,13 @@ export class City {
   // =====================================================================
   // 派生场：可达性 / 噪声 / 服务 / 地价
   // =====================================================================
-  _deriveAccess() {
+  /**
+   * 可达性/交通因子/噪声场：按预算分片（大城 1.1 万~6.5 万格要 10~30ms，一帧全做会卡）。
+   * 传 budgetMs（>0）时每次只处理一段并在未完成时返回 false；不传或 budget<=0 时一次跑完（测试/同步路径）。
+   * 分片只影响「那一天」在几帧里完成，结果与一次跑完逐位一致（读入的场在分片期间不会变化，见 _runTick 顺序）。
+   */
+  _deriveAccess(budgetMs = 0) {
+    // budgetMs > 0：按时间预算分片（未完成返回 false，下次从 _daCursor 继续）；<= 0：一次跑完
     const road = this.road;
     const access = this.access;
     const tf = this.trafficFactor;
@@ -3344,7 +3355,10 @@ export class City {
         if (v > src[i]) src[i] = v;
       }
     }
-    for (let k = 0; k < ML.length; k++) {
+    const t0 = budgetMs > 0 ? perfNow() : 0;
+    let k0 = budgetMs > 0 && this._daCursor > 0 ? this._daCursor : 0;
+    for (let k = k0; k < ML.length; k++) {
+      if (budgetMs > 0 && (k & 511) === 511 && perfNow() - t0 > budgetMs) { this._daCursor = k; return false; }
       const i = ML[k];
       const x = i % GRID;
       const y = (i / GRID) | 0;
@@ -3415,6 +3429,8 @@ export class City {
       }
       tf[i] = Math.min(1, Math.max(0, tfc));
     }
+    this._daCursor = -1;
+    return true;
   }
 
   /** 某格相邻的“林荫大道 / 步行街”环境加成（0..1）：给地价与商业升级提供正反馈 */
@@ -3436,7 +3452,11 @@ export class City {
     return av + ped;
   }
 
-  _deriveServiceAndValue() {
+  /**
+   * 服务覆盖/地价/污染场：大城 6.5 万格要 30~40ms → 按预算分片（budgetMs>0 时未完成返回 false，下次从游标继续）。
+   * 分片期间读入的 cov/util/zone 场不会变化（_runTick 顺序保证），结果与一次跑完一致。
+   */
+  _deriveServiceAndValue(budgetMs = 0) {
     const cov = this.cov;
     const util = this.util;
     const service = this.service;
@@ -3455,7 +3475,10 @@ export class City {
     const cP = cov.park;
     const cClean0 = cov.clean, cLeisure0 = cov.leisure, cEdu0 = cov.edu;
     const ML = this.ownedMapList;
-    for (let k = 0; k < ML.length; k++) {
+    const t0d = budgetMs > 0 ? perfNow() : 0;
+    const kStart = budgetMs > 0 && this._dsCursor > 0 ? this._dsCursor : 0;
+    for (let k = kStart; k < ML.length; k++) {
+      if (budgetMs > 0 && (k & 511) === 511 && perfNow() - t0d > budgetMs) { this._dsCursor = k; return false; }
       const i = ML[k];
       const x = i % GRID;
       const y = (i / GRID) | 0;
@@ -3536,6 +3559,7 @@ export class City {
       if (pfx.landBonus) v += pfx.landBonus;
       lv[i] = Math.min(100, Math.max(1, v));
     }
+    this._dsCursor = -1;
     // 高教增强：高教覆盖的“总量”决定岗位效率加成（有 1 所大学覆盖片区时就有明显效果）
     let eduMass = 0, lMass = 0;
     for (let k = 0; k < ML.length; k++) {
@@ -3548,6 +3572,7 @@ export class City {
     this.parkBoost = Math.min(1, lMass / 120);
     // 旅游：吸引力 → 游客数 → 收入（公园/休闲/高教/枢纽 + 林荫大道/步行街氛围）
     this.tourism = tourismModel(this);
+    return true;
   }
 
   // =====================================================================
@@ -3882,25 +3907,34 @@ export class City {
   //   · 大城自适应：源点按街区聚合（每 16 格一块；块内共享一次 Dijkstra，mode=0 组首）
   //   · 全部流量累加在 wasm 线性内存里完成；JS 侧只读回 edgeFlow/mod/commute/border 与 OD 样本
   // =====================================================================
-  _assignTrafficWasm() {
+  /**
+   * 交通分配（wasm 引擎）：准备输入 + 把任务交给 wasm 状态机。
+   * 成功 → 返回 { w, data }（调用方用 _trafficStepWasm 续跑，或 _assignTrafficWasm 同步跑完）；失败 → null（回退 JS）。
+   */
+  _trafficBeginWasm() {
     if (!this._wasmTried) {
       this._wasmTried = true;
       const w = getTrafficWasm();
-      if (!w.init()) { this._wasmInfo.reason = 'init:' + (w.err || ''); return false; }
+      if (!w.init()) { this._wasmInfo.reason = 'init:' + (w.err || ''); return null; }
       this._wasm = w;
     }
     const w = this._wasm;
-    if (!w) return false;
+    if (!w) return null;
     const t0 = (typeof performance !== 'undefined' && performance.now) ? performance.now() : 0;
     try {
-      if (!w.ready || this._wasmGraphKey !== (this.edge.eCount + ':' + this.edge.off.length)) {
-        if (!w.syncGraph(this)) return false;
+      // wasm 是全局单例、只登记一套图指针：多城市实例 / 测试交替使用时，
+      // 谁最后 syncGraph 谁生效 → 必须比对「当前 wasm 归哪个 City 所有」。
+      // 只比图规模（eCount:off.length）不够：两个同规模城市会互相踩图（读回错城市的数组 → 结果随机漂移）。
+      if (!w.ready || w.owner !== this || this._wasmGraphKey !== (this.edge.eCount + ':' + this.edge.off.length)) {
+        if (!w.syncGraph(this)) return null;
+        w.owner = this;
         this._wasmGraphKey = this.edge.eCount + ':' + this.edge.off.length;
         this._wasmEdgeFlowLen = this.edge.eCount;
       }
       // 边表重建后 _edgeFlow 被替换为新数组：wasm 里登记的指针可能已过期
       if (w.cap.edgeFlow !== this.edge.eCount) {
-        if (!w.syncGraph(this)) return false;
+        if (!w.syncGraph(this)) return null;
+        w.owner = this;
       }
       const n = this._collectActiveBld();
       const act = this._activeBld, actN = this._activeBldN;
@@ -4032,9 +4066,45 @@ export class City {
         relief, perConn,
         startStamp: this._wasmStamp || 0,
       };
-      const res = w.runAssign(this, data);
-      if (!res) return false;
-      this._wasmStamp = res.newStamp;
+      if (!w.assignBegin(this, data)) return null;
+      // 保存分组还原信息（聚合模式下写回 reachCap 用）与数据数组引用（保持输入缓冲不被回收）
+      this._trCtx = { w, agg, rN, rA, rAggList: rAggList.slice(), data };
+      return this._trCtx;
+    } catch (e) {
+      this._wasmInfo.reason = 'err:' + String((e && e.message) || e);
+      this._wasm = null;
+      return null;
+    }
+  }
+
+  /**
+   * 分帧续跑 wasm 分配：在 budgetMs 毫秒内尽量推进（每次 4 个源点一批），
+   * 返回 true = 已完成（结果已写回 City 并 _finishTraffic 收尾），false = 还没完。
+   */
+  _trafficStepWasm(budgetMs = 4) {
+    const ctx = this._trCtx;
+    if (!ctx) return true;
+    const w = ctx.w;
+    const perf = (typeof performance !== 'undefined' && performance.now) ? performance.now : Date.now;
+    const t0 = perf();
+    for (;;) {
+      const rc = w.chunk(4);
+      if (rc === null) { this._wasmInfo.reason = 'chunk:' + (w.err || ''); this._wasm = null; this._trCtx = null; return false; }
+      if (rc === 1) { this._trafficFinishWasm(); return true; }
+      if (perf() - t0 >= budgetMs) return false;
+    }
+  }
+
+  /** wasm 分配收尾：读回结果、写回 City 数组、拥堵/行程时间/OD 路径 */
+  _trafficFinishWasm() {
+    const ctx = this._trCtx;
+    this._trCtx = null;
+    if (!ctx) return;
+    const w = ctx.w;
+    const res = w.collectResult();
+    const agg = ctx.agg, rN = ctx.rN, rA = ctx.rA, rAggList = ctx.rAggList;
+    const efW = new Float32Array(w.mem.buffer, w.ptr.edgeFlow, this.edge.eCount);
+    this._wasmStamp = res.newStamp;
       // ---- 读回输出 ----
       const v = w.v;
       // 0. 写回 source 状态（reachCap / d1 / d2 用于 _accumulatePath？不：路径流量已在 wasm 内累完）
@@ -4070,12 +4140,20 @@ export class City {
       const st = res.stats;
       this._wasmInfo = { used: true, ms: 0, dijkstras: st[5] | 0, groups: st[6] + st[7], reason: '' };
       this._finishTraffic(st[0], st[1], st[2], st[3], st[4]);
-      return true;
-    } catch (e) {
-      this._wasmInfo.reason = 'err:' + String((e && e.message) || e);
-      this._wasm = null;
-      return false;
+  }
+
+
+  /** 同步跑完一次 wasm 交通分配（tickDay 测试/基准用；主循环走 _trafficStepWasm 分帧） */
+  _assignTrafficWasm() {
+    const ctx = this._trafficBeginWasm();
+    if (!ctx) return false;
+    while (true) {
+      const rc = ctx.w.chunk(4);
+      if (rc === null) { this._wasmInfo.reason = 'chunk:' + (ctx.w.err || ''); this._wasm = null; this._trCtx = null; return false; }
+      if (rc === 1) break;
     }
+    this._trafficFinishWasm();
+    return true;
   }
 
   /** 收集活跃建筑列表（bldLvl>0 的锚点）：有脏标记时重建；返回计数 */
@@ -4110,7 +4188,9 @@ export class City {
   _resolveOdRoutes() {
     const od = this._od;
     if (!od || !od.length) return;
-    const OD_MAX = 80;
+    // 解析全部 OD 样本（wasm route() 很快：520 条约 1.5ms）；渲染层车辆直接用这些现成的真实路径，
+    // 不再在 VehicleSystem.rebuild 里对每辆车现场 A*（大城 A* 约 8ms/次，450 辆会把 rebuild 拖到 0.5 秒+）
+    const OD_MAX = 640;
     // 按流量降序选样本（流量大的行程更值得展示），只对前 OD_MAX 条求路径
     const idx = od.map((o, k) => k).filter((k) => od[k].a > 0);
     idx.sort((p, q) => od[q].a - od[p].a);
@@ -4151,6 +4231,7 @@ export class City {
           o.ext = true;
           continue;
         }
+        if (o.s === o.d) { o.path = null; continue; } // 起终点同格（退化样本）：不生成路径
         const n = wasm.ex.route(o.s, o.d, p, 512);
         if (n > 1) {
           const arr = new Int32Array(mem.buffer, p, n);
@@ -4159,7 +4240,8 @@ export class City {
           o.path = path;
           o.dist = this._odDist && this._odDist[o.d] ? this._odDist[o.d] : 0;
         } else {
-          o.path = [o.s, o.d];
+          // 寻路失败：不编造“起终点直连”的假路径（会跳跃/重复格）；留空让车辆层跳过该样本
+          o.path = null;
         }
       }
       return;
@@ -4219,7 +4301,7 @@ export class City {
         while (cur >= 0 && guard++ < 300) { path.push(cellOf(cur)); cur = prev[cur]; }
         path.reverse();
       }
-      o.path = path.length > 1 ? path : [o.s, o.d];
+      o.path = path.length > 1 ? path : null; // 寻路失败/同格：不编造假路径（避免跳跃）
       o.dist = found ? dist[o.d] : 0;
     }
   }
@@ -4233,23 +4315,67 @@ export class City {
   setClock(h) { this.clock = normHour(h); }
 
   tickDay(dt = 1) {
+    // 同步跑完一整天（测试 / 基准 / 存档前强制推进用）
+    this._tickGen = null;
+    const g = this._runTick(dt);
+    let r = g.next();
+    while (!r.done) r = g.next();
+    this._tickGen = null;
+  }
+
+  /**
+   * 一天的模拟步骤（生成器）：每 yield 一次是一段可中断的“阶段”（交通分配 / 生长 / 服务地价…）。
+   * 大城一天要 200ms+，直接同步跑完会卡掉 10 多帧；App 主循环用 tickStep() 按帧时间片推进，
+   * 帧率保持稳定，模拟速度只略慢。测试 / 基准走 tickDay() 同步跑完（结果逐位一致）。
+   */
+  *_runTick(dt = 1) {
     if (this.dirty.graph) this._rebuildGraph();
     if (this.dirty.coverage) this._rebuildCoverage();
     this._syncPolicies(); // 政策系数（全城开关；幂等且极轻，避免外部直接改 policies 后不同步）
+    yield 1;
 
     this._syncPop();
     this._computeJobs();
     this._applyTransit();
-    this._assignTraffic();
+    yield 2;
+    // 交通分配：wasm 引擎按源点分帧（yield 回主循环，每次由 tickStep 用时间预算续跑），
+    // 大城 80ms 的分配因此被拆成十几帧；JS 引擎或 wasm 不可用时退回同步整段。
+    let wasmStarted = false;
+    if (this.trafficEngine !== 'js') {
+      const ctx = this._trafficBeginWasm();
+      if (ctx) {
+        wasmStarted = true;
+        // 这里接入时间片：把“续跑”做成子循环 —— 每次 yield 一个标记，由 tickStep 在预算内反复调用
+        while (true) {
+          const rc = ctx.w.chunk(4);
+          if (rc === null) { this._wasmInfo.reason = 'chunk:' + (ctx.w.err || ''); this._wasm = null; this._trCtx = null; break; }
+          if (rc === 1) { this._trafficFinishWasm(); break; }
+          yield 20; // 尚未完成：回到主循环，下一帧继续
+        }
+      }
+    }
+    if (!wasmStarted) this._assignTraffic();
+    yield 3;
     this._matchLabor();
     this._computeDemand();
-    this._deriveAccess();
+    yield 4;
+    // 可达性/交通因子/噪声：大城 1.1 万~6.5 万格要 10~30ms → 按预算分片，未完成就 yield 回主循环续跑
+    this._daCursor = -1;
+    while (!this._deriveAccess(5)) yield 21;
+    yield 5;
     this._computeUtilityEff();
-    this._deriveServiceAndValue();
+    this._dsCursor = -1;
+    while (!this._deriveServiceAndValue(5)) yield 23;
+    this._dsCursor = -1;
+    yield 6;
     this._migrate(dt);
     this._updateHappiness();
-    this._grow(dt);
+    yield 7;
+    this._growCursor = -1;
+    while (!this._grow(dt, 5)) yield 22;
+    this._growCursor = -1;
     this._disasterTick(dt); // 火灾：起火 / 扑救 / 蔓延 / 烧毁
+    yield 8;
     this._syncPop(); // 生长/升级当天就有容量（避免刚建好的楼当天容量为 0）
     // 人口/岗位容量变化后重新匹配一次就业：让 transit/commuters 与当天最终 workers 保持一致，
     // 这样存档后再读档（loadJSON 末尾会按同样公式重算）不会与连续模拟产生漂移。
@@ -4257,15 +4383,55 @@ export class City {
     this._repayLoans(dt); // 贷款还款计划推进（金额通过 finance.loan 计入 _budget 的净结余）
     this._budget(dt);
     this._stats(dt);
+    yield 9;
     this.day += dt;
   }
+
+  /**
+   * 时间片推进：在 budgetMs 毫秒预算内把当前这一天尽量往前推；返回 true 表示这一天已完成。
+   * 若上一天的阶段没跑完就继续跑上一天（dt 沿用上一天的）；完成后下一次调用开始新的一天。
+   */
+  tickStep(dt = 1, budgetMs = 5) {
+    if (!this._tickGen) { this._tickGen = this._runTick(dt); this._tickDt = dt; }
+    const t0 = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+    try {
+      for (;;) {
+        const r = this._tickGen.next();
+        if (r.done) { this._tickGen = null; return true; }
+        const now = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+        if (now - t0 >= budgetMs) return false;
+      }
+    } catch (e) {
+      this._tickGen = null;
+      throw e;
+    }
+  }
+
+  /** 是否有尚未跑完的一天（时间片推进用） */
+  get tickInProgress() { return !!this._tickGen; }
+
+  /** 放弃进行中的时间片（读档 / 撤销 / 重开时调用，避免旧状态串到新城市） */
+  abortTick() { this._tickGen = null; }
 
   /** 一个地块的“容量单元数” = 占地格数 × 等级密度系数（等级越高，同一块地容纳越多） */
   _lotUnitsOf(anchor) {
     const lv = this.bldLvl[anchor];
     if (lv === 0) return 0;
-    const cells = this._lotCellsOf(anchor);
-    const area = cells.length || (LOT_UNITS[lv] || 1);
+    // 快路径：地块矩形内全部格都属于该锚点（lotSpan×lotDepth）时无需逐格建数组（大城 3.2 万栋楼每 tick 省数组分配）
+    const w = this.lotSpan[anchor], h = this.lotDepth[anchor], x0 = this.lotX0[anchor], y0 = this.lotY0[anchor];
+    let area = 0;
+    if (w && h) {
+      const root = this.lotRoot, ZG = ZGRID;
+      area = w * h;
+      outer: for (let yy = y0; yy < y0 + h; yy++) {
+        const row = yy * ZG;
+        for (let xx = x0; xx < x0 + w; xx++) { if (root[row + xx] !== anchor) { area = -1; break outer; } }
+      }
+    }
+    if (area <= 0) {
+      const cells = this._lotCellsOf(anchor);
+      area = cells.length || (LOT_UNITS[lv] || 1);
+    }
     return area * (LV_DENSITY[lv] || 1);
   }
 
@@ -4773,12 +4939,22 @@ export class City {
     return out;
   }
 
-  _grow(dt) {
+  _grow(dt, budgetMs = 0) {
     const rng = this.rng;
     const D = this.demand;
     const pop = this.tot.pop;
-    for (let kk = 0; kk < this.ownedZoneList.length; kk++) {
-      const a = this.ownedZoneList[kk];
+    // 遍历已购分区格（与旧实现同一份列表与顺序：保证「直接写 city.zone」的调用方 / 测试结果不变）
+    const zc = this.ownedZoneList;
+    const zn = zc.length;
+    // 大城 26 万分区格要 40~50ms → 按预算分片（未完成返回 false，下次从 _growCursor 续跑）。
+    // 分片期间 _activeDirty/新建建筑可能改动 zc 引用的内容，但 ownedZoneList 本身在 tick 内不变；
+    // 游标直接指向 ownedZoneList 下标。
+    const t0g = budgetMs > 0 ? perfNow() : 0;
+    const list = zc;
+    let k0 = budgetMs > 0 && this._growCursor > 0 ? this._growCursor : 0;
+    for (let kk = k0; kk < zn; kk++) {
+      if (budgetMs > 0 && (kk & 255) === 255 && perfNow() - t0g > budgetMs) { this._growCursor = kk; return false; }
+      const a = list[kk];
       const z = this.zone[a];
       if (z === 0) continue;
       const lv = this.bldLvl[a];
@@ -4885,6 +5061,8 @@ export class City {
         }
       }
     }
+    this._growCursor = -1;
+    return true;
   }
 
   /**
@@ -5072,6 +5250,7 @@ export class City {
    *   - 无 rect 的 v2 数组若长度已是 256 世界尺寸（测试构造）→ 直接按 256 网格读入
    */
   loadJSON(s) {
+    this._tickGen = null; // 读档：放弃可能进行中的时间片（旧城市的半天状态不能串到新城市）
     this.reset(s.seed || 20261231);
     // 未购区域地形：先按 seed 重新生成，再用存档里的已购区域数据覆盖
     this.hgt.set(generateHeight(s.seed || 20261231, mulberry32((s.seed || 20261231) ^ 0x9e3779b9)));
@@ -5162,6 +5341,7 @@ export class City {
           const z = oldZone[y * oldGrid + x] || 0;
           if (z === 0) continue;
           for (let qy = 0; qy < 2; qy++) for (let qx = 0; qx < 2; qx++) this.zone[(y * 2 + qy) * ZGRID + (x * 2 + qx)] = z;
+          this._activeDirty = true;
         }
         const oldTerrain = s.terrain || [];
         for (let y = 0; y < oldGrid; y++) for (let x = 0; x < oldGrid; x++) {

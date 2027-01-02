@@ -229,11 +229,7 @@ pub unsafe extern "C" fn dijkstra(src: i32, cur_stamp: i32) -> i32 {
     if !GRAPH_READY {
         return 0;
     }
-    let n = NODES;
-    for i in 0..n {
-        *P_DIST.add(i) = f32::MAX;
-        *P_STAMP.add(i) = 0;
-    }
+    // 只用 stamp 判定有效（cur_stamp 单调递增、永不复用）→ 无需整表清零
     *P_DIST.add(src as usize) = 0.0;
     *P_STAMP.add(src as usize) = cur_stamp;
     *P_PE.add(src as usize) = -1;
@@ -261,7 +257,8 @@ pub unsafe extern "C" fn dijkstra(src: i32, cur_stamp: i32) -> i32 {
             }
             let ei = *P_ADJE.add(p) as usize;
             let nd = top_key + edge_cost(ei);
-            if nd < *P_DIST.add(v) && nd <= MAX_MIN {
+            let fresh = *P_STAMP.add(v) != cur_stamp;
+            if (fresh || nd < *P_DIST.add(v)) && nd <= MAX_MIN {
                 *P_DIST.add(v) = nd;
                 *P_STAMP.add(v) = cur_stamp;
                 *P_PE.add(v) = ei as i32;
@@ -367,8 +364,82 @@ pub unsafe extern "C" fn statsPtr() -> *const f32 {
     STATS.as_ptr()
 }
 
+// ---------------------------------------------------------------------------
+// 分帧分配状态机（大城一天 80ms+ 不能一帧全做 → JS 侧按帧预算调用 assignChunk 续跑）
+//   assignBegin(ctl)：读指针、清零输出、置初始状态（phase=R, k=0）
+//   assignChunk(ctl, max_k)：最多再处理 max_k 个源点；返回 1 = 全部完成（此时写 out_new_stamp / od_count），0 = 还有剩余
+//   assign(ctl)：同步跑完（= assignBegin + 无限额续跑），测试/基准用
+// ---------------------------------------------------------------------------
+static mut CH_PHASE: i32 = 0;   // 0=R, 1=I, 2=C, 3=DONE
+static mut CH_K: usize = 0;
+static mut CH_STAMP: i32 = 0;
+static mut CH_OD_N: i32 = 0;
+static mut CH_SEED: u32 = 0x9e3779b9;
+static mut CH_TRIPS: f32 = 0.0;
+static mut CH_TRIP_TIME: f32 = 0.0;
+static mut CH_EXT: f32 = 0.0;
+static mut CH_GOODS: f32 = 0.0;
+static mut CH_INBOUND: f32 = 0.0;
+static mut CH_DIJ: f32 = 0.0;
+static mut CH_GR: f32 = 0.0;
+static mut CH_GI: f32 = 0.0;
+static mut CH_G_REACH: f32 = 0.0;
+static mut CH_G_B1: i32 = -1;
+static mut CH_G_B2: i32 = -1;
+static mut CH_G_T1: f32 = 0.0;
+static mut CH_G_T2: f32 = 0.0;
+static mut CH_G_STAMP: i32 = 0;
+static mut CH_IG_B1: i32 = -1;
+static mut CH_IG_B2: i32 = -1;
+static mut CH_IG_T1: f32 = 0.0;
+static mut CH_IG_T2: f32 = 0.0;
+static mut CH_IG_STAMP: i32 = 0;
+
 #[no_mangle]
-pub unsafe extern "C" fn assign(ctl: *const i32) -> i32 {
+pub unsafe extern "C" fn assignBegin(ctl: *const i32) -> i32 {
+    if !GRAPH_READY {
+        return -1;
+    }
+    let cf = |off: usize| *ctl.add(off);
+    let out_mod = cf(31) as *mut f32;
+    let out_commute = cf(32) as *mut f32;
+    let out_border = cf(33) as *mut f32;
+    let nl = if NODES < (NODE_LIMIT as usize) { NODES } else { NODE_LIMIT as usize };
+    for i in 0..nl {
+        *out_mod.add(i) = 0.0;
+        *out_commute.add(i) = 0.0;
+        *out_border.add(i) = 0.0;
+    }
+    CH_PHASE = 0;
+    CH_K = 0;
+    CH_STAMP = cf(42);
+    CH_OD_N = 0;
+    CH_SEED = 0x9e3779b9;
+    CH_TRIPS = 0.0;
+    CH_TRIP_TIME = 0.0;
+    CH_EXT = 0.0;
+    CH_GOODS = 0.0;
+    CH_INBOUND = 0.0;
+    CH_DIJ = 0.0;
+    CH_GR = 0.0;
+    CH_GI = 0.0;
+    CH_G_REACH = 0.0;
+    CH_G_B1 = -1;
+    CH_G_B2 = -1;
+    CH_G_T1 = 0.0;
+    CH_G_T2 = 0.0;
+    CH_G_STAMP = 0;
+    CH_IG_B1 = -1;
+    CH_IG_B2 = -1;
+    CH_IG_T1 = 0.0;
+    CH_IG_T2 = 0.0;
+    CH_IG_STAMP = 0;
+    0
+}
+
+/// 续跑：最多处理 max_k 个源点（R 阶段按 r_n 计数、I 阶段按 i_n、C 阶段按连接口数）。返回 1 = 完成。
+#[no_mangle]
+pub unsafe extern "C" fn assignChunk(ctl: *const i32, max_k: i32) -> i32 {
     if !GRAPH_READY {
         return -1;
     }
@@ -415,37 +486,26 @@ pub unsafe extern "C" fn assign(ctl: *const i32) -> i32 {
     let od_count = cf(39) as *mut i32;
     let relief = f32::from_bits(cf(40) as u32);
     let per_conn = f32::from_bits(cf(41) as u32);
-    let mut stamp_id = cf(42);
     let out_new_stamp = cf(43) as *mut i32;
     let out_stats = cf(44) as *mut f32;
     let r_anchor = cf(45) as *const i32;
-
-    let nl = if NODES < (NODE_LIMIT as usize) { NODES } else { NODE_LIMIT as usize };
-    for i in 0..nl {
-        *out_mod.add(i) = 0.0;
-        *out_commute.add(i) = 0.0;
-        *out_border.add(i) = 0.0;
-    }
     let flow = P_FLOW;
-    let mut od_n: i32 = 0;
-    let mut seed: u32 = 0x9e3779b9;
-    let mut trips = 0.0f32;
-    let mut trip_time = 0.0f32;
-    let mut ext_trips = 0.0f32;
-    let mut goods_trips = 0.0f32;
-    let mut inbound = 0.0f32;
-    let mut dij_count = 0.0f32;
-    let mut groups_r = 0.0f32;
-    let mut groups_i = 0.0f32;
+    let mut budget = if max_k <= 0 { i32::MAX } else { max_k };
+    let mut od_n = CH_OD_N;
+    let mut seed = CH_SEED;
+    let mut stamp_id = CH_STAMP;
+    let mut trips = CH_TRIPS;
+    let mut trip_time = CH_TRIP_TIME;
+    let mut ext_trips = CH_EXT;
+    let mut goods_trips = CH_GOODS;
+    let mut inbound = CH_INBOUND;
+    let mut dij_count = CH_DIJ;
+    let mut groups_r = CH_GR;
+    let mut groups_i = CH_GI;
 
     // ---------- 1) 住宅源 ----------
-    let mut g_reach = 0.0f32;
-    let mut g_b1: i32 = -1;
-    let mut g_b2: i32 = -1;
-    let mut g_t1 = 0.0f32;
-    let mut g_t2 = 0.0f32;
-    let mut g_stamp = 0i32;
-    for k in 0..r_n {
+    while CH_PHASE == 0 && CH_K < r_n && budget > 0 {
+        let k = CH_K;
         let origin = *r_origin.add(k);
         let trans = *r_transit.add(k);
         let commuters = *r_commuters.add(k);
@@ -454,24 +514,30 @@ pub unsafe extern "C" fn assign(ctl: *const i32) -> i32 {
             groups_r += 1.0;
             if w_n > 0 {
                 stamp_id += 1;
-                g_stamp = stamp_id;
+                CH_G_STAMP = stamp_id;
                 dijkstra_inline(origin, stamp_id);
                 dij_count += 1.0;
-                let (reach, b1, b2, t1, t2) = pick_top2(w_n, w_nodes, w_att, w_cap, g_stamp);
-                g_reach = reach;
-                g_b1 = b1;
-                g_b2 = b2;
-                g_t1 = t1;
-                g_t2 = t2;
+                let (reach, b1, b2, t1, t2) = pick_top2(w_n, w_nodes, w_att, w_cap, CH_G_STAMP);
+                CH_G_REACH = reach;
+                CH_G_B1 = b1;
+                CH_G_B2 = b2;
+                CH_G_T1 = t1;
+                CH_G_T2 = t2;
             } else {
                 // 没有岗位目的地也要算可达容量（=0）并清空 top2
-                g_reach = 0.0;
-                g_b1 = -1;
-                g_b2 = -1;
-                g_t1 = 0.0;
-                g_t2 = 0.0;
+                CH_G_REACH = 0.0;
+                CH_G_B1 = -1;
+                CH_G_B2 = -1;
+                CH_G_T1 = 0.0;
+                CH_G_T2 = 0.0;
             }
         }
+        let g_reach = CH_G_REACH;
+        let g_b1 = CH_G_B1;
+        let g_b2 = CH_G_B2;
+        let g_t1 = CH_G_T1;
+        let g_t2 = CH_G_T2;
+        let g_stamp = CH_G_STAMP;
         *r_out_reach.add(k) = g_reach;
         *r_out_d1.add(k) = g_b1;
         *r_out_d2.add(k) = g_b2;
@@ -510,15 +576,17 @@ pub unsafe extern "C" fn assign(ctl: *const i32) -> i32 {
                 trip_time += (db * 1.0 + 1.5) * ext;
             }
         }
+        CH_K = k + 1;
+        budget -= 1;
+    }
+    if CH_PHASE == 0 && CH_K >= r_n {
+        CH_PHASE = 1;
+        CH_K = 0;
     }
 
     // ---------- 2) 工业源：货运 ----------
-    let mut ig_b1: i32 = -1;
-    let mut ig_b2: i32 = -1;
-    let mut ig_t1 = 0.0f32;
-    let mut ig_t2 = 0.0f32;
-    let mut ig_stamp = 0i32;
-    for k in 0..i_n {
+    while CH_PHASE == 1 && CH_K < i_n && budget > 0 {
+        let k = CH_K;
         let origin = *i_origin.add(k);
         let jobs = *i_jobs.add(k);
         let mode = *i_mode.add(k);
@@ -527,71 +595,84 @@ pub unsafe extern "C" fn assign(ctl: *const i32) -> i32 {
             *i_out_d2.add(k) = -1;
             *i_out_t1.add(k) = 0.0;
             *i_out_t2.add(k) = 0.0;
+            CH_K = k + 1;
+            budget -= 1;
             continue;
         }
         if mode == 0 {
             groups_i += 1.0;
             if g_n > 0 {
                 stamp_id += 1;
-                ig_stamp = stamp_id;
+                CH_IG_STAMP = stamp_id;
                 dijkstra_inline(origin, stamp_id);
                 dij_count += 1.0;
-                let (_r, b1, b2, t1, t2) = pick_top2(g_n, g_nodes, g_att, w_cap, ig_stamp);
-                ig_b1 = b1;
-                ig_b2 = b2;
-                ig_t1 = t1;
-                ig_t2 = t2;
+                let (_r, b1, b2, t1, t2) = pick_top2(g_n, g_nodes, g_att, w_cap, CH_IG_STAMP);
+                CH_IG_B1 = b1;
+                CH_IG_B2 = b2;
+                CH_IG_T1 = t1;
+                CH_IG_T2 = t2;
             } else {
-                ig_b1 = -1;
-                ig_b2 = -1;
-                ig_t1 = 0.0;
-                ig_t2 = 0.0;
+                CH_IG_B1 = -1;
+                CH_IG_B2 = -1;
+                CH_IG_T1 = 0.0;
+                CH_IG_T2 = 0.0;
             }
         }
+        let ig_b1 = CH_IG_B1;
+        let ig_b2 = CH_IG_B2;
+        let ig_t1 = CH_IG_T1;
+        let ig_t2 = CH_IG_T2;
+        let ig_stamp = CH_IG_STAMP;
         *i_out_d1.add(k) = ig_b1;
         *i_out_d2.add(k) = ig_b2;
         *i_out_t1.add(k) = ig_t1;
         *i_out_t2.add(k) = ig_t2;
-        if ig_b1 < 0 {
-            continue;
+        if ig_b1 >= 0 {
+            let g = jobs * 0.25;
+            let iters = round_i(g).clamp(2, 600);
+            let amount = g / iters as f32;
+            let n1 = plan_split(iters, 0.65, &mut seed);
+            let n2 = iters - n1;
+            let node1 = *g_nodes.add(ig_b1 as usize);
+            accum_path(origin, node1, amount * n1 as f32, false, flow, out_mod, out_commute, ig_stamp);
+            push_od(od_max, od_s, od_d, od_k, od_a, &mut od_n, &mut seed, origin, node1, -1, amount * n1 as f32);
+            trip_time += ig_t1 * amount * n1 as f32;
+            trips += amount * n1 as f32;
+            if n2 > 0 && ig_b2 >= 0 {
+                let node2 = *g_nodes.add(ig_b2 as usize);
+                accum_path(origin, node2, amount * n2 as f32, false, flow, out_mod, out_commute, ig_stamp);
+                push_od(od_max, od_s, od_d, od_k, od_a, &mut od_n, &mut seed, origin, node2, -1, amount * n2 as f32);
+                trip_time += ig_t2 * amount * n2 as f32;
+                trips += amount * n2 as f32;
+            }
+            goods_trips += g;
         }
-        let g = jobs * 0.25;
-        let iters = round_i(g).clamp(2, 600);
-        let amount = g / iters as f32;
-        let n1 = plan_split(iters, 0.65, &mut seed);
-        let n2 = iters - n1;
-        let node1 = *g_nodes.add(ig_b1 as usize);
-        accum_path(origin, node1, amount * n1 as f32, false, flow, out_mod, out_commute, ig_stamp);
-        push_od(od_max, od_s, od_d, od_k, od_a, &mut od_n, &mut seed, origin, node1, -1, amount * n1 as f32);
-        trip_time += ig_t1 * amount * n1 as f32;
-        trips += amount * n1 as f32;
-        if n2 > 0 && ig_b2 >= 0 {
-            let node2 = *g_nodes.add(ig_b2 as usize);
-            accum_path(origin, node2, amount * n2 as f32, false, flow, out_mod, out_commute, ig_stamp);
-            push_od(od_max, od_s, od_d, od_k, od_a, &mut od_n, &mut seed, origin, node2, -1, amount * n2 as f32);
-            trip_time += ig_t2 * amount * n2 as f32;
-            trips += amount * n2 as f32;
-        }
-        goods_trips += g;
+        CH_K = k + 1;
+        budget -= 1;
+    }
+    if CH_PHASE == 1 && CH_K >= i_n {
+        CH_PHASE = 2;
+        CH_K = 0;
     }
 
     // ---------- 3) 外部进入（连接口 → 岗位） ----------
-    if c_n > 0 && w_n > 0 {
-        let max_c = if c_n < 6 { c_n } else { 6 };
-        for q in 0..max_c {
-            let cc = *c_cells.add(q);
-            stamp_id += 1;
-            let st = stamp_id;
-            dijkstra_inline(cc, st);
-            dij_count += 1.0;
-            let (_r, b1, b2, t1, t2) = pick_top2(w_n, w_nodes, w_att, w_cap, st);
-            *c_out_d1.add(q) = b1;
-            *c_out_d2.add(q) = b2;
-            *c_out_t1.add(q) = t1;
-            *c_out_t2.add(q) = t2;
-            if b1 < 0 {
-                continue;
-            }
+    let max_c = if c_n < 6 { c_n } else { 6 };
+    if !(c_n > 0 && w_n > 0) {
+        CH_PHASE = 3;
+    }
+    while CH_PHASE == 2 && CH_K < max_c && budget > 0 {
+        let q = CH_K;
+        let cc = *c_cells.add(q);
+        stamp_id += 1;
+        let st = stamp_id;
+        dijkstra_inline(cc, st);
+        dij_count += 1.0;
+        let (_r, b1, b2, t1, t2) = pick_top2(w_n, w_nodes, w_att, w_cap, st);
+        *c_out_d1.add(q) = b1;
+        *c_out_d2.add(q) = b2;
+        *c_out_t1.add(q) = t1;
+        *c_out_t2.add(q) = t2;
+        if b1 >= 0 {
             let total = per_conn;
             let iters = round_i(total).clamp(2, 600);
             let amount = total / iters as f32;
@@ -612,8 +693,29 @@ pub unsafe extern "C" fn assign(ctl: *const i32) -> i32 {
                 inbound += amount * n2 as f32;
             }
         }
+        CH_K = q + 1;
+        budget -= 1;
+    }
+    if CH_PHASE == 2 && CH_K >= max_c {
+        CH_PHASE = 3;
     }
 
+    // 回写状态
+    CH_OD_N = od_n;
+    CH_SEED = seed;
+    CH_STAMP = stamp_id;
+    CH_TRIPS = trips;
+    CH_TRIP_TIME = trip_time;
+    CH_EXT = ext_trips;
+    CH_GOODS = goods_trips;
+    CH_INBOUND = inbound;
+    CH_DIJ = dij_count;
+    CH_GR = groups_r;
+    CH_GI = groups_i;
+
+    if CH_PHASE < 3 {
+        return 0; // 还有剩余，下次续跑
+    }
     *od_count = od_n;
     *out_new_stamp = stamp_id;
     STAMP_ID = stamp_id;
@@ -625,16 +727,29 @@ pub unsafe extern "C" fn assign(ctl: *const i32) -> i32 {
     *out_stats.add(5) = dij_count;
     *out_stats.add(6) = groups_r;
     *out_stats.add(7) = groups_i;
-    0
+    1
+}
+
+/// 同步跑完一次分配（= assignBegin + 无限额续跑）：测试 / 基准 / 小地图用
+#[no_mangle]
+pub unsafe extern "C" fn assign(ctl: *const i32) -> i32 {
+    let rc = assignBegin(ctl);
+    if rc != 0 {
+        return rc;
+    }
+    let mut done = 0;
+    while done == 0 {
+        done = assignChunk(ctl, 0);
+        if done < 0 {
+            return done;
+        }
+    }
+    if done == 1 { 0 } else { done }
 }
 
 /// 自由流 A*（供 OD 车辆路径）：不做 MAX_MIN 截断、到达 dst 即停
 unsafe fn dijkstra_free(src: i32, cur_stamp: i32, dst: i32) {
-    let n = NODES;
-    for i in 0..n {
-        *P_DIST.add(i) = f32::MAX;
-        *P_STAMP.add(i) = 0;
-    }
+    // 只用 stamp 判定有效（cur_stamp 单调递增、永不复用）→ 无需整表清零
     *P_DIST.add(src as usize) = 0.0;
     *P_STAMP.add(src as usize) = cur_stamp;
     *P_PE.add(src as usize) = -1;
@@ -667,7 +782,8 @@ unsafe fn dijkstra_free(src: i32, cur_stamp: i32, dst: i32) {
             }
             let ei = *P_ADJE.add(p) as usize;
             let nd = du + *P_ETIME.add(ei);
-            if nd < *P_DIST.add(v) {
+            let fresh = *P_STAMP.add(v) != cur_stamp;
+            if fresh || nd < *P_DIST.add(v) {
                 *P_DIST.add(v) = nd;
                 *P_STAMP.add(v) = cur_stamp;
                 *P_PE.add(v) = ei as i32;
@@ -687,11 +803,7 @@ unsafe fn dijkstra_inline(src: i32, cur_stamp: i32) {
 }
 
 unsafe fn dijkstra_lim(src: i32, cur_stamp: i32, max_min: f32) {
-    let n = NODES;
-    for i in 0..n {
-        *P_DIST.add(i) = f32::MAX;
-        *P_STAMP.add(i) = 0;
-    }
+    // 只用 stamp 判定有效（cur_stamp 单调递增、永不复用）→ 无需整表清零
     *P_DIST.add(src as usize) = 0.0;
     *P_STAMP.add(src as usize) = cur_stamp;
     *P_PE.add(src as usize) = -1;
@@ -717,7 +829,8 @@ unsafe fn dijkstra_lim(src: i32, cur_stamp: i32, max_min: f32) {
             }
             let ei = *P_ADJE.add(p) as usize;
             let nd = top_key + edge_cost(ei);
-            if nd < *P_DIST.add(v) && nd <= max_min {
+            let fresh = *P_STAMP.add(v) != cur_stamp;
+            if (fresh || nd < *P_DIST.add(v)) && nd <= max_min {
                 *P_DIST.add(v) = nd;
                 *P_STAMP.add(v) = cur_stamp;
                 *P_PE.add(v) = ei as i32;

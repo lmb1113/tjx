@@ -623,26 +623,38 @@ function serviceFacilities(city, cov) {
   return out;
 }
 
-/** 设施/建筑可用的“服务点”道路格列表：建成区（有建筑的住宅/商业/工业）附近道路 */
+/** 设施/建筑可用的“服务点”道路格列表：建成区（有建筑的住宅/商业/工业）附近道路（按城市 + 分区组缓存） */
 function serviceTargets(city, zones) {
+  const key = zones.slice().sort().join(',');
+  const cache = city._svcTargets || (city._svcTargets = new Map());
+  // 缓存键：路网/设施签名 + 天数（建筑等级变化按天生效；同一天内多次调用直接复用，避免重复扫 26 万分区格）
+  const sig = (city._roadMetaSigVal || 0) + '|' + Math.floor(city.day || 0);
+  const hit = cache.get(key);
+  if (hit && hit.sig === sig) return hit.list;
   const out = [];
-  for (const a of city.ownedZoneList || []) {
+  const ZL = city.ownedZoneList || [];
+  for (let k = 0; k < ZL.length; k++) {
+    const a = ZL[k];
     if (!(city.bldLvl[a] > 0)) continue;
     if (!zones.includes(city.zone[a])) continue;
     const adj = city._adjRoadCellOf(a);
     if (adj >= 0) out.push(adj);
   }
+  cache.set(key, { sig, list: out });
   return out;
 }
 
 /** 在路网上随机找一个目标格：从 start 起算，路程（曼哈顿距离）落在 [lo, hi] 的随机道路格 */
 function randomRoadTarget(city, start, lo, hi, kind, rng) {
   const pool = city._vehRoadPool || (city._vehRoadPool = []);
-  if (pool.length !== city.ownedMapList.length || city._vehPoolSig !== city._roadMetaSigVal) {
+  // 缓存键只看「路网签名 + 已购格数」：旧代码还比较 pool.length !== ownedMapList.length ——
+  // pool 只装可通行道路格（比 ownedMapList 少），条件永远成立 → 每次调用都重扫 6.5 万格重建（266ms 热点）
+  const poolSig = (city._roadMetaSigVal || 0) + ':' + city.ownedMapList.length;
+  if (city._vehPoolSig !== poolSig) {
     // 重建候选池（只含可通行道路格）
     pool.length = 0;
     for (const i of city.ownedMapList) if (laneOkFor(city, i, 'car')) pool.push(i);
-    city._vehPoolSig = city._roadMetaSigVal;
+    city._vehPoolSig = poolSig;
   }
   if (!pool.length) return -1;
   const sx = start % GRID, sy = (start / GRID) | 0;

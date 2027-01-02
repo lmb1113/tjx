@@ -13,13 +13,13 @@ import { mulberry32, parcelRect, parcelOfMap, parcelPriceForRing } from '../sim/
 import { VIEW_BY_KEY } from '../sim/views.js';
 import { VEHICLE_DEF, TRANSIT, LINE_TYPES, MAX_LV, ELEV, SIGNAL } from '../sim/constants.js';
 import { getVehicleGeometry, VEH_MODEL_KEYS } from './vehModels.js';
-import { BLD_MODEL_KEYS, BLD_VARIANTS, getBldGeometry, variantsOf, bldModelTop } from './bldModels.js';
+import { BLD_MODEL_KEYS, BLD_VARIANTS, getBldGeometry, getBldLodGeometry, variantsOf, bldModelTop } from './bldModels.js';
 import { growFloors, growDuration, growCap } from './growAnim.js';
 import { getFacilityGeometry, facilityModelTop } from './facModels.js';
 import { buildCraneParts } from './crane.js';
 import { TrafficSystem, sampleLanePath } from '../sim/traffic.js';
 import { isLargeVehicle } from '../sim/vehicleInfo.js';
-import { signalCycleAt, signalPlan, SIG_DIRS, SIG_BIT, phaseName, SIGNAL_LAMPS_PER_GROUP } from '../sim/signals.js';
+import { signalCycleAt, signalPlan, signalOffsetFrac, SIG_DIRS, SIG_BIT, phaseName, SIGNAL_LAMPS_PER_GROUP } from '../sim/signals.js';
 import { trafficTimeScale } from '../core/timeScale.js';
 import { MeshBuilder } from './roadmesh.js';
 import { analyzeRoadNet, buildRoadMarks, buildStrokeMarks, analyzeOverNet, buildOverMarks, KIND, cellSurfY, overCellSurfY } from './roadmarks.js';
@@ -625,33 +625,112 @@ export class WorldView {
 
   _initBuildings() {
     // 程序化建筑模型池：每个「分区 × 等级 × 变体」一个 InstancedMesh（共享合并后的顶点色几何体）
-    // 每栋建筑按 (zone, level, bldStyle) 选一个模型 → 同一模型的多栋建筑合成一次 draw call
+    // 每栋建筑按 (zone, level, bldStyle) 选一个模型 → 同一模型的多栋建筑合成一次 draw call。
+    // 每套模型同时准备「精细 / LOD」两份网格：远景或大城（建筑数多）切 LOD（只留大体量部件，三角形数 ~1/10）；
+    // 实例容量按需扩容（初始 130，大城可扩到数万，百万人口大城不再被 130 截断）。
     this.bldMeshes = {};
+    this.bldLodMeshes = {};
     this._bldOrder = BLD_MODEL_KEYS;
     // 建筑材质：在 Lambert 顶点着色基础上，按每实例的「施工高度」aGrow 裁掉未完工部分
     // （aGrow = 当前施工到的世界高度；1e6 = 已完工）。顶部楼板与塔吊见 _initCranes / _updateGrow
     const mat = makeGrowMaterial();
     this._bldMat = mat;
     const depthMat = makeGrowDepth();
+    this._bldDepthMat = depthMat;
     for (const key of BLD_MODEL_KEYS) {
-      // 注意：几何体必须 clone —— aGrow 是“每实例”的施工高度，存在几何体属性上；
-      // 若多个 mesh 共用同一份几何体，它们的实例数据会互相覆盖
-      const geo = getBldGeometry(key).clone();
-      const mesh = new THREE.InstancedMesh(geo, mat, 130);
-      mesh.count = 0;
-      mesh.castShadow = true;
-      mesh.receiveShadow = true;
-      mesh.frustumCulled = false;
-      mesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(130 * 3), 3);
-      // 施工高度（每实例一个 float）：1 = 完整，<1 = 正在施工（裁剪掉高于该比例的楼体）
-      mesh.geometry.setAttribute('aGrow', new THREE.InstancedBufferAttribute(new Float32Array(130).fill(1e6), 1));
-      mesh.customDepthMaterial = depthMat; // 阴影也要跟着裁掉，否则施工中的楼影是完整的
-      mesh.visible = true;
-      this.scene.add(mesh);
-      this.bldMeshes[key] = mesh;
+      const full = this._newBldMesh(key, 130, false);
+      const lod = this._newBldMesh(key, 130, true);
+      lod.visible = false;
+      this.scene.add(full);
+      this.scene.add(lod);
+      this.bldMeshes[key] = full;
+      this.bldLodMeshes[key] = lod;
     }
+    this._bldLodMode = false;
+    this._bldTotal = 0;
     // 兼容旧字段
     this.bldMesh = this.bldMeshes[this._bldOrder[0]];
+  }
+
+  /** 新建一个建筑 InstancedMesh（精细或 LOD）；几何体必须 clone —— aGrow 是每实例属性，存在几何体上 */
+  _newBldMesh(key, cap, lod) {
+    const src = lod ? getBldLodGeometry(key) : getBldGeometry(key);
+    const geo = src.clone();
+    const mesh = new THREE.InstancedMesh(geo, this._bldMat, cap);
+    mesh.count = 0;
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    mesh.frustumCulled = false;
+    mesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(cap * 3), 3);
+    // 大城实例矩阵每帧/每次重建都可能改写：标记为动态缓冲（避免每次全量重传时的驱动同步开销）
+    mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    // 施工高度（每实例一个 float）：1 = 完整，<1 = 正在施工（裁剪掉高于该比例的楼体）
+    mesh.geometry.setAttribute('aGrow', new THREE.InstancedBufferAttribute(new Float32Array(cap).fill(1e6), 1));
+    mesh.customDepthMaterial = this._bldDepthMat; // 阴影也要跟着裁掉，否则施工中的楼影是完整的
+    mesh.userData.base = new Float32Array(cap * 3);
+    mesh.userData.cap = cap;
+    mesh.userData.key = key;
+    mesh.userData.lod = !!lod;
+    return mesh;
+  }
+
+  /** 实例容量不足时扩容（精细 + LOD 两套一起换更大的 InstancedMesh，并搬走已有实例数据） */
+  _growBldMesh(key, need) {
+    const cur = this.bldMeshes[key];
+    if (!cur || need <= cur.userData.cap) return;
+    let cap = Math.max(128, cur.userData.cap);
+    while (cap < need) cap *= 2;
+    for (const lod of [false, true]) {
+      const map = lod ? this.bldLodMeshes : this.bldMeshes;
+      const old = map[key];
+      const mesh = this._newBldMesh(key, cap, lod);
+      mesh.count = old.count;
+      mesh.visible = old.visible;
+      const n16 = Math.min(cap * 16, old.instanceMatrix.array.length);
+      mesh.instanceMatrix.array.set(old.instanceMatrix.array.subarray(0, n16));
+      const n3 = Math.min(cap * 3, old.instanceColor.array.length);
+      mesh.instanceColor.array.set(old.instanceColor.array.subarray(0, n3));
+      mesh.userData.base.set(old.userData.base.subarray(0, Math.min(cap * 3, old.userData.base.length)));
+      const og = old.geometry.getAttribute('aGrow');
+      const ng = mesh.geometry.getAttribute('aGrow');
+      if (og) ng.array.set(og.array.subarray(0, Math.min(cap, og.array.length)));
+      mesh.instanceMatrix.needsUpdate = true;
+      mesh.instanceColor.needsUpdate = true;
+      ng.needsUpdate = true;
+      this.scene.remove(old);
+      old.geometry.dispose();
+      if (old.dispose) old.dispose();
+      this.scene.add(mesh);
+      map[key] = mesh;
+      // 注意：不调用 scene.remove 释放 WebGL 缓冲 —— InstancedMesh 的 instanceMatrix 缓冲由渲染器按
+      // BufferGeometry 的 dispose 事件释放（这里 old.geometry.dispose() 会同时释放旧实例矩阵/颜色的 GPU 缓冲），
+      // 新 mesh 用新几何体 + 新 InstancedBufferAttribute，不会泄漏。
+    }
+  }
+
+  /**
+   * 建筑精细 / LOD 切换：镜头拉远或建筑数很多（大城）时改用 LOD，降低三角形量。
+   * 带滞回（进入/退出的阈值不同），避免镜头在阈值附近抖动时来回切换。
+   */
+  _applyBldLod() {
+    if (!this.bldLodMeshes) return;
+    const app = this._app;
+    let dist = 0;
+    if (app && app.camera && app.controls && app.controls.target) dist = app.camera.position.distanceTo(app.controls.target);
+    // 建筑越多越早切 LOD：大城（> 6000 栋）中近距就切，普通小镇只在远距离切
+    const big = this._bldTotal > 6000;
+    const on = big ? 110 : 360;
+    const off = big ? 80 : 280;
+    let useLod;
+    if (this._bldLodMode) useLod = dist > off;
+    else useLod = dist > on;
+    if (useLod === this._bldLodMode) return;
+    this._bldLodMode = useLod;
+    for (const k of this._bldOrder) {
+      const f = this.bldMeshes[k], l = this.bldLodMeshes[k];
+      if (f) f.visible = !useLod;
+      if (l) l.visible = useLod;
+    }
   }
 
   _initFacilities() {
@@ -716,7 +795,8 @@ export class WorldView {
       const def = VEHICLE_DEF[kind];
       const geo = getVehicleGeometry(kind);
       const mat = new THREE.MeshLambertMaterial({ vertexColors: true });
-      const cap = kind === 'car' ? 420 : 200;
+      // 容量：最多同时 900 辆车，按车型分布（car 占比最高）；420/200 在大城车流里会截断后段车型
+      const cap = kind === 'car' ? 520 : (kind === 'hatch' || kind === 'pickup' || kind === 'van') ? 260 : 160;
       const mesh = new THREE.InstancedMesh(geo, mat, cap);
       mesh.count = 0;
       mesh.frustumCulled = false;
@@ -775,8 +855,9 @@ export class WorldView {
     const backGeo = new THREE.CircleGeometry(1, 18);
     const poleGeo = new THREE.CylinderGeometry(0.075, 0.075, 3.0, 6);
     const barGeo = new THREE.BoxGeometry(1, 1, 1);
-    // 容量按「最大 256×256 世界里的路口簇数」留足：每簇 ≤4 组灯（16 灯面 / 16 灯箱条 / 4 灯杆 / 4 停用牌）
-    const cap = 9600;
+    // 容量按「最大 256×256 世界里的路口簇数」留足：每簇 ≤4 组灯（12 灯面 / 16 灯箱条 / 4 灯杆 / 4 停用牌）
+    // 大城（全图 4 格街道）有 4000+ 个路口 × 4 方向 × 3 灯面 ≈ 4.9 万 → 9600 不够（越界读断 → 实例矩阵 NaN → 整屏黑）
+    const cap = 65536;
     this._sigCap = cap;
     // 灯面：自发光（MeshBasicMaterial），每实例颜色改灯色
     this._sigLampMesh = new THREE.InstancedMesh(lampGeo, new THREE.MeshBasicMaterial({ color: 0xffffff }), cap);
@@ -788,15 +869,15 @@ export class WorldView {
     this._sigBackMesh.count = 0; this._sigBackMesh.frustumCulled = false; this._sigBackMesh.renderOrder = 5;
     this.scene.add(this._sigBackMesh);
     // 灯杆
-    this._sigPoleMesh = new THREE.InstancedMesh(poleGeo, new THREE.MeshLambertMaterial({ color: 0x3a434e }), 2400);
+    this._sigPoleMesh = new THREE.InstancedMesh(poleGeo, new THREE.MeshLambertMaterial({ color: 0x3a434e }), 16384);
     this._sigPoleMesh.count = 0; this._sigPoleMesh.frustumCulled = false; this._sigPoleMesh.castShadow = true;
     this.scene.add(this._sigPoleMesh);
     // 灯箱横梁（把各圆灯连成一体）：每簇每方向 4 条（悬臂 / 外壳 / 前面板 / 遮阳檐）
-    this._sigBarMesh = new THREE.InstancedMesh(barGeo, new THREE.MeshLambertMaterial({ color: 0x2b333d }), 6400);
+    this._sigBarMesh = new THREE.InstancedMesh(barGeo, new THREE.MeshLambertMaterial({ color: 0x2b333d }), 65536);
     this._sigBarMesh.count = 0; this._sigBarMesh.frustumCulled = false;
     this.scene.add(this._sigBarMesh);
     // 关闭态标牌（亮黄小牌，挂在灯箱下：提示此路口信号灯已关闭）
-    this._sigOffMesh = new THREE.InstancedMesh(barGeo, new THREE.MeshBasicMaterial({ color: 0xf2c037 }), 2400);
+    this._sigOffMesh = new THREE.InstancedMesh(barGeo, new THREE.MeshBasicMaterial({ color: 0xf2c037 }), 16384);
     this._sigOffMesh.count = 0; this._sigOffMesh.frustumCulled = false; this._sigOffMesh.renderOrder = 2;
     this.scene.add(this._sigOffMesh);
     this._sigDummy = new THREE.Object3D();
@@ -823,6 +904,9 @@ export class WorldView {
     this._signalCount = 0;
     if (this._sigLampMesh) { this._sigLampMesh.count = 0; this._sigBackMesh.count = 0; this._sigPoleMesh.count = 0; this._sigBarMesh.count = 0; if (this._sigOffMesh) this._sigOffMesh.count = 0; }
   }
+
+  /** 路口配时缓存失效（信号灯重建 / 红绿灯开关变化后调用：下次帧更新重新计算配时） */
+  _invalidateSignalPlans() { this._sigPlanT = undefined; }
 
   // =====================================================================
   // 数据签名（用于按需重建）
@@ -1880,13 +1964,33 @@ export class WorldView {
     const seen = this._growSeen || (this._growSeen = new Set());
     seen.clear();
     const now = this._time;
-    const col = this._colorTmp || (this._colorTmp = new THREE.Color());
     // 分区基色乘子（白模里的轻微色调区分：住宅暖白 / 商业冷白 / 工业灰黄）
     const zTint = { 1: [1.0, 0.985, 0.955], 2: [0.955, 0.975, 1.0], 3: [1.0, 0.985, 0.93] };
     const bldMeshes = this.bldMeshes;
-    // 第一遍：重置所有实例计数
-    for (const k of this._bldOrder) bldMeshes[k].count = 0;
+    const bldLodMeshes = this.bldLodMeshes;
+    // 先统计每个模型需要多少实例 → 不足则扩容（大城：每模型可扩到数万，不再被初始 130 截断）
+    const need = {};
+    for (const k of this._bldOrder) need[k] = 0;
     const ZL = c.ownedZoneList || [];
+    for (let q = 0; q < ZL.length; q++) {
+      const a = ZL[q];
+      const lv = c.bldLvl[a];
+      if (lv === 0) continue;
+      const z = c.zone[a];
+      const zk = z === Z_R ? 'R' : z === Z_C ? 'C' : 'I';
+      const lvc = Math.min(lv, MAX_LV);
+      let list = BLD_VARIANTS[zk + lvc];
+      if (!list || !list.length) list = BLD_VARIANTS[zk + 1];
+      const style = c.bldStyle[a] || 0;
+      const key = list[style % list.length];
+      if (bldMeshes[key]) need[key]++;
+    }
+    for (const key of this._bldOrder) {
+      if (need[key] > bldMeshes[key].userData.cap) this._growBldMesh(key, need[key]);
+    }
+    // 第一遍：重置所有实例计数
+    for (const k of this._bldOrder) { bldMeshes[k].count = 0; if (bldLodMeshes[k]) bldLodMeshes[k].count = 0; }
+    let total = 0;
     for (let q = 0; q < ZL.length; q++) {
       const a = ZL[q];
       const lv = c.bldLvl[a];
@@ -1901,7 +2005,6 @@ export class WorldView {
       const mesh = bldMeshes[key];
       if (!mesh) continue;
       const k = counts[key];
-      if (k >= mesh.instanceMatrix.count) continue;
       // 地块矩形（分区格）：lotSpan=矩形宽 w，lotDepth=矩形高 h；沿街宽 a / 进深 d 由朝向推导
       const w = c.lotSpan[a] || 2, h = c.lotDepth[a] || 2;
       const side = c.lotSide[a] || 78;
@@ -1952,25 +2055,41 @@ export class WorldView {
       });
       // 实例色：让每栋楼在模型自身顶点色的基础上带一点分区/个体差异
       const tint = (style % 5) * 0.018;
-      col.setHex(0xffffff, THREE.SRGBColorSpace);
-      const colors = mesh.instanceColor.array;
       const baseCol = 0.95 + tint;
       const zt = zTint[z] || [1, 1, 1];
-      colors[k * 3] = baseCol * zt[0]; colors[k * 3 + 1] = baseCol * zt[1]; colors[k * 3 + 2] = baseCol * zt[2];
-      if (!mesh.userData.base) mesh.userData.base = new Float32Array(mesh.instanceMatrix.count * 3);
+      const r3 = baseCol * zt[0], g3 = baseCol * zt[1], b3 = baseCol * zt[2];
+      const lodMesh = bldLodMeshes && bldLodMeshes[key];
+      if (lodMesh) {
+        lodMesh.setMatrixAt(k, d.matrix);
+        lodMesh.instanceColor.array[k * 3] = r3; lodMesh.instanceColor.array[k * 3 + 1] = g3; lodMesh.instanceColor.array[k * 3 + 2] = b3;
+        lodMesh.userData.base[k * 3] = r3; lodMesh.userData.base[k * 3 + 1] = g3; lodMesh.userData.base[k * 3 + 2] = b3;
+      }
+      const colors = mesh.instanceColor.array;
+      colors[k * 3] = r3; colors[k * 3 + 1] = g3; colors[k * 3 + 2] = b3;
       const bb = mesh.userData.base;
-      bb[k * 3] = baseCol * zt[0]; bb[k * 3 + 1] = baseCol * zt[1]; bb[k * 3 + 2] = baseCol * zt[2];
+      bb[k * 3] = r3; bb[k * 3 + 1] = g3; bb[k * 3 + 2] = b3;
       counts[key] = k + 1;
+      total++;
     }
     for (const key of this._bldOrder) {
       const mesh = bldMeshes[key];
       mesh.count = counts[key];
       mesh.instanceMatrix.needsUpdate = true;
       mesh.instanceColor.needsUpdate = true;
+      const lodMesh = bldLodMeshes && bldLodMeshes[key];
+      if (lodMesh) {
+        lodMesh.count = counts[key];
+        lodMesh.instanceMatrix.needsUpdate = true;
+        // LOD 网格也写 instanceColor/base（上面逐栋写），这里只需标脏
+        lodMesh.instanceColor.needsUpdate = true;
+      }
     }
+    this._bldTotal = total;
     // 清理已拆除 / 已被合并的锚点
     for (const a of [...grow.keys()]) if (!seen.has(a)) grow.delete(a);
+    this._applyViewTint();
     this._updateGrow();
+    this._applyBldLod();
   }
 
   // =====================================================================
@@ -2056,6 +2175,13 @@ export class WorldView {
       if (attr.array[it.idx] !== capLocal) {
         attr.array[it.idx] = capLocal;
         dirty.add(it.key);
+        // LOD 网格也要同步施工高度（两套几何的 aGrow 各自独立）
+        const lm = this.bldLodMeshes && this.bldLodMeshes[it.key];
+        if (lm) {
+          const la = lm.geometry.getAttribute('aGrow');
+          if (la && la.array[it.idx] !== capLocal) la.array[it.idx] = capLocal;
+          dirty.add(it.key + '\u0000lod');
+        }
       }
     }
     // 塔吊按楼高排序，只给最高的 c 栋配塔吊（避免密集小楼上一堆塔吊互相穿插）
@@ -2064,7 +2190,10 @@ export class WorldView {
       this._placeCrane(act[i].it, act[i].frac, Math.min(1, act[i].p * 1.2), counts);
     }
     for (const key of dirty) {
-      const a = this.bldMeshes[key].geometry.getAttribute('aGrow');
+      const lod = key.endsWith('\u0000lod');
+      const kk = lod ? key.slice(0, -4) : key;
+      const m = lod ? (this.bldLodMeshes && this.bldLodMeshes[kk]) : this.bldMeshes[kk];
+      const a = m && m.geometry && m.geometry.getAttribute('aGrow');
       if (a) a.needsUpdate = true;
     }
     for (const k of Object.keys(this.craneMeshes)) {
@@ -2434,10 +2563,10 @@ export class WorldView {
     this._vehStats = sys.stats;
     this._vehBlocked = sys._blocked;
     this._vehMoving = sys._moving;
-    const counts = {};
-    for (const k of Object.keys(this.vehicleMeshes)) counts[k] = 0;
+    const kinds = Object.keys(this.vehicleMeshes);
+    const counts = this._vehCounts || (this._vehCounts = {});
+    for (let q = 0; q < kinds.length; q++) counts[kinds[q]] = 0;
     const list = sys.list;
-    const colorArr = {};
     const COL = this._vehCol || (this._vehCol = new THREE.Color());
     for (let n = 0; n < list.length; n++) {
       const v = list[n];
@@ -2460,22 +2589,26 @@ export class WorldView {
       dummy.scale.set(VS, VS, VS);
       dummy.updateMatrix();
       mesh.setMatrixAt(k, dummy.matrix);
-      // 漆色微调：每条车有固定 _tint
-      const hue = v._tint !== undefined ? v._tint : ((n * 2654435761) >>> 0) % 100 / 100;
-      const base = VEHICLE_DEF[v.kind] ? VEHICLE_DEF[v.kind].color : 0xffffff;
-      COL.setHex(base, THREE.SRGBColorSpace);
-      const l = 0.82 + hue * 0.3;
+      // 漆色微调：每条车有固定 _tint —— 只在车辆刚被分配到该实例槽位 / 首次出现时写一次
+      // （旧实现每帧对每车重算颜色并设 needsUpdate，900 辆车每帧 900 次上传整个颜色缓冲）
       const colors = mesh.instanceColor.array;
-      colors[k * 3] = Math.min(1.2, COL.r * l + 0.06);
-      colors[k * 3 + 1] = Math.min(1.2, COL.g * l + 0.06);
-      colors[k * 3 + 2] = Math.min(1.2, COL.b * l + 0.06);
-      mesh.instanceColor.needsUpdate = true;
+      if (v._vehSlot !== k || v._vehMesh !== mesh) {
+        v._vehSlot = k; v._vehMesh = mesh;
+        const hue = v._tint !== undefined ? v._tint : ((n * 2654435761) >>> 0) % 100 / 100;
+        const base = VEHICLE_DEF[v.kind] ? VEHICLE_DEF[v.kind].color : 0xffffff;
+        COL.setHex(base, THREE.SRGBColorSpace);
+        const l = 0.82 + hue * 0.3;
+        colors[k * 3] = Math.min(1.2, COL.r * l + 0.06);
+        colors[k * 3 + 1] = Math.min(1.2, COL.g * l + 0.06);
+        colors[k * 3 + 2] = Math.min(1.2, COL.b * l + 0.06);
+        mesh.instanceColor.needsUpdate = true;
+      }
       counts[v.kind] = k + 1;
     }
-    for (const k of Object.keys(this.vehicleMeshes)) {
-      const mesh = this.vehicleMeshes[k];
-      mesh.count = counts[k];
-      if (counts[k] > 0) mesh.instanceMatrix.needsUpdate = true;
+    for (let q = 0; q < kinds.length; q++) {
+      const mesh = this.vehicleMeshes[kinds[q]];
+      mesh.count = counts[kinds[q]];
+      if (mesh.count > 0) mesh.instanceMatrix.needsUpdate = true;
     }
     // 选中车辆高亮跟随（圆环 + 头顶倒锥）；车辆已消失/被移除则隐藏
     const selId = this._vehSelId;
@@ -3367,16 +3500,18 @@ export class WorldView {
     // 白模：保留模型顶点色（实例色 = 1）；交通/专题：实例色压成中性灰
     const mul = plain ? 1 : traffic ? 0.92 : 0.97;
     for (const key of this._bldOrder) {
-      const mesh = this.bldMeshes[key];
-      if (!mesh) continue;
-      const arr = mesh.instanceColor.array;
-      const n = mesh.count;
-      const base = mesh.userData.base;
-      for (let k = 0; k < n; k++) {
-        const br = base ? base[k * 3] : arr[k * 3], bg = base ? base[k * 3 + 1] : arr[k * 3 + 1], bb2 = base ? base[k * 3 + 2] : arr[k * 3 + 2];
-        arr[k * 3] = br * mul; arr[k * 3 + 1] = bg * mul; arr[k * 3 + 2] = bb2 * mul;
+      for (const map of [this.bldMeshes, this.bldLodMeshes]) {
+        const mesh = map && map[key];
+        if (!mesh) continue;
+        const arr = mesh.instanceColor.array;
+        const n = mesh.count;
+        const base = mesh.userData.base;
+        for (let k = 0; k < n; k++) {
+          const br = base ? base[k * 3] : arr[k * 3], bg = base ? base[k * 3 + 1] : arr[k * 3 + 1], bb2 = base ? base[k * 3 + 2] : arr[k * 3 + 2];
+          arr[k * 3] = br * mul; arr[k * 3 + 1] = bg * mul; arr[k * 3 + 2] = bb2 * mul;
+        }
+        mesh.instanceColor.needsUpdate = true;
       }
-      mesh.instanceColor.needsUpdate = true;
     }
   }
 
@@ -3395,6 +3530,7 @@ export class WorldView {
    */
   _rebuildSignals() {
     const c = this.city;
+    this._invalidateSignalPlans();
     this._clearSignals();
     const MLs = c.ownedMapList || [];
     const dummy = this._sigDummy;
@@ -3493,24 +3629,28 @@ export class WorldView {
             this._sigLampMesh.setMatrixAt(lampK, dummy.matrix);
             const cols = this._sigLampMesh.instanceColor.array;
             cols[lampK * 3] = 0.075; cols[lampK * 3 + 1] = 0.09; cols[lampK * 3 + 2] = 0.105;
+            entries.push(lampK);
+            lampK++;
           }
-          entries.push(lampK);
-          lampK++;
+          // 容量耗尽：不再多记灯面（否则 entries 里越界的索引会被 _updateSignals 写坏颜色/读到未初始化矩阵）
         }
         obj.groups.push({ dir: gr.dir, lamps: entries });
       }
       this._signalObjs.push(obj);
     }
-    this._sigLampMesh.count = lampK;
+    // 灯面计数不能超过容量（灯杆/横梁同理：超出的实例不画，count 夹到容量内）
+    lampK = Math.min(lampK, this._sigLampMesh.instanceMatrix.count);
+    this._sigLampMesh.count = Math.min(lampK, this._sigLampMesh.instanceMatrix.count);
     this._sigBackMesh.count = 0;
-    this._sigPoleMesh.count = poleK;
-    this._sigBarMesh.count = barK;
+    this._sigPoleMesh.count = Math.min(poleK, this._sigPoleMesh.instanceMatrix.count);
+    this._sigBarMesh.count = Math.min(barK, this._sigBarMesh.instanceMatrix.count);
     if (this._sigOffMesh) { this._sigOffMesh.count = offK; this._sigOffMesh.instanceMatrix.needsUpdate = true; }
     this._sigLampMesh.instanceMatrix.needsUpdate = true;
     this._sigLampMesh.instanceColor.needsUpdate = true;
     this._sigPoleMesh.instanceMatrix.needsUpdate = true;
     this._sigBarMesh.instanceMatrix.needsUpdate = true;
     this._signalCount = this._signalObjs.filter((o) => o.enabled).length;
+    this._invalidateSignalPlans();
   }
 
   /**
@@ -3526,15 +3666,47 @@ export class WorldView {
     // 亮灯用高饱和纯色（场景开了 ACES 色调映射，低饱和色会被洗成粉/灰）
     const ON = { red: [1.0, 0.06, 0.03], yellow: [1.0, 0.72, 0.02], green: [0.05, 0.95, 0.26] };
     const OFF = [0.07, 0.085, 0.10];
+    // 配时缓存：signalCycleAt 每次都会重算 signalPlan（按拥堵重新分配绿灯，含数组分配）。
+    // 大城 4000+ 个路口每帧重算 ≈ 2ms/帧；这里把配时缓存到路口对象上、每 ~1 秒刷新一次。
+    const nowMs = this._time * 1000;
+    const needPlan = this._sigPlanT === undefined || nowMs - this._sigPlanT > 1000 || nowMs < this._sigPlanT;
+    if (needPlan) this._sigPlanT = nowMs;
     for (let q = 0; q < this._signalObjs.length; q++) {
       const o = this._signalObjs[q];
       if (!o.enabled) continue;
-      const cy = signalCycleAt(c, o.i, t);
+      if (needPlan || !o.plan) {
+        o.plan = signalPlan(c, o.i);
+        const reps = c.junctionRepOf ? c.junctionRepOf(o.i) : -1;
+        o.planCell = reps >= 0 ? reps : o.i;
+        o.planOff = signalOffsetFrac(o.planCell);
+      }
+      const pl = o.plan;
+      const g = pl.g, y = pl.y, r = pl.r, T = pl.T, order = pl.order;
+      const m = order.length;
+      if (m === 0) continue;
+      // 相位位置：与 signalCycleAt 完全同一公式（(t + offset·T) % T）
+      const p0 = (((t + o.planOff * T) % T) + T) % T;
+      // 激活方向与状态（全红段 active = -1）；hit = 至少命中一个相位段（区分“全红段命中”与“浮点兜底”）
+      let active = -1, activeState = 'red', hit = false;
+      let acc = 0;
+      for (let k = 0; k < m; k++) {
+        const di = order[k];
+        const seg = g[di] + y + r;
+        if (p0 < acc + g[di]) { active = di; activeState = 'green'; hit = true; break; }
+        if (p0 < acc + g[di] + y) { active = di; activeState = 'yellow'; hit = true; break; }
+        if (p0 < acc + seg) { active = -1; activeState = 'red'; hit = true; break; }
+        acc += seg;
+      }
+      if (!hit && m > 0) { active = order[0]; activeState = 'green'; } // 浮点兜底：p0 ≥ 周期总长 → 回到第一相位（与 signalCycleAt 一致）
       for (let gi = 0; gi < 4; gi++) {
-        const g = o.groups[gi];
-        if (!g) continue;
-        const st = cy.states[g.dir];
-        const [redI, yelI, grnI] = g.lamps;
+        const gp = o.groups[gi];
+        if (!gp) continue;
+        // 该方向是否有路（在 order 里）→ 无路方向灯面保持暗色
+        const di = SIG_DIRS.indexOf(gp.dir);
+        let inOrder = false;
+        for (let k = 0; k < m; k++) if (order[k] === di) { inOrder = true; break; }
+        const st = !inOrder ? 'off' : (di === active ? activeState : 'red');
+        const [redI, yelI, grnI] = gp.lamps;
         const set = (idx, rgb) => { cols[idx * 3] = rgb[0]; cols[idx * 3 + 1] = rgb[1]; cols[idx * 3 + 2] = rgb[2]; };
         set(redI, st === 'red' ? ON.red : OFF);
         set(yelI, st === 'yellow' ? ON.yellow : OFF);
@@ -3576,7 +3748,12 @@ export class WorldView {
     this._time += dt;
 
     // 1) 道路 / 建筑 / 设施 / 分区 需要时重建（签名检测）
-    if (this._frame % 3 === 0) {
+    //    间隔自适应：大城（建筑/道路很多）签名扫描本身就要几毫秒，改为 12~24 帧扫一次；
+    //    建筑等级/风格变化间隔约 1 秒（grow），慢一点无感；道路/设施/分区变化在交互后本就会触发 rebuildAll。
+    //    被外部清空签名（交互后强制刷新）或标记底图脏时，下一帧立即扫描，不等待间隔。
+    const nScan = this.city && this.city.ownedZoneList && this.city.ownedZoneList.length > 50000 ? 24 : (this.city && this.city.ownedZoneList && this.city.ownedZoneList.length > 12000 ? 12 : 3);
+    const forceScan = this._dirtyBlocks || this._lastRoadSig === '' || this._lastBldSig === '' || this._lastFacSig === '' || this._lastRouteSig === '';
+    if (forceScan || this._frame % nScan === 0) {
       const sig = this._signatures();
       // 地形变化（地形编辑）：重建地表高度/顶点色 + 让道路/建筑/设施贴到新地面
       if (sig.terrSig !== this._lastTerrSig) {
@@ -3588,7 +3765,7 @@ export class WorldView {
       if (sig.roadSig !== this._lastRoadSig) { this._lastRoadSig = sig.roadSig; this._rebuildRoads(true); this._rebuildTracks(); this._rebuildTunnels(); this._rebuildSignals(); }
       if (sig.routeSig !== this._lastRouteSig) { this._lastRouteSig = sig.routeSig; this._rebuildRoutes(); }
       if (sig.connSig !== this._lastConnSig) { this._lastConnSig = sig.connSig; this._rebuildConnections(); }
-      if (sig.bldSig !== this._lastBldSig) { this._lastBldSig = sig.bldSig; this._rebuildBuildings(); this._applyViewTint(); }
+      if (sig.bldSig !== this._lastBldSig) { this._lastBldSig = sig.bldSig; this._rebuildBuildings(); }
       // 分区变化会改变地块底图：用 zone 签名判断（便宜，只扫已拥有分区格）
       const zs = sig.zoneSig;
       if (this._dirtyBlocks || zs !== this._lastZoneSig) { this._dirtyBlocks = false; this._lastZoneSig = zs; this._rebuildBlocks(); }
@@ -3619,6 +3796,9 @@ export class WorldView {
     // 4.6) 楼体施工生长动画 + 塔吊作业（每帧推进）；设施新建/升级的段状生长动画
     if (this._bldInst.length && (this._growShown > 0 || this._frame % 10 === 0)) this._updateGrow();
     this._updateFacGrow();
+
+    // 4.65) 建筑精细/LOD 切换（远景或大城自动切 LOD，降低三角形量）
+    this._applyBldLod();
 
     // 4.7) 城市连接口箭头动画（底座呼吸 + 小箭头流动）
     this._updateConnections(dt);

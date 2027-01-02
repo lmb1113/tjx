@@ -201,15 +201,18 @@ export class App {
     // 模拟推进：速度按「天/秒」换算，累加器保证高倍速下均匀
     if (!this.city.paused && this.city.speed > 0) {
       const days = dt * DAYS_PER_SECOND * SPEEDS[this.city.speed];
-      const whole = Math.floor(days);
-      const frac = days - whole;
-      // 整数天按天推进（保证 Dijkstra 次数可控），余量用分数步推进
-      // 每帧最多推进 1 个整日（余量累积到下一帧），保证 8x 时帧时间稳定
-      let steps = whole + frac;
-      this._dayAcc = (this._dayAcc || 0) + steps;
-      let guard = 0;
-      while (this._dayAcc >= 1 && guard++ < 2) { this.city.tickDay(1); this._dayAcc -= 1; }
-      if (this._dayAcc > 0.001 && guard === 0) { /* 尚未满一天，留待下一帧 */ }
+      this._dayAcc = (this._dayAcc || 0) + days;
+      // 每帧最多推进 1 天；大城一天要 200ms+，走 tickStep 时间片（每帧预算 ~6ms），
+      // 把一天拆到多帧跑完，帧率不被模拟卡死；小镇几毫秒就跑完，节奏不变。
+      if (this._dayAcc >= 1) {
+        const budget = this._simBudgetMs !== undefined ? this._simBudgetMs : 6;
+        const done = this.city.tickStep ? this.city.tickStep(1, budget) : (this.city.tickDay(1), true);
+        if (done) this._dayAcc -= 1;
+      }
+    } else if (this.city.tickInProgress && this.city.abortTick) {
+      // 暂停：放弃进行中的半天，恢复后从下一天重新开始（避免暂停后参数冻结在半途状态）
+      this.city.abortTick();
+      if (this._dayAcc >= 1) this._dayAcc = Math.floor(this._dayAcc);
     }
     if (this._dayAcc > 6) this._dayAcc = 0;
     if (this.city.events.length > 3) this.city.events.splice(0, this.city.events.length - 3);
