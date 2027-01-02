@@ -123,14 +123,6 @@ export class UIManager {
 
       <div id="rightbar">
         <div class="card">
-          <h3><span>RCI 需求</span><span class="hint">正值 = 需要更多建设</span></h3>
-          <div class="rci">
-            <div class="col r"><div class="bar-wrap"><div class="mid"></div><div class="fill pos" id="rciBarR"></div></div><div class="name">住宅 R</div><div class="num" id="rciNumR">0</div></div>
-            <div class="col c"><div class="bar-wrap"><div class="mid"></div><div class="fill pos" id="rciBarC"></div></div><div class="name">商业 C</div><div class="num" id="rciNumC">0</div></div>
-            <div class="col i"><div class="bar-wrap"><div class="mid"></div><div class="fill pos" id="rciBarI"></div></div><div class="name">工业 I</div><div class="num" id="rciNumI">0</div></div>
-          </div>
-        </div>
-        <div class="card">
           <h3><span>数据视图</span></h3>
           <div id="viewGrid"></div>
           <div id="viewInfo">
@@ -971,7 +963,7 @@ export class UIManager {
   frameUpdate() {
     this._frame++;
     this._updateFps();
-    if (this._frame % 4 === 0) { this.refreshTop(); this.refreshDemand(); }
+    if (this._frame % 4 === 0) this.refreshTop();
     if (this._frame % 12 === 0) { this.refreshRightLight(); this._refreshViewStats(); if (this._frame % 36 === 0) this._refreshConnInfo(); }
     if (this._frame % 20 === 0) { this.refreshFinance(); }
     if (this._frame % 45 === 0) { this.drawMinimap(); this.drawHistory(); }
@@ -1044,19 +1036,6 @@ export class UIManager {
       const h = Math.max(0, Math.min(1, Math.abs(v) / 100)) * 100;
       el.style.height = h + '%';
       el.style.opacity = v >= -1 ? '1' : '0.35';
-    }
-  }
-
-  refreshDemand() {
-    const c = this.app.city;
-    for (const z of ['R', 'C', 'I']) {
-      const v = c.demand[z];
-      const bar = $(`#rciBar${z}`), num = $(`#rciNum${z}`);
-      const mag = Math.min(1, Math.abs(v) / 100) * 48;
-      bar.className = 'fill ' + (v >= 0 ? 'pos' : 'neg');
-      bar.style.height = mag + '%';
-      num.textContent = (v > 0 ? '+' : '') + Math.round(v);
-      num.className = 'num ' + (v > 2 ? 'pos' : v < -2 ? 'neg' : '');
     }
   }
 
