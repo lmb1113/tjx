@@ -185,6 +185,8 @@ export function analyzeStrokeNet(city) {
     for (let x = 1; x < GRID - 1; x++) {
       const i = y * GRID + x;
       if (!road[i] || isTrackRoad(road[i])) continue;
+      // 双层交叉格（地面 + 跨线桥面）不是平面路口：桥面层走 buildOverSurface，不画路口方块
+      if (city.over && city.over[i] > 0) continue;
       // 只处理「笔画格」：整格路（roadStroke=0）的路口由 analyzeRoadNet 的 NODE 负责，避免重复叠加
       if (!(city.roadStroke && city.roadStroke[i])) continue;
       if (hits[i] < 2) continue;

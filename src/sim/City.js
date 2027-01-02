@@ -16,7 +16,7 @@ import { DAY, normHour } from './daytime.js';
 import { POLICY_LIST, POLICY_BY_KEY, defaultPolicies, normalizePolicies, policyEffects, canTogglePolicy } from './policy.js';
 import { FIRE, normalizeFire, fireRisk, fireFightProgress, fireSpreads } from './disaster.js';
 import { TOURISM, tourismModel, tourismHappy } from './tourism.js';
-import { isDual, dirAxis, overAxisOf, overNode, cellOfNode, isOverNode, trafficMaskOf, layerOnAxis, layerLinkOk, axisType } from './overpass.js';
+import { isDual, dirAxis, overAxisOf, overNode, cellOfNode, isOverNode, trafficMaskOf, layerOnAxis, layerLinkOk, axisType, planRoadCell, routeAxes } from './overpass.js';
 import { facilityConnected, facilityAccessCell } from './facaccess.js';
 
 const TAU = TRAFFIC.tau;
@@ -795,86 +795,117 @@ export class City {
   // 路网编辑
   // =====================================================================
   /**
-   * 修路 / 改路 / 拆路。
-   *   opts.elev = true → 高架桥：桥面抬高，可跨越水域（普通道路不能修在水上），造价与维护更高
-   * 高架与地面路共用同一套图（road[]）；roadElev[] 只记录“这一段是桥”。
+   * 修路 / 拆路 / 改高度（参考《城市：天际线》：道路不能覆盖已有道路）。
+   *   opts.elev = 0 地面 / 1..ELEV.levels 高架；opts.axis = 该格走向（0 沿 x，1 沿 z，-1 未知）——
+   *     拖拽修路按整条路线逐格算出走向，单格点击可能无法判定。
+   * 规则统一由 overpass.planRoadCell 判定：
+   *   add      新建（空地上铺路；水域需要高架）
+   *   junction 垂直交叉 → 只接通成路口，不改旧路等级、不收费
+   *   over     新高架垂直跨过地面路 → 地面保留 + 桥面写入 over[]（双层交叉格，互不连通）
+   *   under    新地面路垂直穿过高架 → 旧高架转入 over[]，新地面路铺在下面
+   *   relevel  同类型同走向原地改高度（升/降级按差价）
+   *   blocked  同向重叠 / 高架叠高架 / 轨道与道路互斥 → 拒绝并给出原因
    */
   setRoad(x, y, type, opts = {}) {
     if (!this.inb(x, y)) return { ok: false, reason: '超出地图' };
     const i = y * GRID + x;
-    // 高度级别：opts.elev 可以是 true/1..ELEV.levels（旧调用 true → 1 级）；0/false = 地面
     const rawElev = opts.elev === true ? 1 : (opts.elev === false || opts.elev === undefined ? 0 : (opts.elev | 0));
     const elev = type !== 0 ? Math.max(0, Math.min(ELEV.levels, rawElev)) : 0;
     if (type !== 0 && !this._mapOwned(i)) return { ok: false, reason: '该地块尚未购买（需先购买地块）' };
     if (type !== 0 && this.terrain[i] === 2 && !elev) {
       return { ok: false, reason: '水域上不能修路（可用高架桥跨越）' };
     }
-    const old = this.road[i];
-    const oldElev = this.roadElev[i] | 0;
-    const oldOver = this.over ? (this.over[i] | 0) : 0;
-    if (old === type && oldElev === elev) return { ok: false, reason: '' };
-    // 双层交叉格：地面层不能改成高架（桥面已占用上方空间）
-    if (oldOver && type !== 0 && elev > 0) return { ok: false, reason: '该格是立交交叉格（已有跨线桥面），地面层不能改成高架' };
-    // 拆掉 / 改等级 / 改高度：该格不再属于旧笔画 → 先从旧笔画摘掉（否则旧笔画仍会把它画回来，
-    // 新笔画再登记一次就叠成两层，表现为「同一条路能重复铺」）。
-    if (this.roadStroke[i]) this._dropStrokesAt(i);
+    // 拆路：清掉该格（双层交叉格整体拆除）
     if (type === 0) {
+      if (!this.road[i] && !(this.over && this.over[i])) return { ok: false, reason: '' };
+      if (this.roadStroke[i]) this._dropStrokesAt(i);
       this.road[i] = 0;
       this.roadElev[i] = 0;
       this.roadDir[i] = 0;
       this.roadLanes[i] = 0;
       this.signal[i] = 0;
-      // 拆地面路时，该格上的跨线桥面一并清除（双层交叉格整体拆除）
       this.over[i] = 0;
       this.overElev[i] = 0;
       this.overAxis[i] = 0;
       this.money -= 40;
-      // 拆掉道路后，经过它的公交线路（站点线路）可能断开 → 自动作废受影响的线路
       if (this.routes && this.routes.length) { this.pruneRoutes(); this.dirty.transit = true; }
-      // 拆路后不再临街：原本贴着这条路规划的分区跟着清掉（连带拆掉这些格上的建筑）
       const pruned = this._pruneZonesNear(i);
       this._markFacAccessCoverage();
       return { ok: true, cost: 40, action: 'remove', zonePruned: pruned };
     }
-    const def = ROAD_DEF[type];
-    if (this.facType[i] !== 0 && old === 0) return { ok: false, reason: '设施占用的地块不能修路' };
-    // 轨道与普通道路互斥：轨道是独立路权（地铁/铁路），不能与公路重叠在同一格
-    if (isTrackRoad(type) && old && !isTrackRoad(old)) return { ok: false, reason: '轨道不能与道路重叠（请拆掉道路后再铺轨，或用高架跨过）' };
-    if (!isTrackRoad(type) && old && isTrackRoad(old)) return { ok: false, reason: '请先拆掉轨道再修路' };
-    if (old === 0) {
-      const c0 = roadElevCost(type, elev);
-      if (this.money < c0 && !this.freeMode) return { ok: false, reason: '资金不足' };
-      // 道路占满整个模拟格：把该格 2×2 分区细格全部清掉并拆掉被压到的建筑
-      const zcells = mapToZoneCells(i, this._zcTmp || (this._zcTmp = [0, 0, 0, 0]));
-      for (const zi of zcells) { this.zone[zi] = 0; this._removeLotAt(zi); }
+    if (this.facType[i] !== 0 && this.road[i] === 0) return { ok: false, reason: '设施占用的地块不能修路' };
+    const axis = opts.axis === 0 || opts.axis === 1 ? (opts.axis | 0) : -1;
+    const plan = planRoadCell(this, i, type, elev, axis);
+    if (plan.action === 'none') return { ok: false, reason: '' };
+    if (!plan.ok) return { ok: false, reason: plan.reason || '该格无法施工', blocked: true, action: 'blocked' };
+    const cost = plan.cost | 0;
+    if (cost > 0 && this.money < cost && !this.freeMode) return { ok: false, reason: '资金不足' };
+
+    if (plan.action === 'relevel') {
+      // 同类型同走向 → 原地改高度级别（按差价结算；改型/改高度后车道/单行配置按新类型收敛）
+      const oldT = this.road[i], oldEl = this.roadElev[i] | 0;
+      this.money -= cost;
       this.road[i] = type;
       this.roadElev[i] = elev;
+      const nd = ROAD_DEF[type];
+      if (this.roadLanes[i] && (!nd || nd.track || this.roadLanes[i] > (nd.lanes || 1))) this.roadLanes[i] = 0;
+      if (this.roadDir[i] && nd && (nd.lanes <= 1 || nd.track)) this.roadDir[i] = 0;
+      if (nd && nd.track) this.signal[i] = 0;
+      let zonePruned = 0;
+      if ((oldEl === 0) !== (elev === 0)) {
+        // 高度层变了：地面 ↔ 高架
+        if (this.roadStroke[i]) this._dropStrokesAt(i);
+        const frontNow = elev === 0 && nd && nd.zoning && !nd.track;
+        const frontBefore = oldEl === 0 && ROAD_DEF[oldT] && ROAD_DEF[oldT].zoning && !ROAD_DEF[oldT].track;
+        zonePruned = (!frontNow && frontBefore) ? this._pruneZonesNear(i) : 0;
+        this._markFacAccessCoverage();
+      }
+      return { ok: true, cost, action: 'relevel', zonePruned, from: [oldT, oldEl], to: [type, elev] };
+    }
+
+    if (plan.action === 'junction') {
+      // 垂直交叉：只接通成路口，保留旧路等级、不收费
+      return { ok: true, cost: 0, action: 'junction' };
+    }
+
+    // 新建 / 跨过（over、under）
+    this.money -= cost;
+    if (plan.action === 'over') {
+      // 新高架跨过旧地面：地面层原样保留（含笔画登记），新路写入桥面层；桥面只沿自身轴直行，不产生路口/红绿灯
+      this.over[i] = type;
+      this.overElev[i] = elev;
+      this.overAxis[i] = plan.over.axis;
+      // 桥面格在路网里属于「过境」层：地面层的路口必须保留 → 原地面层不再升级为路口则无所谓
+      return { ok: true, cost, action: 'over' };
+    }
+    if (plan.action === 'under') {
+      // 新地面路从旧高架下方穿过：旧高架转入桥面层，新地面路铺在地面层
+      this.over[i] = plan.over.type;
+      this.overElev[i] = plan.over.elev;
+      this.overAxis[i] = plan.over.axis;
+      this.roadElev[i] = 0;
+      this.road[i] = type;
       this.roadDir[i] = 0;
       this.roadLanes[i] = 0;
       this.signal[i] = 0;
-      this.money -= c0;
+      if (this.roadStroke[i]) this._dropStrokesAt(i);
+      // 地面层新增这段路 → 清掉格子上的分区/建筑
+      const zcells = mapToZoneCells(i, this._zcTmp || (this._zcTmp = [0, 0, 0, 0]));
+      for (const zi of zcells) { this.zone[zi] = 0; this._removeLotAt(zi); }
       this._markFacAccessCoverage();
-      return { ok: true, cost: c0, action: 'add' };
+      return { ok: true, cost, action: 'under' };
     }
-    // 改等级 / 改高度级别（升/降几级都按差价结算）
-    const oldCost = roadElevCost(old, oldElev);
-    const newCost = roadElevCost(type, elev);
-    const diff = newCost - oldCost;
-    const cost = Math.round(Math.max(0, diff) * 0.85 + Math.max(0, -diff) * 0.12);
-    if (cost > this.money && !this.freeMode) return { ok: false, reason: '资金不足' };
+    // add：空地上新建
+    // 道路占满整个模拟格：把该格 2×2 分区细格全部清掉并拆掉被压到的建筑
+    const zcells = mapToZoneCells(i, this._zcTmp || (this._zcTmp = [0, 0, 0, 0]));
+    for (const zi of zcells) { this.zone[zi] = 0; this._removeLotAt(zi); }
     this.road[i] = type;
     this.roadElev[i] = elev;
-    // 改型后车道覆盖超出新类型上限 → 回落为默认；单行方向若新类型只有 1 车道（小巷/步行街）则清除（无意义）
-    const nd = ROAD_DEF[type];
-    if (this.roadLanes[i] && (!nd || nd.track || this.roadLanes[i] > (nd.lanes || 1))) this.roadLanes[i] = 0;
-    if (this.roadDir[i] && nd && (nd.lanes <= 1 || nd.track)) this.roadDir[i] = 0;
-    if (nd && nd.track) this.signal[i] = 0;
-    this.money -= cost;
-    // 改成不再临街的道路（高速/快速路/高架/轨道）→ 原本贴着这条路规划的分区跟着清掉
-    const stillFront = elev === 0 && nd && nd.zoning && !nd.track;
-    const zonePruned = stillFront ? 0 : this._pruneZonesNear(i);
+    this.roadDir[i] = 0;
+    this.roadLanes[i] = 0;
+    this.signal[i] = 0;
     this._markFacAccessCoverage();
-    return { ok: true, cost, action: 'upgrade', zonePruned };
+    return { ok: true, cost, action: 'add' };
   }
 
   /** 该格的路口类型：返回有路的方向数（0..4）；≥3 即丁字/十字路口（默认配红绿灯） */

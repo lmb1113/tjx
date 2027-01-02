@@ -169,7 +169,7 @@ test('新道路类型存档往返：类型与高度级别都保留', () => {
   assert.equal(d.road[I(19, 44)], 8, '快速路 8');
 });
 
-test('新道路类型可互相切换（按差价结算），同格升降造价符合定义', () => {
+test('道路不能覆盖：同格改类型须先拆再铺；同类型再修无效', () => {
   const c = town(20);
   c.freeMode = false; c.money = 1e6;
   // 找一块空地
@@ -181,13 +181,16 @@ test('新道路类型可互相切换（按差价结算），同格升降造价�
   assert.ok(x >= 0);
   const r1 = c.setRoad(x, y, 1); // 支路
   assert.equal(r1.ok, true);
-  const r2 = c.setRoad(x, y, 5); // 升林荫大道
-  assert.equal(r2.ok, true, '支路可切换为林荫大道：' + r2.reason);
+  // 支路直接被林荫大道「覆盖」→ 禁止
+  const r2 = c.setRoad(x, y, 5);
+  assert.equal(r2.ok, false, '不能覆盖已有支路（改类型请先拆除）');
+  assert.equal(c.road[I(x, y)], 1, '旧路保持不变');
+  // 拆掉再铺林荫大道
+  assert.equal(c.setRoad(x, y, 0).ok, true, '拆掉支路');
+  const r3 = c.setRoad(x, y, 5);
+  assert.equal(r3.ok, true, '拆后可重新铺林荫大道');
   assert.equal(c.road[I(x, y)], 5);
-  assert.ok(r2.cost > 0, '升级应收费');
-  const r3 = c.setRoad(x, y, 4); // 降级为小巷
-  assert.equal(r3.ok, true, '可降级为小巷');
-  assert.equal(c.road[I(x, y)], 4);
-  const r4 = c.setRoad(x, y, 4); // 同类型无变化
+  assert.equal(r3.cost, ROAD_DEF[5].cost, '按新建全额计费');
+  const r4 = c.setRoad(x, y, 5); // 同类型无变化
   assert.equal(r4.ok, false, '同类型再修无效');
 });

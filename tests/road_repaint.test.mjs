@@ -70,26 +70,29 @@ test('部分重叠：先铺 10..20，再铺 15..30 → 重叠的 15..20 不重�
   for (let x = 10; x <= 30; x++) assert.equal(c.roadStroke[I(x, 24)], 1, `(${x},24) 应有笔画标记`);
 });
 
-test('覆盖改等级（干道 → 高速）：只把改动的格记到新笔画，旧笔画摘掉这些格（不叠加）', () => {
+test('禁止覆盖：干道上直接铺高速被拒（不扣钱、旧路与旧笔画不变）；先拆再铺只登记新格', () => {
   const c = flat(3);
   dragRoad(c, 10, 20, 24, R_ARTERIAL);
+  const m0 = c.money;
   const r = dragRoad(c, 12, 16, 24, R_HIGHWAY);
-  assert.equal(r.changed, 5, '12..16 共 5 格改型');
-  assert.equal(r.added, 0);
-  assert.equal(r.upgraded, 5);
-  assert.equal(c.roadStrokes.length, 2, '干道段（含 10..11,17..20）+ 高速段（12..16）各一条');
-  assert.equal(overlapCount(c), 0, '改型后不应出现重复登记');
-  assert.deepEqual(c.roadStrokes[1].cells.map(([x]) => x).sort((a, b) => a - b), [12, 13, 14, 15, 16]);
-  // 旧笔画里 12..16 已被摘掉
+  assert.equal(r.changed, 0, '同向重叠的改型被拒绝：不改动任何格');
+  assert.equal(r.failed, 5, '5 格全部失败');
+  assert.equal(r.cost, 0);
+  assert.equal(c.money, m0, '被拒绝时不扣钱');
+  assert.equal(c.road[I(12, 24)], R_ARTERIAL, '旧路等级不变');
+  assert.equal(c.roadStrokes.length, 1, '旧笔画不变');
+  // 先拆再铺：拆 12..16，再铺高速 → 只登记新笔画的 12..16
+  for (let x = 12; x <= 16; x++) c.setRoad(x, 24, 0);
+  const r2 = dragRoad(c, 12, 16, 24, R_HIGHWAY);
+  assert.equal(r2.changed, 5, '拆后重铺 5 格高速');
+  assert.equal(r2.added, 5);
+  assert.equal(r2.upgraded, 0);
+  assert.equal(c.road[I(12, 24)], R_HIGHWAY);
+  assert.equal(overlapCount(c), 0, '新旧笔画不重叠');
+  assert.equal(c.roadStrokes.length, 2, '旧干道段（10..11,17..20）+ 高速段（12..16）各一条');
   const oldCells = c.roadStrokes[0].cells.map(([x]) => x);
   for (let x = 12; x <= 16; x++) assert.ok(!oldCells.includes(x), `旧笔画不应再含 ${x}`);
   assert.equal(oldCells.length, 6, '旧笔画剩 10,11,17,18,19,20 共 6 格');
-  // 改回干道：又是新笔画（只含 12..16），旧的高速笔画被摘空移除 → 仍 2 条、不叠加
-  const r2 = dragRoad(c, 12, 16, 24, R_ARTERIAL);
-  assert.equal(r2.changed, 5);
-  assert.equal(overlapCount(c), 0, '改回后仍不重复登记');
-  assert.equal(c.roadStrokes.length, 2, '高速笔画已被摘空移除，剩干道旧段 + 新段 2 条');
-  assert.deepEqual(c.roadStrokes[1].cells.map(([x]) => x).sort((a, b) => a - b), [12, 13, 14, 15, 16]);
 });
 
 test('轨道也遵守同一规则：重复铺轨道不重复登记、不重复收费', () => {

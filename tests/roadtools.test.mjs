@@ -65,10 +65,21 @@ test('路线评估与施工：费用、新增/升级计数、不可建格', () =
   // 再次评估：已建支路 → 费用 0
   ev = evaluateRoute(c, cells, R_LOCAL);
   assert.equal(ev.cost, 0);
-  // 升级到干道：只算差价
+  // 改类型到干道：同向重叠 → 禁止覆盖（5 格全部 overlap，费用 0）
   ev = evaluateRoute(c, cells, R_ARTERIAL);
-  assert.equal(ev.upgrade, 5);
-  assert.ok(ev.cost > 0 && ev.cost < 5 * 1100);
+  assert.equal(ev.blocked, 5, '已有同向支路：不能覆盖改型');
+  assert.equal(ev.counts.overlap, 5);
+  assert.equal(ev.upgrade, 0);
+  assert.equal(ev.cost, 0);
+  // 拖拽同类型改高度也算覆盖 → 拒绝（改高度请单格点击或先拆除）
+  ev = evaluateRoute(c, cells, R_LOCAL, { elev: 1 });
+  assert.equal(ev.blocked, 5, '拖拽覆盖已有路段改高度被拒绝');
+  assert.equal(ev.cost, 0);
+  // 单格点击（无走向）同类型改高度 → relevel：按差价计入 upgrade
+  ev = evaluateRoute(c, [[13, 14]], R_LOCAL, { elev: 1 });
+  assert.equal(ev.blocked, 0);
+  assert.equal(ev.upgrade, 1, '单格同类型改高度算升级（relevel）');
+  assert.ok(ev.cost > 0);
   // 不可建：设施占用的格
   const parkDef = FAC_DEF.find((f) => f && f.key === 'PARK');
   c.buildFacility(parkDef.id, 14, 15); // 公园 1 格

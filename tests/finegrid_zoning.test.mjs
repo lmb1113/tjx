@@ -5,7 +5,7 @@ import { City, mapToZoneCells, zoneCellToMap, mapQuadToZone, mapQuadOffset } fro
 import { applyPreset } from '../src/sim/preset.js';
 import {
   GRID, N, CELL, ZGRID, ZN, ZCELL, ZSUB, ZONE_DEPTH, ZONE_COST,
-  R_LOCAL, R_ARTERIAL, R_HIGHWAY, ROAD_DEF,
+  R_LOCAL, R_ARTERIAL, R_HIGHWAY, ROAD_DEF, roadElevCost,
   Z_R, Z_C, Z_I, LOT_SHAPES, MAX_LV, PER_LOT, LV_DENSITY, FAC_BY_KEY,
 } from '../src/sim/constants.js';
 
@@ -135,43 +135,49 @@ test('分区规则（细格）：只能贴着支路/干道两侧；纵深最多 
   assert.equal(c.setZoneCell(25, 24, Z_R).ok, true, '贴干道一侧可规划（即使旁边有高速）');
 });
 
-test('高架桥不产生临街面：高架两侧分区格不可规划；降回地面支路后可以', () => {
+test('高架桥不产生临街面：高架两侧分区格不可规划；降回地面后可规划（改等级需先拆再铺）', () => {
   const c = flat();
   c.setRoad(20, 20, R_ARTERIAL, { elev: true });
   assert.equal(c._canZoneFront(I(20, 20)), false);
   assert.equal(c.setZoneCell(40, 42, Z_R).ok, false, '高架旁不能规划');
-  // 改成地面支路 → 可以规划
-  c.setRoad(20, 20, R_LOCAL, { elev: false });
-  assert.equal(c.setZoneCell(40, 42, Z_R).ok, true, '降回地面支路后可规划');
+  // 道路不能覆盖：同格改等级被拒；先拆掉再铺地面支路 → 可以规划
+  assert.equal(c.setRoad(20, 20, R_LOCAL, { elev: false }).ok, false, '不能直接把干道高架覆盖成地面支路');
+  assert.equal(c.setRoad(20, 20, 0).ok, true, '拆掉高架');
+  assert.equal(c.setRoad(20, 20, R_LOCAL, { elev: false }).ok, true, '重新铺地面支路');
+  assert.equal(c.setZoneCell(40, 42, Z_R).ok, true, '地面支路旁可规划');
 });
 
-test('道路类型变更：支路 2 车道 ↔ 干道 4 车道 ↔ 高速 6 车道，按差价结算并同步宽度/容量/限宽', () => {
+test('道路不能覆盖：同格改等级必须先拆再铺（不再按差价覆盖）；同类型原地改高度仍按差价', () => {
   const c = flat();
   c.freeMode = false;
   c.money = 50000;
-  const m0 = c.money;
   const r1 = c.setRoad(20, 20, R_LOCAL);
   assert.equal(r1.ok, true);
   assert.equal(c.road[I(20, 20)], R_LOCAL);
-  assert.equal(c.road[I(20, 20)], ROAD_DEF[R_LOCAL].id);
-  // 支路 → 干道
+  // 旧规则「覆盖改型」被禁止：干道 / 高速不能直接压在支路上
+  const m0 = c.money;
   const r2 = c.setRoad(20, 20, R_ARTERIAL);
-  assert.equal(r2.ok, true, '支路可切换为干道（4 车道）');
+  assert.equal(r2.ok, false, '同格改等级被禁止（不能覆盖已有道路）');
+  assert.match(r2.reason, /不能覆盖|已有/);
+  assert.equal(c.road[I(20, 20)], R_LOCAL, '旧路等级保持不变');
+  assert.equal(c.money, m0, '被拒绝时不扣钱');
+  // 先拆再铺：支路 → 干道（按新建全额结算）
+  assert.equal(c.setRoad(20, 20, 0).ok, true, '拆掉支路');
+  const r3 = c.setRoad(20, 20, R_ARTERIAL);
+  assert.equal(r3.ok, true, '拆后重新铺干道');
   assert.equal(c.road[I(20, 20)], R_ARTERIAL);
-  const oldCost = ROAD_DEF[R_LOCAL].cost, newCost = ROAD_DEF[R_ARTERIAL].cost;
-  assert.equal(r2.cost, Math.round(Math.max(0, newCost - oldCost) * 0.85), '升级按差价 85% 结算');
-  // 干道 → 高速
-  const r3 = c.setRoad(20, 20, R_HIGHWAY);
-  assert.equal(r3.ok, true, '干道可切换为高速（6 车道）');
-  assert.equal(c.road[I(20, 20)], R_HIGHWAY);
-  // 高速 → 支路（降级：按差价 12% 收取拆改费，不退款）
-  const m1 = c.money;
-  const r4 = c.setRoad(20, 20, R_LOCAL);
-  assert.equal(r4.ok, true, '高速可降级回支路');
-  const diff = ROAD_DEF[R_LOCAL].cost - ROAD_DEF[R_HIGHWAY].cost;
-  assert.equal(r4.cost, Math.round(Math.max(0, -diff) * 0.12), '降级按差价 12% 结算拆改费');
-  assert.ok(c.money < m1, '降级需支付拆改费');
-  assert.equal(c.road[I(20, 20)], R_LOCAL);
+  assert.equal(r3.cost, Math.round(ROAD_DEF[R_ARTERIAL].cost), '重新铺按全额计费');
+  // 同类型原地改高度（relevel）：干道地面 ↔ 干道高架，按差价 85% / 12% 结算
+  const oldCost = ROAD_DEF[R_ARTERIAL].cost, elev1 = roadElevCost(R_ARTERIAL, 1);
+  const r4 = c.setRoad(20, 20, R_ARTERIAL, { elev: 1 });
+  assert.equal(r4.ok, true, '同类型可原地抬为高架（不是覆盖）');
+  assert.equal(r4.action, 'relevel');
+  assert.equal(c.roadElev[I(20, 20)], 1);
+  assert.equal(r4.cost, Math.round(Math.max(0, elev1 - oldCost) * 0.85), '抬为高架按差价 85% 结算');
+  const r5 = c.setRoad(20, 20, R_ARTERIAL, { elev: 0 });
+  assert.equal(r5.ok, true, '同类型可降回地面');
+  assert.equal(c.roadElev[I(20, 20)], 0);
+  assert.equal(r5.cost, Math.round(Math.max(0, elev1 - oldCost) * 0.12), '降回地面按差价 12% 结算拆改费');
 });
 
 test('车道/宽度影响交通：4 车道干道容量约为 2 车道支路的 3 倍，同样流量下更不拥堵', () => {
@@ -219,8 +225,8 @@ test('车道/宽度影响交通：4 车道干道容量约为 2 车道支路的 3
   }
   assert.ok(flowLocal > 0, '应有流量');
   assert.ok(jamOnLocal > 0.15, `支路应出现明显拥堵（实际 ${jamOnLocal.toFixed(2)}）`);
-  // 把横向两条支路全部升级为 4 车道干道（容量 70 → 220）
-  for (let x = 10; x <= 30; x++) { c.setRoad(x, 16, R_ARTERIAL); c.setRoad(x, 22, R_ARTERIAL); }
+  // 把横向两条支路全部改成 4 车道干道（容量 70 → 220）：禁止覆盖 → 先拆再铺
+  for (let x = 10; x <= 30; x++) { c.setRoad(x, 16, 0); c.setRoad(x, 22, 0); c.setRoad(x, 16, R_ARTERIAL); c.setRoad(x, 22, R_ARTERIAL); }
   c.dirty.graph = true;
   let jamOnArterial = 0;
   for (let d = 0; d < 12; d++) {

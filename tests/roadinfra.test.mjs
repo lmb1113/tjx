@@ -265,11 +265,16 @@ test('道路高度分级：高架级别影响维护费与评估费用；evaluate
   const { evaluateRoute } = await import('../src/sim/roadtools.js');
   const c = town();
   c.freeMode = true;
+  // 用空地（示例小镇的 (12..16,20) 本来就有支路；禁止覆盖 → 拖拽不能在其上叠高架，改到空地评估）
   const cells = [];
-  for (let x = 12; x <= 16; x++) cells.push([x, 20]);
+  for (let x = 12; x <= 16; x++) {
+    c.setRoad(x, 20, 0); // 拆掉原有支路，保证这 5 格是空地
+    cells.push([x, 20]);
+  }
   const ev0 = evaluateRoute(c, cells, R_LOCAL, { elev: 0 });
   const ev1 = evaluateRoute(c, cells, R_LOCAL, { elev: 1 });
   const ev3 = evaluateRoute(c, cells, R_LOCAL, { elev: 3 });
+  assert.equal(ev1.blocked, 0, '空地上可建高架');
   assert.ok(ev1.cost > ev0.cost, '1 级比地面贵');
   assert.ok(ev3.cost > ev1.cost, '3 级比 1 级贵');
   const { normElev } = await import('../src/sim/roadtools.js');
@@ -283,8 +288,10 @@ test('道路高度分级：高架级别影响维护费与评估费用；evaluate
 test('道路高度分级：存档保存各格高度级别，读档后一致', () => {
   const c = town();
   c.freeMode = true;
-  c.setRoad(16, 20, R_ARTERIAL, { elev: 2 });
-  c.setRoad(17, 20, R_ARTERIAL, { elev: 3 });
+  // 16,20 与 17,20 原本已有地面路（示例小镇）：先拆再铺，保证按指定高度新建
+  c.setRoad(16, 20, 0); c.setRoad(17, 20, 0);
+  assert.equal(c.setRoad(16, 20, R_ARTERIAL, { elev: 2 }).ok, true);
+  assert.equal(c.setRoad(17, 20, R_ARTERIAL, { elev: 3 }).ok, true);
   const s = JSON.parse(JSON.stringify(c.toJSON()));
   const d = new City(1);
   d.loadJSON(s);

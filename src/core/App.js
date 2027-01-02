@@ -510,16 +510,16 @@ export class App {
     const world = (gx, gy) => [(gx - GRID / 2 + 0.5) * CELL, (gy - GRID / 2 + 0.5) * CELL];
     const previewW = pts.map((q) => world(q.x, q.y));
     const arcLen = polylineLength(pts);
-    // 分段是否可建（按段中点的格子 + 原因）
+    // 分段是否可建（按段中点的格子 + 原因）：直接用 evaluateRoute 的逐格判定（含「禁止覆盖」的 overlap）
     const segValid = new Array(GRID * GRID).fill(false);
     const segReason = new Array(GRID * GRID).fill('');
-    for (let k = 0; k < pts.length - 1; k++) {
-      const mx = (pts[k].x + pts[k + 1].x) / 2, my = (pts[k].y + pts[k + 1].y) / 2;
-      const gx = Math.max(0, Math.min(GRID - 1, Math.round(mx)));
-      const gy = Math.max(0, Math.min(GRID - 1, Math.round(my)));
-      const i = gy * GRID + gx;
-      segValid[i] = !(c.terrain[i] === 2 && !this.roadElev) && !(c.facType[i] !== 0 && !c.road[i]) && c._mapOwned(i);
-      segReason[i] = c.terrain[i] === 2 && !this.roadElev ? ROUTE_REASON.WATER : (c.facType[i] !== 0 && !c.road[i]) ? ROUTE_REASON.FACILITY : !c._mapOwned(i) ? ROUTE_REASON.UNOWNED : '';
+    for (let k = 0; k < cells.length; k++) {
+      const [cx1, cy1] = cells[k];
+      if (cx1 < 0 || cy1 < 0 || cx1 >= GRID || cy1 >= GRID) continue;
+      const ci = cy1 * GRID + cx1;
+      const ok = ev.segValid[k] !== false;
+      // 同一格被路线多次覆盖时，只要有一次不合法就标红
+      if (!segValid[ci] || !ok) { segValid[ci] = ok; segReason[ci] = ok ? '' : (ev.reasons[k] || ''); }
     }
     const rawDeg = Math.atan2(w.fy - sy, w.fx - sx) * 180 / Math.PI;
     const snapDeg = (usedAlign || d.snapStep > 0) ? Math.round(rawDeg / (usedAlign ? 45 : d.snapStep)) * (usedAlign ? 45 : d.snapStep) : rawDeg;
@@ -1309,6 +1309,7 @@ export class App {
     if (this.tool === 'road') {
       const r = this.city.setRoad(cx, cy, this.roadType, { elev: this.roadElev });
       if (r.ok) this._changed = true;
+      else if (r.reason && this._lastPaintCell !== cell) { this._lastPaintCell = cell; this.ui.toast('无法施工', `${r.reason}（${cx}, ${cy}）`, 'warn', 1600); }
       return;
     }
     if (this.tool === 'oneway') {

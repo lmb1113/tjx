@@ -54,15 +54,27 @@ test('建造规则：道路、分区、设施的资金与占位约束', () => {
   assert.equal(c.setRoad(25, 25, R_HIGHWAY).ok, true);
 });
 
-test('升级道路：费用按差价计算，容量随等级提升', () => {
+test('禁止覆盖：同格改类型要先拆再铺（按新建全额）；原地改高度按差价；容量随等级提升', () => {
   const c = new City(2);
   c.generateTerrain(2);
   c.setRoad(10, 10, R_LOCAL);
   const m = c.money;
+  // 不能直接覆盖成高速
+  assert.equal(c.setRoad(10, 10, R_HIGHWAY).ok, false, '已有支路不能被高速覆盖');
+  assert.equal(c.road[10 + 10 * GRID], R_LOCAL);
+  // 拆掉再铺：按新建全额收费
+  c.setRoad(10, 10, 0);
   const r = c.setRoad(10, 10, R_HIGHWAY);
   assert.equal(r.ok, true);
-  assert.ok(r.cost > 0 && r.cost < ROAD_DEF[R_HIGHWAY].cost);
-  assert.equal(c.money, m - r.cost);
+  assert.equal(r.cost, Math.round(ROAD_DEF[R_HIGHWAY].cost));
+  assert.ok(r.cost <= ROAD_DEF[R_HIGHWAY].cost + 2);
+  // 同类型原地改高度（relevel）：按差价 85%
+  const m2 = c.money;
+  const r2 = c.setRoad(10, 10, R_HIGHWAY, { elev: 1 });
+  assert.equal(r2.ok, true);
+  assert.equal(r2.action, 'relevel');
+  assert.ok(r2.cost > 0 && r2.cost < ROAD_DEF[R_HIGHWAY].cost, '高架按差价结算');
+  assert.equal(c.money, m2 - r2.cost);
   assert.ok(ROAD_DEF[R_HIGHWAY].cap > ROAD_DEF[R_ARTERIAL].cap && ROAD_DEF[R_ARTERIAL].cap > ROAD_DEF[R_LOCAL].cap);
 });
 
@@ -141,6 +153,8 @@ test('交通分配：高峰拥堵随流量上升，货运/通勤产生流量记�
   const hot = [];
   for (let i = 0; i < N; i++) if (c.road[i] === R_LOCAL && c.congestion[i] > 0.6) hot.push(i);
   if (hot.length > 0) {
+    // 禁止覆盖 → 先拆再铺干道（同一批道路网，只是升级等级）
+    for (const i of hot) c.setRoad(i % GRID, (i / GRID) | 0, 0);
     for (const i of hot) c.setRoad(i % GRID, (i / GRID) | 0, R_ARTERIAL);
     c.dirty.graph = true;
     c.tickDay(1);

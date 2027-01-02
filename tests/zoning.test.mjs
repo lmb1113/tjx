@@ -65,8 +65,10 @@ test('高架桥（roadElev）不产生临街面，桥下格不能规划', () => 
   assert.equal(c._zoneDepth((20 * 2) * ZGRID + 21 * 2), 255, '高架桥旁的分区格不在可建带内');
   const r = c.setZone(21, 20, Z_R);
   assert.equal(r.ok, false, '高架桥旁不能规划（桥下不是地面街道）');
-  // 同一格补一条地面支路（把桥降回地面）→ 可以规划
-  c.setRoad(20, 20, R_LOCAL, { elev: false });
+  // 禁止覆盖：高架干道不能直接改成地面支路 → 先拆掉高架，再铺地面支路 → 可以规划
+  assert.equal(c.setRoad(20, 20, R_LOCAL, { elev: false }).ok, false, '不能覆盖高架');
+  assert.equal(c.setRoad(20, 20, 0).ok, true, '拆掉高架');
+  assert.equal(c.setRoad(20, 20, R_LOCAL, { elev: false }).ok, true, '铺地面支路');
   assert.equal(c.setZone(21, 20, Z_R).ok, true);
 });
 
@@ -145,21 +147,53 @@ test('两条平行可建道路之间：拆掉一条，靠近另一条（仍在 Z
   assert.equal(zoneCount(c), 0, '两条可建道路都拆掉后不留分区');
 });
 
-test('道路改型：改成高速 / 快速路 / 高架 / 轨道 → 贴路分区被清；改成干道（仍可临街）→ 分区保留', () => {
-  for (const [type, elev, keep] of [[R_HIGHWAY, 0, false], [8, 0, false], [R_LOCAL, true, false], [R_ARTERIAL, 0, true]]) {
+test('道路改型（先拆再铺）：改成高速 / 快速路 / 高架 → 分区被清、不可再规划；改成干道 → 仍可临街可规划；同类型原地改高度 → 高架后清分区', () => {
+  // 1) 不临街类型：改后分区被清、且旁边不能再规划
+  for (const [type, elev] of [[R_HIGHWAY, 0], [8, 0], [R_ARTERIAL, 1]]) {
     const c = flat(23);
     for (let y = 10; y <= 30; y++) c.setRoad(20, y, R_LOCAL);
     c.dirty.graph = true; c._rebuildGraph();
     for (let y = 12; y <= 28; y++) { c.setZoneCell(39, y * 2, Z_R); c.setZoneCell(42, y * 2, Z_R); }
+    assert.ok(zoneCount(c) > 0);
+    // 禁止覆盖：同向不同类型 → 拒绝，旧路/分区不变
+    for (let y = 10; y <= 30; y++) {
+      assert.equal(c.setRoad(20, y, type, { elev }).ok, false, `同向改型应被拒绝（type=${type}, elev=${elev}）`);
+    }
+    assert.ok(zoneCount(c) > 0, '被拒绝时分区不受影响');
+    // 先拆再铺
+    for (let y = 10; y <= 30; y++) assert.equal(c.setRoad(20, y, 0).ok, true, '拆掉旧支路');
+    assert.equal(zoneCount(c), 0, '拆掉旧路后贴路分区被清空');
+    for (let y = 10; y <= 30; y++) assert.equal(c.setRoad(20, y, type, { elev }).ok, true, `拆后可重新铺（type=${type}, elev=${elev}）`);
+    for (let y = 12; y <= 28; y++) { c.setZoneCell(39, y * 2, Z_R); c.setZoneCell(42, y * 2, Z_R); }
+    assert.equal(zoneCount(c), 0, `不再临街的道路旁不能规划（type=${type}, elev=${elev}）`);
+  }
+  // 2) 仍可临街的干道：拆后重铺可重新规划
+  {
+    const c = flat(23);
+    for (let y = 10; y <= 30; y++) c.setRoad(20, y, R_ARTERIAL);
+    c.dirty.graph = true; c._rebuildGraph();
+    for (let y = 12; y <= 28; y++) { c.setZoneCell(39, y * 2, Z_R); c.setZoneCell(42, y * 2, Z_R); }
     const before = zoneCount(c);
     assert.ok(before > 0);
+    for (let y = 10; y <= 30; y++) assert.equal(c.setRoad(20, y, 0).ok, true);
+    assert.equal(zoneCount(c), 0, '拆掉干道后贴路分区清空');
+    for (let y = 10; y <= 30; y++) assert.equal(c.setRoad(20, y, R_ARTERIAL).ok, true, '重铺干道');
+    for (let y = 12; y <= 28; y++) { c.setZoneCell(39, y * 2, Z_R); c.setZoneCell(42, y * 2, Z_R); }
+    assert.equal(zoneCount(c), before, '干道仍可临街 → 重新规划后分区数一致');
+  }
+  // 3) 同类型原地改高度（relevel，不是覆盖）：支路 → 支路高架 → 贴路分区被清
+  {
+    const c = flat(23);
+    for (let y = 10; y <= 30; y++) c.setRoad(20, y, R_LOCAL);
+    c.dirty.graph = true; c._rebuildGraph();
+    for (let y = 12; y <= 28; y++) { c.setZoneCell(39, y * 2, Z_R); c.setZoneCell(42, y * 2, Z_R); }
+    assert.ok(zoneCount(c) > 0);
     for (let y = 10; y <= 30; y++) {
-      const r = c.setRoad(20, y, type, { elev: elev === true ? 1 : 0 });
-      assert.equal(r.ok, true, `改型应成功（type=${type}, elev=${elev}）`);
+      const r = c.setRoad(20, y, R_LOCAL, { elev: 1 });
+      assert.equal(r.ok, true, '同类型可原地抬为高架（relevel）');
+      assert.equal(r.action, 'relevel');
     }
-    const after = zoneCount(c);
-    if (keep) assert.equal(after, before, '改成仍可临街的干道 → 分区保留');
-    else assert.equal(after, 0, `改成不再临街的道路（type=${type}）→ 贴路分区清空`);
+    assert.equal(zoneCount(c), 0, '抬为高架后不再临街 → 贴路分区清空');
   }
 });
 

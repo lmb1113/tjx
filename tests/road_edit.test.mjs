@@ -101,7 +101,7 @@ test('路线评估原因码：水域/设施/未购买/资金不足 分类计数�
   const cells = rasterizeLine(10, 14, 16, 14); // 7 格
   let ev = evaluateRoute(c, cells, R_LOCAL);
   assert.equal(ev.blocked, 0);
-  assert.deepEqual(ev.counts, { water: 0, facility: 0, unowned: 0, money: 0, track: 0, road: 0 });
+  assert.deepEqual(ev.counts, { water: 0, facility: 0, unowned: 0, money: 0, track: 0, road: 0, overlap: 0 });
   // 中间一格改成水域（地面修路 → 不可建，原因是 water）
   c.terrain[I(13, 14)] = 2;
   ev = evaluateRoute(c, cells, R_LOCAL);
@@ -182,12 +182,14 @@ test('车道覆盖：手动车道数影响有效车道与容量折算；范围�
   assert.ok(Math.abs(f - 2) < 1e-6, '4 车道/默认 2 车道 → 容量 ×2，实际 ' + f);
   // 超上限（支路最多 4）
   assert.equal(c.setRoadLanes(15, 12, 6).ok, false, '超过类型 +2 车道应拒绝');
-  // 改型到小巷（1 车道）：覆盖超出上限 → 回落 0（默认）
-  c.setRoad(15, 12, R_ALLEY);
+  // 道路不能覆盖：同格不能直接改型成小巷 → 先拆再铺小巷
+  assert.equal(c.setRoad(15, 12, R_ALLEY).ok, false, '不能直接覆盖成小巷');
+  assert.equal(c.setRoad(15, 12, 0).ok, true, '拆掉支路');
+  assert.equal(c.setRoad(15, 12, R_ALLEY).ok, true, '重新铺小巷');
   c.dirty.graph = true; c._rebuildGraph();
-  assert.equal(c.roadLanes[I(15, 12)], 0, '改型后超上限的车道覆盖应清 0');
+  assert.equal(c.roadLanes[I(15, 12)], 0, '拆掉重铺后车道覆盖应清 0');
   // 存档往返
-  c.setRoad(15, 12, R_LOCAL); c.dirty.graph = true; c._rebuildGraph();
+  c.setRoad(15, 12, 0); c.setRoad(15, 12, R_LOCAL); c.dirty.graph = true; c._rebuildGraph();
   c.setRoadLanes(15, 12, 4);
   const s = JSON.parse(JSON.stringify(c.toJSON()));
   const c2 = new City(1); c2.loadJSON(s);

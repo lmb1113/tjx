@@ -118,7 +118,7 @@ export function roadSubHtml(app, tab = 'road') {
         <span class="sub-label">道路高度</span>
         <span class="sub-elev-tip">PageUp 升高 / PageDown 降低</span>
         <button class="sub-btn${(app.roadElev | 0) === 0 ? ' on' : ''}" data-elev="0" title="地面道路（高度 0）">地面</button>
-        <button class="sub-btn${(app.roadElev | 0) === 1 ? ' on' : ''}" data-elev="1" title="高架 1 级（+3 单位）：可跨水；造价 ×1.7 + 700/格">+3</button>
+        <button class="sub-btn${(app.roadElev | 0) === 1 ? ' on' : ''}" data-elev="1" title="高架 1 级（+3 单位）：可跨水、可垂直跨过地面道路成双层立交；造价 ×1.7 + 700/格">+3</button>
         <button class="sub-btn${(app.roadElev | 0) === 2 ? ' on' : ''}" data-elev="2" title="高架 2 级（+6 单位）">+6</button>
         <button class="sub-btn${(app.roadElev | 0) === 3 ? ' on' : ''}" data-elev="3" title="高架 3 级（+9 单位，最高）">+9</button>
         <span class="sub-sep"></span>
@@ -170,13 +170,13 @@ export function roadSubHtml(app, tab = 'road') {
         ${btn('data-lanesel', 6, '6 车道', '覆盖为 6 车道', (app.laneSel | 0) === 6)}
         <span class="sub-tip">在道路上点击或拖拽设置（不能超过该类型 +2 车道）</span>
       </div>` : ''}
-      <div class="sub-row sub-note"><span class="sub-tip">道路类型可随时切换（新工具覆盖旧路）：支路 2 车道 ↔ 干道 4 车道 ↔ 高速 6 车道，费用按差价结算</span></div>`;
+      <div class="sub-row sub-note"><span class="sub-tip">道路不能直接覆盖：改类型需先拆除再铺（按新建全额计费）；同一类型可单格点击原地升降高度（按差价结算）；高架可垂直跨过地面道路自动形成双层立交（地面保留、桥面层互不连通）</span></div>`;
   } else {
     pane = `
       ${row('街巷', [4, 1, 7])}
       ${row('集散 / 主干', [6, 2, 5])}
       ${row('快速 / 过境', [8, 3])}
-      <div class="sub-row sub-note"><span class="sub-tip">道路类型可在同一路段互相覆盖切换（按差价结算）；小巷最便宜、步行街最慢但商业氛围好、林荫大道沿线地价高、快速路/高速不临街；地块沿街宽受道路限宽约束（支路 ≤ 4、干道 ≤ 8 分区格）</span></div>`;
+      <div class="sub-row sub-note"><span class="sub-tip">道路不能覆盖已有道路（像天际线）：同格改等级请先用拆除推土机拆掉再铺；新路垂直穿过已有地面路会自然成为路口（保留旧路等级）；想从上方跨过就把高度调到高架，跨过处会自动变成「地面 + 桥面」双层交叉格（互不连通、不设信号灯）；小巷最便宜、步行街最慢但商业氛围好、林荫大道沿线地价高、快速路/高速不临街</span></div>`;
   }
 
   return `<div class="sub-tabs">${tabs}${curTip}</div>${pane}`;

@@ -10,7 +10,7 @@
 //
 // 纯逻辑（不依赖 THREE / DOM），可单测。
 import { GRID, ELEV, ROAD_DEF, roadElevCost, isTrackRoad } from './constants.js';
-import { setOverpass } from './overpass.js';
+import { setOverpass, planRoadCell, routeAxes } from './overpass.js';
 
 const ROUNDABOUT_RING = 3;
 const ARM_LEN = 3;
@@ -140,6 +140,17 @@ export function planInterchange(city, key, cx, cy, rot = 0) {
   let cost = 0, blocked = 0;
   const reasons = [];
   const reasonCount = {};
+  // 模板内部的走向：同一格可能既出现在东西向干道也出现在其他路里 → 先按模板自己的道路算走向表
+  const roadOps = ops.filter((o) => o.kind === 'road');
+  const axisOf = new Map();
+  for (const o of roadOps) {
+    const xs = roadOps.filter((q) => q.y === o.y && Math.abs(q.x - o.x) === 1);
+    const ys = roadOps.filter((q) => q.x === o.x && Math.abs(q.y - o.y) === 1);
+    // 走向：左右有邻居为 x 向；否则上下有邻居为 z 向；都有（交叉）→ undefined（保持 -1）
+    const hasX = xs.length > 0, hasY = ys.length > 0;
+    if (hasX && !hasY) axisOf.set(o.x + ',' + o.y, 0);
+    else if (hasY && !hasX) axisOf.set(o.x + ',' + o.y, 1);
+  }
   for (const op of ops) {
     const i = op.y * GRID + op.x;
     if (op.x < 0 || op.y < 0 || op.x >= GRID || op.y >= GRID) { blocked++; reasonCount['超出地图'] = (reasonCount['超出地图'] || 0) + 1; op.blocked = true; continue; }
@@ -156,15 +167,23 @@ export function planInterchange(city, key, cx, cy, rot = 0) {
       const hasGround = planRoad.has(i) || (curT !== 0 && !isTrackRoad(curT) && curE === 0) || (curT !== 0 && !isTrackRoad(curT));
       if (!hasGround) { blocked++; reasonCount['缺少地面层'] = (reasonCount['缺少地面层'] || 0) + 1; op.blocked = true; continue; }
       const oe = op.elev | 0, ot = op.type | 0;
-      if (!(city.over && city.over[i] === ot && city.overElev[i] === oe && city.overAxis[i] === op.axis)) cost += roadElevCost(ot, oe) * 0.85;
+      const same = city.over && city.over[i] === ot && city.overElev[i] === oe && city.overAxis[i] === op.axis;
+      if (!same) cost += roadElevCost(ot, oe); // 新铺桥面按新修计费（不能再按旧覆盖差价）
       continue;
     }
     planRoad.set(i, op);
-    if (!curT) { cost += roadElevCost(op.type, op.elev | 0); continue; }
-    if (curT !== op.type || curE !== (op.elev | 0)) {
-      const diff = roadElevCost(op.type, op.elev | 0) - roadElevCost(curT, curE);
-      cost += Math.round(Math.max(0, diff) * 0.85 + Math.max(0, -diff) * 0.12);
+    const ax = axisOf.has(op.x + ',' + op.y) ? axisOf.get(op.x + ',' + op.y) : -1;
+    op.axis = ax;
+    const plan = planRoadCell(city, i, op.type, op.elev | 0, ax);
+    if (plan.action === 'none') continue;
+    if (plan.action === 'blocked') {
+      blocked++; op.blocked = true;
+      const why = /同向/.test(plan.reason) ? '同向道路重叠' : (/高架/.test(plan.reason) ? '高架重叠' : '道路重叠');
+      reasonCount[why] = (reasonCount[why] || 0) + 1;
+      continue;
     }
+    if (plan.action === 'over' || plan.action === 'under') { cost += plan.cost; continue; }
+    cost += plan.cost || 0;
   }
   cost = Math.round(cost);
   for (const k in reasonCount) reasons.push(`${reasonCount[k]} 格${k}`);
@@ -183,8 +202,11 @@ export function applyInterchange(city, key, cx, cy, rot = 0) {
   // 先道路（含高架引道），再跨线桥面
   for (const op of plan.ops) {
     if (op.kind !== 'road') continue;
-    const r = city.setRoad(op.x, op.y, op.type, { elev: op.elev | 0 });
+    const opts = { elev: op.elev | 0 };
+    if (op.axis === 0 || op.axis === 1) opts.axis = op.axis;
+    const r = city.setRoad(op.x, op.y, op.type, opts);
     if (r.ok) { changed++; cost += r.cost || 0; }
+    else if (r.reason) { plan.blocked++; plan.reasons = [...new Set([...(plan.reasons || []), r.reason])]; }
   }
   for (const op of plan.ops) {
     if (op.kind !== 'over') continue;

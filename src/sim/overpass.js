@@ -110,6 +110,193 @@ export function overWidthOf(city, i) {
   return d ? d.width : 0;
 }
 
+/**
+ * 已有道路格在「该层」上的走向（用于新路跨过时判定是平面交叉还是同向重叠）：
+ *   只看与本格同类（同 type、同高架层 elev）的邻格，避免被刚接上的其他道路影响。
+ *   返回 0 = 沿 x（东西）/ 1 = 沿 z（南北）/ -1 = 无法判定（孤立单格 / 路口 / 斜向阶梯）。
+ *   elev = 0：地面层（邻格须 roadElev=0 且非轨道）；elev > 0：高架层（邻格 roadElev 同 elev 且非轨道）。
+ */
+export function existingRoadAxis(city, i, type, elev = 0) {
+  const road = city.road, re = city.roadElev;
+  const oldT = type !== undefined ? type : road[i];
+  if (!oldT || isTrackRoad(oldT)) return -1;
+  const x = i % GRID, y = (i / GRID) | 0;
+  const same = (j) => {
+    if (j < 0 || j >= GRID * GRID) return false;
+    if (road[j] !== oldT || isTrackRoad(road[j])) return false;
+    const e = re ? (re[j] | 0) : 0;
+    return e === (elev | 0);
+  };
+  const ew = (x > 0 && same(i - 1)) || (x < GRID - 1 && same(i + 1));
+  const ns = (y > 0 && same(i - GRID)) || (y < GRID - 1 && same(i + GRID));
+  if (ew && !ns) return 0;
+  if (ns && !ew) return 1;
+  return -1;
+}
+
+/**
+ * 路线逐格的走向（0 = 沿 x，1 = 沿 z，-1 = 转弯 / 单格无法判定）。
+ *   用相邻两格（前驱、后继）的坐标差判断：x 方向差为主 → 0；y 为主 → 1；
+ *   前后驱分别在 x 与 y 方向（拐角）或首尾缺失 → -1。
+ */
+export function routeAxes(cells) {
+  const n = cells ? cells.length : 0;
+  const out = new Int8Array(n).fill(-1);
+  if (n < 2) return out;
+  for (let k = 0; k < n; k++) {
+    const cur = cells[k];
+    let px = -1, py = -1;
+    // 找前后各一个不同的邻格（跳过与当前同格的重复）
+    for (let j = k - 1; j >= 0; j--) { if (cells[j][0] !== cur[0] || cells[j][1] !== cur[1]) { px = cells[j][0]; py = cells[j][1]; break; } }
+    let nx = -1, ny = -1;
+    for (let j = k + 1; j < n; j++) { if (cells[j][0] !== cur[0] || cells[j][1] !== cur[1]) { nx = cells[j][0]; ny = cells[j][1]; break; } }
+    const dx = (px >= 0 ? cur[0] - px : 0) + (nx >= 0 ? nx - cur[0] : 0);
+    const dy = (py >= 0 ? cur[1] - py : 0) + (ny >= 0 ? ny - cur[1] : 0);
+    if (dx !== 0 && dy !== 0) { out[k] = -1; continue; }
+    if (dx !== 0) out[k] = 0;
+    else if (dy !== 0) out[k] = 1;
+    else out[k] = -1;
+  }
+  return out;
+}
+
+/** 同类型道路原地调整高度级别的差价（升 85% / 降 12%，与旧规则一致） */
+export function relevelCost(oldType, oldElev, newType, newElev) {
+  const oldC = roadElevCost(oldType, oldElev | 0);
+  const newC = roadElevCost(newType, newElev | 0);
+  const diff = newC - oldC;
+  return Math.round(Math.max(0, diff) * 0.85 + Math.max(0, -diff) * 0.12);
+}
+
+/**
+ * 单格道路施工规划（纯函数，不改城市）：统一「禁止覆盖 + 立交跨过」规则，供 setRoad / evaluateRoute /
+ * commitRoute / 立交模板共用，保证预览、计价与实际落地完全一致。
+ *
+ * 规则（参考《城市：天际线》：道路不能直接覆盖已有道路）：
+ *   · old 为空                          → action 'add'：新建（造价 roadElevCost(type, elev)）
+ *   · old 同类同高度                    → action 'none'：已存在（无改动、不收费）
+ *   · 轨道 ↔ 普通道路 互斥              → blocked
+ *   · 已有跨线桥面（双层交叉格）         → blocked（不能再叠加；同型同高视为 none）
+ *   · 地面 ↔ 地面：
+ *       - 新路走向与旧路垂直（或旧路本身是路口 / 斜向）→ action 'junction'：只接通成路口，
+ *         保留旧路等级、不收费（十字 / 丁字路口由两侧各修一段路自然形成）
+ *       - 同向重叠（或单格点击无法判定走向）→ blocked（不能覆盖）
+ *   · 新高架 ↔ 旧地面：
+ *       - 垂直跨过 → action 'over'：自动成「双层交叉格」，地面保留 + 新路写入桥面层 over（互不连通）
+ *       - 同向且同类型 → action 'relevel'：原地抬高（按差价，改高度不是覆盖）
+ *       - 同向不同类型 / 单格点击不同类型 → blocked
+ *   · 新地面 ↔ 旧高架：
+ *       - 垂直穿过 → action 'under'：旧高架转入桥面层 over，新地面路铺在下面（互不连通）
+ *       - 同向且同类型 → action 'relevel'：原地降为地面（按差价）
+ *       - 同向不同类型 / 单格点击不同类型 → blocked
+ *   · 高架 ↔ 高架：同类型同走向 → relevel（升/降级）；其他 → blocked（两条高架不能重叠）
+ *
+ * axis：新路在该格的走向（0 = 沿 x，1 = 沿 z，-1 = 单格 / 转弯，无法判定）。
+ * 返回 { ok, action: 'add'|'none'|'junction'|'over'|'under'|'relevel'|'blocked', cost, reason, over?, old? }
+ *   over = { type, elev, axis }：需要写入 over[] 的桥面层（action 'over' / 'under' 时）
+ */
+export function planRoadCell(city, i, type, elev, axis = -1) {
+  const e = elev | 0;
+  const old = (city.road ? city.road[i] : 0) | 0;
+  const oldElev = city.roadElev ? (city.roadElev[i] | 0) : 0;
+  const oldOver = city.over ? (city.over[i] | 0) : 0;
+  const trackNew = isTrackRoad(type);
+  const a = (axis === 0 || axis === 1) ? (axis | 0) : -1;
+  const nm = (t) => (ROAD_DEF[t] && ROAD_DEF[t].name) || '道路';
+  if (!city.road || old === 0) return { ok: true, action: 'add', cost: roadElevCost(type, e), reason: '' };
+  if (isTrackRoad(old) !== trackNew) {
+    return { ok: false, action: 'blocked', cost: 0, reason: trackNew ? '轨道不能与道路重叠（请拆掉道路后再铺轨，或用高架从上方跨过）' : '请先拆掉轨道再修路' };
+  }
+  if (old === type && oldElev === e) return { ok: false, action: 'none', cost: 0, reason: '' };
+  if (trackNew) {
+    if (old !== type) return { ok: false, action: 'blocked', cost: 0, reason: '该格已有另一种轨道（请先拆除再铺）' };
+    return { ok: true, action: 'relevel', cost: relevelCost(old, oldElev, type, e), reason: '' };
+  }
+  if (oldOver) {
+    return { ok: false, action: 'blocked', cost: 0, reason: '该格是立交交叉格（已有跨线桥面），不能再叠加道路' };
+  }
+  // 地面 ↔ 地面
+  if (oldElev === 0 && e === 0) {
+    if (a < 0) {
+      return { ok: false, action: 'blocked', cost: 0, reason: `该格已有${nm(old)}道路（道路不能覆盖；改等级请先拆除，或从上方修高架跨过）` };
+    }
+    const gAx = existingRoadAxis(city, i, old, 0);
+    if (gAx >= 0 && gAx === a) {
+      return { ok: false, action: 'blocked', cost: 0, reason: `该格已有同向的${nm(old)}道路（道路不能覆盖；改等级请先拆除，或改用高架从上方跨过）` };
+    }
+    return { ok: true, action: 'junction', cost: 0, reason: '' };
+  }
+  // 新高架 ↔ 旧地面
+  if (oldElev === 0 && e > 0) {
+    const gAx = existingRoadAxis(city, i, old, 0);
+    if (a >= 0 && gAx >= 0 && a === gAx) {
+      // 拖拽同向重叠：即使是同类型也只允许「同一高度」的无变化（上面已返回 none），不同高度视为覆盖 → 拒绝
+      // 改高度请用单格点击（原地抬高/降级）或先拆除
+      return { ok: false, action: 'blocked', cost: 0, reason: old === type ? `该格已有同向的${nm(old)}道路（改高度请点单格或先拆除，拖拽不能覆盖已有路段）` : `该格已有同向的${nm(old)}道路（高架只能从上方垂直跨过，不能与旧路同向叠放；并行高架请建在相邻格）` };
+    }
+    if (a >= 0) {
+      if (groundWouldBreak(city, i, old, 0, a)) {
+        return { ok: false, action: 'blocked', cost: 0, reason: '该格是路口 / 斜向 / 转弯的地面道路，从这里叠高架会把地面连通切断（请换一格或先把地面路拉直）' };
+      }
+      return { ok: true, action: 'over', cost: roadElevCost(type, e), reason: '', over: { type, elev: e, axis: a } };
+    }
+    if (old === type) return { ok: true, action: 'relevel', cost: relevelCost(old, oldElev, type, e), reason: '' };
+    return { ok: false, action: 'blocked', cost: 0, reason: `该格已有${nm(old)}道路（高架要跨过请拖出一条穿过它的路线；改等级请先拆除）` };
+  }
+  // 新地面 ↔ 旧高架
+  if (oldElev > 0 && e === 0) {
+    const eAx = existingRoadAxis(city, i, old, oldElev);
+    if (a >= 0 && eAx >= 0 && a === eAx) {
+      return { ok: false, action: 'blocked', cost: 0, reason: old === type ? `该格已有同向的高架${nm(old)}道路（降回地面请点单格或先拆除，拖拽不能覆盖已有路段）` : `该格已有同向的高架${nm(old)}道路（地面路不能与它重叠；改线请先拆除）` };
+    }
+    if (a >= 0) {
+      const bAx = eAx >= 0 ? eAx : (1 - a);
+      return { ok: true, action: 'under', cost: roadElevCost(type, 0), reason: '', over: { type: old, elev: oldElev, axis: bAx } };
+    }
+    if (old === type) return { ok: true, action: 'relevel', cost: relevelCost(old, oldElev, type, e), reason: '' };
+    return { ok: false, action: 'blocked', cost: 0, reason: `该格已有高架${nm(old)}道路（地面道路从下方穿过请拖出一条穿过它的路线；或先拆除再修）` };
+  }
+  // 高架 ↔ 高架
+  if (old === type) {
+    const eAx = existingRoadAxis(city, i, old, oldElev);
+    if (a >= 0) {
+      // 拖拽遇到已有高架（无论同向还是交叉）→ 不能重叠，直接拒绝
+      return { ok: false, action: 'blocked', cost: 0, reason: eAx >= 0 && a !== eAx ? '该格已有不同走向的高架道路（两条高架不能重叠；改线请先拆除）' : `该格已有同向的高架${nm(old)}道路（改高度请点单格或先拆除，拖拽不能覆盖已有路段）` };
+    }
+    if (a >= 0 && eAx >= 0 && a !== eAx) {
+      return { ok: false, action: 'blocked', cost: 0, reason: '该格已有不同走向的高架道路（两条高架不能重叠；改线请先拆除）' };
+    }
+    return { ok: true, action: 'relevel', cost: relevelCost(old, oldElev, type, e), reason: '' };
+  }
+  return { ok: false, action: 'blocked', cost: 0, reason: `该格已有高架${nm(old)}道路（不能重叠；改线请先拆除）` };
+}
+
+/**
+ * 若把该格叠成双层交叉格（桥面沿 overAxis），地面层的连通会不会被切断：
+ *   双层格里地面层只沿「垂直于桥面轴」的那一轴连通（layerLinkOk 对地面层不看类型，
+ *   只看邻格是不是地面道路）→ 若桥面轴方向的邻格有「任何地面道路」（非轨道、非高架、非双层格），
+ *   叠桥就会把这条地面连接切断。
+ *   返回 true = 会切断（不允许叠桥）。用于斜向 / 路口 / 转弯 / 不同类型相接处的保护。
+ */
+export function groundWouldBreak(city, i, oldType, oldElev, overAxis) {
+  const road = city.road, re = city.roadElev, over = city.over;
+  const x = i % GRID, y = (i / GRID) | 0;
+  const isGroundRoad = (j) => {
+    if (j < 0 || j >= GRID * GRID) return false;
+    const t = road[j];
+    if (!t || isTrackRoad(t)) return false;
+    if (re && re[j]) return false;            // 高架不算地面层
+    if (over && over[j] > 0) return false;    // 邻格已是双层格
+    return true;
+  };
+  if (overAxis === 1) {
+    // 桥面沿 z（南北）：地面层只保留东西向 → 南北轴有地面邻格就会被切断
+    return (y > 0 && isGroundRoad(i - GRID)) || (y < GRID - 1 && isGroundRoad(i + GRID));
+  }
+  // 桥面沿 x（东西）：地面层只保留南北向 → 东西轴有地面邻格就会被切断
+  return (x > 0 && isGroundRoad(i - 1)) || (x < GRID - 1 && isGroundRoad(i + 1));
+}
+
 /** 某格是否可作为「地面道路」（非轨道非高架；双层格的地面层算） */
 export function hasGroundRoad(city, i) {
   const t = city.road ? city.road[i] : 0;

@@ -1,6 +1,7 @@
 // 路网绘制工具：角度吸附、线段栅格化（4 连通阶梯）、费用预估、批量施工
 // 纯函数，不依赖 DOM / 渲染，便于单测。
 import { GRID, ROAD_DEF, ELEV, roadElevCost, isTrackRoad, GRADE } from './constants.js';
+import { planRoadCell, routeAxes } from './overpass.js';
 
 /** 角度吸附：把 (dx,dy) 吸附到 stepDeg 的整数倍方向，返回吸附后的单位向量与实际角度（度） */
 export function snapDirection(dx, dy, stepDeg) {
@@ -84,6 +85,7 @@ export const ROUTE_REASON = {
   SHORT: 'short',       // 路线过短
   TRACK: 'track',       // 该格已有轨道（轨道与道路不重叠）
   ROAD: 'road',         // 该格已有道路（轨道不能压道路）
+  OVERLAP: 'overlap',   // 该格已有同向道路 / 高架（道路不能覆盖，只能垂直交叉或高架跨过）
 };
 
 /** 原因码 → 中文提示 */
@@ -96,6 +98,7 @@ export function reasonText(reason) {
     short: '路线过短',
     track: '已有轨道（轨道与道路不重叠）',
     road: '已有道路（轨道不能压道路）',
+    overlap: '已有道路（不能覆盖；可垂直交叉或高架跨过）',
   }[reason] || '';
 }
 
@@ -108,6 +111,7 @@ export function routeErrorSummary(ev) {
   if (c.facility) parts.push(`${c.facility} 格设施占用`);
   if (c.track) parts.push(`${c.track} 格已有轨道`);
   if (c.road) parts.push(`${c.road} 格已有道路`);
+  if (c.overlap) parts.push(`${c.overlap} 格已有同向道路（不能覆盖）`);
   if (c.unowned) parts.push(`${c.unowned} 格未购买地块`);
   if (ev.blocked && !parts.length) parts.push(`${ev.blocked} 格不可建`);
   if (c.money) parts.push('资金不足');
@@ -123,7 +127,7 @@ export function evaluateRoute(city, cells, type, opts = {}) {
   const elev = normElev(opts.elev);
   const segValid = [];
   const reasons = [];
-  const counts = { water: 0, facility: 0, unowned: 0, money: 0, track: 0, road: 0 };
+  const counts = { water: 0, facility: 0, unowned: 0, money: 0, track: 0, road: 0, overlap: 0 };
   let cost = 0, add = 0, upgrade = 0, blocked = 0;
   // 纵坡预估（不改城市）：按路线自然地形跑一遍与正式求解同规则的简化纵剖面
   //   （平滑 + 向地形松弛 + 相邻纵坡 ≤ maxGrade），再判削填与隧道：
@@ -200,7 +204,10 @@ export function evaluateRoute(city, cells, type, opts = {}) {
       else if (cut < -0.05) fillN++;
     }
   }
-  for (const [x, y] of cells) {
+  // 路线逐格走向（0 沿 x / 1 沿 z / -1 转弯或单格）
+  const axes = routeAxes(cells);
+  for (let ci = 0; ci < cells.length; ci++) {
+    const [x, y] = cells[ci];
     const i = y * GRID + x;
     let ok = true, c = 0, why = '';
     const owned = city._mapOwned ? city._mapOwned(i) : true;
@@ -211,18 +218,16 @@ export function evaluateRoute(city, cells, type, opts = {}) {
       // 轨道与普通道路不能重叠：轨道上修路 / 道路上铺轨 都被拒绝
       ok = false; why = isTrackRoad(type) ? ROUTE_REASON.ROAD : ROUTE_REASON.TRACK;
     }
-    if (!ok) { blocked++; counts[why] = (counts[why] || 0) + 1; reasons.push(why); segValid.push(false); continue; }
-    {
-      const cur = city.road[i];
-      const curElev = city.roadElev ? (city.roadElev[i] | 0) : 0;
-      if (cur === 0) { c = roadElevCost(type, elev); add++; }
-      else if (cur !== type || curElev !== elev) {
-        const oldC = roadElevCost(cur, curElev);
-        const diff = roadElevCost(type, elev) - oldC;
-        c = Math.round(Math.max(0, diff) * 0.85 + Math.max(0, -diff) * 0.12);
-        upgrade++;
-      }
+    if (ok) {
+      // 统一走 planRoadCell：与 setRoad 完全一致（禁止覆盖 / 垂直交叉成路口 / 高架自动跨过成双层 / 原地改高度）
+      const plan = planRoadCell(city, i, type, elev, axes[ci]);
+      if (plan.action === 'blocked') { ok = false; why = ROUTE_REASON.OVERLAP; }
+      else if (plan.action === 'add') { c = plan.cost; add++; }
+      else if (plan.action === 'relevel') { c = plan.cost; upgrade++; }
+      else if (plan.action === 'over' || plan.action === 'under') { c = plan.cost; add++; }
+      // 'junction' / 'none'：不改旧路、不收费（垂直交叉成路口 / 已存在）
     }
+    if (!ok) { blocked++; counts[why] = (counts[why] || 0) + 1; reasons.push(why); segValid.push(false); continue; }
     cost += c;
     segValid.push(true);
     reasons.push('');
@@ -244,13 +249,19 @@ export function evaluateRoute(city, cells, type, opts = {}) {
 export function commitRoute(city, cells, type, opts = {}) {
   let changed = 0, added = 0, upgraded = 0, cost = 0, failed = 0, reason = '';
   const changedCells = [];
-  for (const [x, y] of cells) {
-    const r = city.setRoad(x, y, type, opts);
+  // 逐格走向：与 evaluateRoute 同一套（0 沿 x / 1 沿 z / -1 转弯或单格）→ setRoad 决定平面交叉 / 跨线桥
+  const axes = routeAxes(cells);
+  for (let ci = 0; ci < cells.length; ci++) {
+    const [x, y] = cells[ci];
+    const r = city.setRoad(x, y, type, axes[ci] >= 0 ? { ...opts, axis: axes[ci] } : opts);
     if (r.ok) {
+      // 'junction'：只把交叉格接通成路口，不产生新路、不登记笔画、不计「新增/升级」
+      if (r.action === 'junction') continue;
       changed++;
       changedCells.push([x, y]);
       cost += r.cost || 0;
-      if (r.action === 'add') added++;
+      if (r.action === 'add' || r.action === 'over' || r.action === 'under') added++;
+      else if (r.action === 'relevel') upgraded++;
       else if (r.action === 'upgrade') upgraded++;
     } else if (r.reason) { failed++; reason = r.reason; }
   }
