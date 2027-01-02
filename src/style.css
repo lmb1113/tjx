@@ -61,7 +61,7 @@
 html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); font-family: var(--sans); color: var(--text); }
 #viewport { position: fixed; inset: 0; width: 100%; height: 100%; display: block; outline: none; touch-action: none; }
 #ui { position: fixed; inset: 0; pointer-events: none; font-size: 13px; z-index: 10; }
-#ui button, #ui input, #ui .clickable { pointer-events: auto; }
+#ui button, #ui input, #ui a, #ui .clickable { pointer-events: auto; }
 button { font-family: inherit; color: inherit; cursor: pointer; border: none; background: none; }
 .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
 
@@ -106,7 +106,7 @@ button { font-family: inherit; color: inherit; cursor: pointer; border: none; ba
 .demand-mini .bar.r i { background: var(--r); } .demand-mini .bar.c i { background: var(--c); } .demand-mini .bar.i i { background: var(--i); }
 .demand-mini .lbl { display: flex; flex-direction: column; gap: 2px; font-size: 10px; color: var(--dim); line-height: 1; }
 
-.icon-btn { width: 34px; height: 34px; border-radius: 8px; display: grid; place-items: center; color: var(--muted); font-size: 15px; transition: background 0.12s, color 0.12s; }
+.icon-btn { width: 34px; height: 34px; border-radius: 8px; display: grid; place-items: center; color: var(--muted); font-size: 15px; text-decoration: none; transition: background 0.12s, color 0.12s; }
 .icon-btn:hover { background: rgba(255, 255, 255, 0.09); color: var(--text); }
 .icon-btn.on { background: rgba(79, 157, 255, 0.2); color: var(--accent-2); }
 .icon-btn:disabled { opacity: 0.35; cursor: default; }
@@ -332,6 +332,7 @@ input[type=range]::-moz-range-thumb { width: 13px; height: 13px; border: none; b
   .stat.opt, .demand-mini { display: none; }
   .brand-name { max-width: 70px; }
   .speed-box button { width: 26px; }
+  #btnGithub { display: none; }
 }
 
 
@@ -415,7 +416,7 @@ input[type=range]::-moz-range-thumb { width: 13px; height: 13px; border: none; b
 .font-menu .font-foot { margin-top: 4px; padding: 6px 8px 2px; border-top: 1px dashed var(--line); font-size: 10px; color: var(--dim); }
 
 /* 工具激活时左栏按钮保持手型，避免跟随“推土机/锤子”等画布光标 */
-html.tool-demolish #bottombar button, html.tool-demolish #subbar button, html.tool-demolish #topbar button { cursor: pointer; }
+html.tool-demolish #bottombar button, html.tool-demolish #subbar button, html.tool-demolish #topbar button, html.tool-demolish #topbar a { cursor: pointer; }
 
 /* 城市连接口摘要 */
 #connInfo .ts-row { display: flex; justify-content: space-between; font-size: 12px; padding: 3px 0; }

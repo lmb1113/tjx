@@ -22,6 +22,8 @@ import { LOAN_PLANS, LOAN_BY_KEY, loanCapacity, loanMonthly, BUDGET_KEYS, BUDGET
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const CITY_NAME_KEY = 'modelforge-city-name-v1';
+/** 项目 GitHub 仓库地址（顶栏 GitHub 图标 / ☰ 菜单「GitHub 仓库」跳转） */
+export const GITHUB_URL = 'https://github.com/lmb1113/tjx';
 const fmt = (n, d = 0) => {
   if (!isFinite(n)) return '—';
   if (Math.abs(n) >= 1e6) return (n / 1e6).toFixed(2) + 'M';
@@ -102,6 +104,7 @@ export class UIManager {
         <button class="icon-btn" id="btnUndo" title="撤销（Ctrl+Z）">${iconSvg("undo", 16)}</button>
         <button class="icon-btn" id="btnRedo" title="重做（Ctrl+Shift+Z）">${iconSvg("redo", 16)}</button>
         <button class="icon-btn" id="btnSave" title="保存进度">${iconSvg("save", 16)}</button>
+        <a class="icon-btn" id="btnGithub" href="${GITHUB_URL}" target="_blank" rel="noopener noreferrer" title="GitHub 仓库：github.com/lmb1113/tjx（新标签页打开）">${iconSvg("github", 16)}</a>
         <button class="icon-btn" id="btnMenu" title="菜单">${iconSvg("menu", 16)}</button>
       </div>
 
@@ -539,6 +542,7 @@ export class UIManager {
       ['清除存档', () => { localStorage.removeItem('modelforge-city-save-v1'); this.toast('已清除', '本地存档已删除', 'info'); }, MENU_ICON.clear],
       ['显示帮助', () => { $('#welcome').classList.remove('hidden'); }, MENU_ICON.help],
       ['界面字体 ▸', () => this._openFontMenu(), MENU_ICON.font],
+      ['GitHub 仓库 ↗', () => window.open(GITHUB_URL, '_blank', 'noopener,noreferrer'), MENU_ICON.github],
     ];
     // 简单下拉：用 toast 区域不可行，这里构建一个临时菜单
     let menu = $('#menuPop');
