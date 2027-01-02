@@ -1481,7 +1481,8 @@ export class TrafficSystem {
     for (let n = 0; n < list.length; n++) {
       const v = list[n];
       if (!v._retiring) continue;
-      v._retireAcc += elapsed;
+      // 宽限只累计「在动」的时间：堵在路上（v≈0）不算超时，避免车多的路口把退役车误判强删
+      if (v.v >= 0.25) v._retireAcc += elapsed;
       const grace = v._retireGrace || 60;
       if (v._retireAcc > grace && v.v < 0.25) { v._dead = true; hasDead = true; this._forceDead = (this._forceDead || 0) + 1; }
     }
