@@ -101,7 +101,7 @@ test('路线评估原因码：水域/设施/未购买/资金不足 分类计数�
   const cells = rasterizeLine(10, 14, 16, 14); // 7 格
   let ev = evaluateRoute(c, cells, R_LOCAL);
   assert.equal(ev.blocked, 0);
-  assert.deepEqual(ev.counts, { water: 0, facility: 0, unowned: 0, money: 0, track: 0, road: 0, overlap: 0 });
+  assert.deepEqual(ev.counts, { water: 0, facility: 0, unowned: 0, money: 0, track: 0, road: 0, overlap: 0, steep: 0 });
   // 中间一格改成水域（地面修路 → 不可建，原因是 water）
   c.terrain[I(13, 14)] = 2;
   ev = evaluateRoute(c, cells, R_LOCAL);

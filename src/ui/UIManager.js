@@ -1575,7 +1575,7 @@ export class UIManager {
       : '';
     el.innerHTML = `
       <div class="rr-angle"><b>${d}°</b><span>${arrow}</span>${(snapStep && !opts.align) ? `<em>吸附 ${snapStep}°</em>` : `<em>${opts.align ? '平行/垂直对齐' : '自由'}</em>`}</div>
-      <div class="rr-line">路线 <b>${targetLen}</b> 格（约 ${(len * 0.08).toFixed(2)} km）${curves ? bdeg : ''}${elev ? ` · <span style="color:#ffd166">高架 ${elev} 级 (+${elev * 3} 单位)</span>` : ''}${ev.upgrade ? ` · 升级 ${ev.upgrade} 格` : ''}${blocked}</div>
+      <div class="rr-line">路线 <b>${targetLen}</b> 格（约 ${(len * 0.08).toFixed(2)} km）${curves ? bdeg : ''}${elev ? ` · <span style="color:#ffd166">高架 ${elev} 级 (+${elev * 3} 单位${elev > 1 ? ' · 坡道需 +3 引桥过渡' : ''})</span>` : ''}${ev.upgrade ? ` · 升级 ${ev.upgrade} 格` : ''}${blocked}</div>
       <div class="rr-line ${costCls}">费用 <b>$${ev.cost.toLocaleString()}</b>${ev.add ? ` · 新建 ${ev.add} 格` : ''}${ev.upgrade ? ` · 升级 ${ev.upgrade} 格` : ''}</div>
       ${gradeLine}
       ${modeLine}${errLine}`;

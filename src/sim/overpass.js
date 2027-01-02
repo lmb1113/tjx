@@ -48,18 +48,87 @@ export function layerOnAxis(city, c, a) {
   return elevOf(city, c) > 0 ? 1 : 0;
 }
 
-/** 同轴相邻两格能否相连：同层；普通格允许 ground↔elev（任意高架级，沿用旧规则）；桥面↔高架需 |Δ级| ≤ 1 */
+/**
+ * 同轴相邻两格能否相连：同层；高度不同的两端按「坡道」处理——
+ *   相邻两格高差不能超过 ELEV.maxStep 级（默认 1 级 = 3 单位 / 8 单位格 ≈ 21° 坡道）：
+ *   · 地面 ↔ 高架：只接 1 级高架（+3）；+6 / +9 直接贴地面属于坡道过陡，不连通
+ *   · 高架 ↔ 高架：只接同级或相邻级（|Δ级| ≤ maxStep）
+ *   · 桥面 ↔ 高架：|Δ级| ≤ maxStep
+ *   · 双层格的地面层不直接接高架；桥面层只接同高度桥面 / 相邻级高架
+ */
 export function layerLinkOk(city, i, j, a) {
   const x = layerOnAxis(city, i, a), y = layerOnAxis(city, j, a);
   if (x < 0 || y < 0) return false;
+  const step = ELEV.maxStep | 0;
   if (x === 2 || y === 2) {
     if (x === 2 && y === 2) return (city.overElev[i] | 0) === (city.overElev[j] | 0);
-    if (x === 2) return Math.abs((city.overElev[i] | 0) - (city.roadElev[j] | 0)) <= 1;
-    return Math.abs((city.roadElev[i] | 0) - (city.overElev[j] | 0)) <= 1;
+    if (x === 2) return Math.abs((city.overElev[i] | 0) - (city.roadElev[j] | 0)) <= step;
+    return Math.abs((city.roadElev[i] | 0) - (city.overElev[j] | 0)) <= step;
   }
-  if (x === 0 && y === 1) return !isDual(city, i); // 双层格的地面层不直接接高架
-  if (x === 1 && y === 0) return !isDual(city, j);
-  return x === y || (x !== 0 && y !== 0 && false);
+  if (x === 0 && y === 1) return !isDual(city, i) && (city.roadElev[j] | 0) <= step; // 双层格的地面层不直接接高架；高架太高不构成坡道
+  if (x === 1 && y === 0) return !isDual(city, j) && (city.roadElev[i] | 0) <= step;
+  if (x === 1 && y === 1) return Math.abs((city.roadElev[i] | 0) - (city.roadElev[j] | 0)) <= step;
+  return x === y;
+}
+
+/**
+ * 某格「沿轴 a 的那一层」的高架级别（级）：0 = 地面层 / 1..3 = 高架或桥面；无路（含轨道）返回 -1。
+ * 用于坡道坡度检查：相邻两格沿连接轴的层高差 > ELEV.maxStep 即坡道过陡。
+ */
+export function layerElevOn(city, j, a) {
+  const t = city && city.road ? city.road[j] : 0;
+  if (!t || isTrackRoad(t)) return -1;
+  if (isDual(city, j)) return (city.overAxis[j] | 0) === a ? (city.overElev[j] | 0) : 0;
+  return city.roadElev ? (city.roadElev[j] | 0) : 0;
+}
+
+/** 高架坡道过陡的中文原因（预览 / 面板 / toast 共用） */
+export function steepReason(elev, other) {
+  return `坡道过陡：相邻高差 ${Math.abs((elev | 0) - (other | 0))} 级，最多允许 ${ELEV.maxStep | 0} 级（+${(ELEV.maxStep | 0) * ELEV.height} 单位）——请从地面先铺 +${ELEV.height}（1 级）引桥再逐级升高，或降低当前高度`;
+}
+
+/**
+ * 新建 / 改高度的高架格（elev>0）与相邻已有道路的高差是否超过斜坡上限（纯函数，不改城市）。
+ *   plan = planRoadCell(...) 的结果；规则：
+ *     · 只在「本格有高架/桥面层」时检查（地面路 / 下穿（under）不拦，层间不连通由 layerLinkOk 处理）
+ *     · 普通高架（add / relevel）：四个方向的邻格（非轨道）沿该方向轴的高架级别与本格级别比较
+ *     · 跨线（over）：只比较桥面轴方向的两个邻格（桥面高程 = 新高度）；垂直轴上的地面层不变
+ *     · 邻格是「地面层」记 0 级 —— 即 +6 / +9 直接贴着地面道路不成立（超过 1 级坡道）
+ *   返回 '' = 允许；否则返回中文原因（blocked）。
+ */
+export function rampConflict(city, i, type, elev, axis, plan, elevAt = null) {
+  const e = elev | 0;
+  if (!plan || !plan.ok) return '';
+  if (isTrackRoad(type)) return '';
+  const over = plan.action === 'over';
+  const plain = (plan.action === 'add' || plan.action === 'relevel');
+  if (!over && !plain) return '';
+  if (e <= 0) return '';
+  const step = ELEV.maxStep | 0;
+  const x = i % GRID, y = (i / GRID) | 0;
+  const a = (axis === 0 || axis === 1) ? (axis | 0) : -1;
+  const lvOf = elevAt || ((j, ax) => layerElevOn(city, j, ax));
+  const dirs = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+  for (const [dx, dy] of dirs) {
+    const nx = x + dx, ny = y + dy;
+    if (nx < 0 || ny < 0 || nx >= GRID || ny >= GRID) continue;
+    const j = ny * GRID + nx;
+    const ax = dx !== 0 ? 0 : 1;
+    // 跨线桥面只与桥面轴方向的两格构成坡道（垂直方向是地面层，不受桥面高度影响）；
+    // 但「路线沿此方向继续，且邻格是会被本路垂直跨过的旧地面路（建成后成同高双层桥面）」→ 豁免。
+    // 注意：只对「沿路线前进方向」的邻格豁免（路线里的交叉格还没写成双层，会误判成 0 级陡坡）；
+    //       单格点击 / 垂直于路线的邻格不豁免（它们不会被本路跨过，仍是悬崖）。
+    let nextIsOver = false;
+    if (a >= 0 && ax === a && layerElevOn(city, j, ax) === 0) {
+      nextIsOver = planRoadCell(city, j, type, e, ax).action === 'over';
+    }
+    if (over && a >= 0 && ax !== a && !nextIsOver) continue;
+    let ne = lvOf(j, ax);
+    if (ne < 0) continue;
+    if (nextIsOver) ne = e; // 邻格会被本路跨成同高桥面 → 不构成陡坡
+    if (Math.abs(e - ne) > step) return steepReason(e, ne);
+  }
+  return '';
 }
 
 /** 某格沿轴 a 的实际道路类型（双层格按层：桥面轴取 over，地面轴取 road） */

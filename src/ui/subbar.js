@@ -118,9 +118,9 @@ export function roadSubHtml(app, tab = 'road') {
         <span class="sub-label">道路高度</span>
         <span class="sub-elev-tip">PageUp 升高 / PageDown 降低</span>
         <button class="sub-btn${(app.roadElev | 0) === 0 ? ' on' : ''}" data-elev="0" title="地面道路（高度 0）">地面</button>
-        <button class="sub-btn${(app.roadElev | 0) === 1 ? ' on' : ''}" data-elev="1" title="高架 1 级（+3 单位）：可跨水、可垂直跨过地面道路成双层立交；造价 ×1.7 + 700/格">+3</button>
-        <button class="sub-btn${(app.roadElev | 0) === 2 ? ' on' : ''}" data-elev="2" title="高架 2 级（+6 单位）">+6</button>
-        <button class="sub-btn${(app.roadElev | 0) === 3 ? ' on' : ''}" data-elev="3" title="高架 3 级（+9 单位，最高）">+9</button>
+        <button class="sub-btn${(app.roadElev | 0) === 1 ? ' on' : ''}" data-elev="1" title="高架 1 级（+3 单位）：可跨水、可垂直跨过地面道路成双层立交；也能直接接地当引桥；造价 ×1.7 + 700/格">+3</button>
+        <button class="sub-btn${(app.roadElev | 0) === 2 ? ' on' : ''}" data-elev="2" title="高架 2 级（+6 单位）：坡道相邻高差最多 1 级（≈21°），不能直接贴地/贴 0 级道路，需先用 +3 引桥逐级过渡">+6</button>
+        <button class="sub-btn${(app.roadElev | 0) === 3 ? ' on' : ''}" data-elev="3" title="高架 3 级（+9 单位，最高）：坡道过陡不能直接贴地，需 +3 / +6 逐级引桥过渡">+9</button>
         <span class="sub-sep"></span>
         <span class="sub-label">选中高度</span>
         <button class="sub-btn" data-elev-delta="-1" title="PageDown：降低一级">−1</button>
@@ -133,7 +133,8 @@ export function roadSubHtml(app, tab = 'road') {
         ${btn('data-snapradius', 2.2, '中', '吸附半径 2.2 格（默认）：起点/终点自动吸到附近的路口、端点、拐角或曲线点', Math.abs((app.roadSnapRadius || 0) - 2.2) < 0.01)}
         ${btn('data-snapradius', 3.4, '远', '吸附半径 3.4 格', Math.abs((app.roadSnapRadius || 0) - 3.4) < 0.01)}
         <span class="sub-tip">起笔/落笔自动吸到附近道路节点（绿环）或曲线点（黄环）</span>
-      </div>`;
+      </div>
+      <div class="sub-row sub-note"><span class="sub-tip">高架坡道坡度：相邻两格高差最多 1 级（+3 单位 ≈ 21°）；地面直接铺 +6 / +9 或从地面直接跳 +9 会提示「坡道过陡」，需先用 +3 引桥逐级升降（相邻高架之间同理）</span></div>`;
   } else if (active === 'edit') {
     pane = `
       <div class="sub-row">

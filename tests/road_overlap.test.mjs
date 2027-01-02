@@ -242,9 +242,10 @@ test('地面连通保护：路口 / 转弯格叠桥会切断地面连通 → 拒
   // (20,20) 南侧接一段支路 → 该格变成「干道 + 南侧支路」的转弯点（不同类型地面邻格）
   assert.equal(c.setRoad(20, 21, R_LOCAL).ok, true);
   c.dirty.graph = true; c._rebuildGraph();
-  // 南北向高架穿过 (20,20)：若在 (20,20) 叠桥，地面层只剩东西向 → 南侧支路的地面连通被切断 → 拒绝
+  // 南北向高架（1 级，与地面高差 1 级不触发「坡道过陡」）穿过 (20,20)：
+  //   若在 (20,20) 叠桥，地面层只剩东西向 → 南侧支路的地面连通被切断 → 拒绝
   const cells = []; for (let y = 14; y <= 26; y++) cells.push([20, y]);
-  const r = commitRoute(c, cells, R_EXP, { elev: 2 });
+  const r = commitRoute(c, cells, R_EXP, { elev: 1 });
   assert.ok(r.failed >= 1, '转弯格叠桥应被拒绝');
   assert.match(r.reason, /切断/);
   assert.equal(c.over[I(20, 20)], 0, '转弯格不写桥面');

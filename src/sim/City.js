@@ -16,7 +16,7 @@ import { DAY, normHour } from './daytime.js';
 import { POLICY_LIST, POLICY_BY_KEY, defaultPolicies, normalizePolicies, policyEffects, canTogglePolicy } from './policy.js';
 import { FIRE, normalizeFire, fireRisk, fireFightProgress, fireSpreads } from './disaster.js';
 import { TOURISM, tourismModel, tourismHappy } from './tourism.js';
-import { isDual, dirAxis, overAxisOf, overNode, cellOfNode, isOverNode, trafficMaskOf, layerOnAxis, layerLinkOk, axisType, planRoadCell, routeAxes } from './overpass.js';
+import { isDual, dirAxis, overAxisOf, overNode, cellOfNode, isOverNode, trafficMaskOf, layerOnAxis, layerLinkOk, axisType, planRoadCell, routeAxes, rampConflict } from './overpass.js';
 import { facilityConnected, facilityAccessCell } from './facaccess.js';
 
 const TAU = TRAFFIC.tau;
@@ -838,6 +838,12 @@ export class City {
     const plan = planRoadCell(this, i, type, elev, axis);
     if (plan.action === 'none') return { ok: false, reason: '' };
     if (!plan.ok) return { ok: false, reason: plan.reason || '该格无法施工', blocked: true, action: 'blocked' };
+    // 高架坡道坡度：与相邻格高差超过 ELEV.maxStep 级（默认 1 级 ≈ 21°）→ 坡道过陡，不能建立
+    //   （新建高架 / 跨线桥面 / 原地改高度都要过这一关；地面路与下穿不受影响）
+    {
+      const steep = rampConflict(this, i, type, elev, axis, plan);
+      if (steep) return { ok: false, reason: steep, blocked: true, action: 'blocked', steep: true };
+    }
     const cost = plan.cost | 0;
     if (cost > 0 && this.money < cost && !this.freeMode) return { ok: false, reason: '资金不足' };
 

@@ -10,7 +10,7 @@
 //
 // 纯逻辑（不依赖 THREE / DOM），可单测。
 import { GRID, ELEV, ROAD_DEF, roadElevCost, isTrackRoad } from './constants.js';
-import { setOverpass, planRoadCell, routeAxes } from './overpass.js';
+import { setOverpass, planRoadCell, routeAxes, rampConflict, layerElevOn } from './overpass.js';
 
 const ROUNDABOUT_RING = 3;
 const ARM_LEN = 3;
@@ -151,6 +151,15 @@ export function planInterchange(city, key, cx, cy, rot = 0) {
     if (hasX && !hasY) axisOf.set(o.x + ',' + o.y, 0);
     else if (hasY && !hasX) axisOf.set(o.x + ',' + o.y, 1);
   }
+  // 规划内「高架级别查询」：模板里尚未施工的格按模板自身的高度算（整座立交是一起建成的），
+  // 模板之外（已有路网）按实际层高 → 这样内部坡道不会互相误判为过陡，而贴到外部地面道路时能拦住。
+  const plannedElev = new Map();
+  for (const o of roadOps) plannedElev.set(o.y * GRID + o.x, o.elev | 0);
+  for (const o of ops) if (o.kind === 'over') plannedElev.set(o.y * GRID + o.x, o.elev | 0);
+  const elevAt = (j, ax) => {
+    if (plannedElev.has(j)) return plannedElev.get(j) | 0; // 模板内（含跨线桥面）：按模板规划高度
+    return layerElevOn(city, j, ax);
+  };
   for (const op of ops) {
     const i = op.y * GRID + op.x;
     if (op.x < 0 || op.y < 0 || op.x >= GRID || op.y >= GRID) { blocked++; reasonCount['超出地图'] = (reasonCount['超出地图'] || 0) + 1; op.blocked = true; continue; }
@@ -183,6 +192,13 @@ export function planInterchange(city, key, cx, cy, rot = 0) {
       continue;
     }
     if (plan.action === 'over' || plan.action === 'under') { cost += plan.cost; continue; }
+    // 高架坡道坡度：模板里高架与相邻地面/较低层的落差超过 ELEV.maxStep 级 → 坡道过陡，规划不可建
+    const steep = rampConflict(city, i, op.type, op.elev | 0, ax, plan, elevAt);
+    if (steep) {
+      blocked++; op.blocked = true;
+      reasonCount['坡道过陡'] = (reasonCount['坡道过陡'] || 0) + 1;
+      continue;
+    }
     cost += plan.cost || 0;
   }
   cost = Math.round(cost);

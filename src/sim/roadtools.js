@@ -1,7 +1,7 @@
 // 路网绘制工具：角度吸附、线段栅格化（4 连通阶梯）、费用预估、批量施工
 // 纯函数，不依赖 DOM / 渲染，便于单测。
-import { GRID, ROAD_DEF, ELEV, roadElevCost, isTrackRoad, GRADE } from './constants.js';
-import { planRoadCell, routeAxes } from './overpass.js';
+import { GRID, ROAD_DEF, ELEV, roadElevCost, isTrackRoad, GRADE, maxRampDeg } from './constants.js';
+import { planRoadCell, routeAxes, rampConflict, layerElevOn } from './overpass.js';
 
 /** 角度吸附：把 (dx,dy) 吸附到 stepDeg 的整数倍方向，返回吸附后的单位向量与实际角度（度） */
 export function snapDirection(dx, dy, stepDeg) {
@@ -86,6 +86,7 @@ export const ROUTE_REASON = {
   TRACK: 'track',       // 该格已有轨道（轨道与道路不重叠）
   ROAD: 'road',         // 该格已有道路（轨道不能压道路）
   OVERLAP: 'overlap',   // 该格已有同向道路 / 高架（道路不能覆盖，只能垂直交叉或高架跨过）
+  STEEP: 'steep',       // 高架坡道过陡：与相邻格高差超过 ELEV.maxStep 级（默认 1 级 ≈ 21°）
 };
 
 /** 原因码 → 中文提示 */
@@ -99,6 +100,7 @@ export function reasonText(reason) {
     track: '已有轨道（轨道与道路不重叠）',
     road: '已有道路（轨道不能压道路）',
     overlap: '已有道路（不能覆盖；可垂直交叉或高架跨过）',
+    steep: `坡道过陡（相邻高差最多 ${ELEV.maxStep | 0} 级 ≈ ${maxRampDeg()}°）`,
   }[reason] || '';
 }
 
@@ -112,6 +114,7 @@ export function routeErrorSummary(ev) {
   if (c.track) parts.push(`${c.track} 格已有轨道`);
   if (c.road) parts.push(`${c.road} 格已有道路`);
   if (c.overlap) parts.push(`${c.overlap} 格已有同向道路（不能覆盖）`);
+  if (c.steep) parts.push(`${c.steep} 格坡道过陡（相邻高差最多 ${ELEV.maxStep | 0} 级 ≈ ${maxRampDeg()}°）`);
   if (c.unowned) parts.push(`${c.unowned} 格未购买地块`);
   if (ev.blocked && !parts.length) parts.push(`${ev.blocked} 格不可建`);
   if (c.money) parts.push('资金不足');
@@ -127,7 +130,7 @@ export function evaluateRoute(city, cells, type, opts = {}) {
   const elev = normElev(opts.elev);
   const segValid = [];
   const reasons = [];
-  const counts = { water: 0, facility: 0, unowned: 0, money: 0, track: 0, road: 0, overlap: 0 };
+  const counts = { water: 0, facility: 0, unowned: 0, money: 0, track: 0, road: 0, overlap: 0, steep: 0 };
   let cost = 0, add = 0, upgrade = 0, blocked = 0;
   // 纵坡预估（不改城市）：按路线自然地形跑一遍与正式求解同规则的简化纵剖面
   //   （平滑 + 向地形松弛 + 相邻纵坡 ≤ maxGrade），再判削填与隧道：
@@ -206,6 +209,21 @@ export function evaluateRoute(city, cells, type, opts = {}) {
   }
   // 路线逐格走向（0 沿 x / 1 沿 z / -1 转弯或单格）
   const axes = routeAxes(cells);
+  // 坡度检查用的「邻格级别查询」：路线内部未施工的格按本次规划的 elev 算（模拟整条路线一起建成），
+  // 路线外（已有路网）按实际层高；被本路垂直跨过的地面格（planRoadCell → 'over'）视作同高（会变成双层桥面）。
+  const routeElev = new Map();
+  for (let k = 0; k < cells.length; k++) { const ci0 = cells[k][1] * GRID + cells[k][0]; if (!routeElev.has(ci0)) routeElev.set(ci0, elev); }
+  const elevAt = (j, ax) => {
+    if (routeElev.has(j)) {
+      // 路线内：新铺的高架（普通/桥面）按本次高度；若邻格是「被本路垂直跨过的旧地面路」→ 视作同高（施工后会成双层桥面，不阻挡本格）
+      if (layerElevOn(city, j, ax) === 0) {
+        const pj = planRoadCell(city, j, type, routeElev.get(j), ax);
+        if (pj.action === 'over') return routeElev.get(j);
+      }
+      return routeElev.get(j);
+    }
+    return layerElevOn(city, j, ax);
+  };
   for (let ci = 0; ci < cells.length; ci++) {
     const [x, y] = cells[ci];
     const i = y * GRID + x;
@@ -221,7 +239,10 @@ export function evaluateRoute(city, cells, type, opts = {}) {
     if (ok) {
       // 统一走 planRoadCell：与 setRoad 完全一致（禁止覆盖 / 垂直交叉成路口 / 高架自动跨过成双层 / 原地改高度）
       const plan = planRoadCell(city, i, type, elev, axes[ci]);
-      if (plan.action === 'blocked') { ok = false; why = ROUTE_REASON.OVERLAP; }
+      // 高架坡道坡度：与相邻格高差超过 ELEV.maxStep 级 → 坡道过陡，不能建（与 setRoad 同一套 rampConflict）
+      const steep = plan.ok ? rampConflict(city, i, type, elev, axes[ci], plan, elevAt) : '';
+      if (steep) { ok = false; why = ROUTE_REASON.STEEP; }
+      else if (plan.action === 'blocked') { ok = false; why = ROUTE_REASON.OVERLAP; }
       else if (plan.action === 'add') { c = plan.cost; add++; }
       else if (plan.action === 'relevel') { c = plan.cost; upgrade++; }
       else if (plan.action === 'over' || plan.action === 'under') { c = plan.cost; add++; }

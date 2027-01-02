@@ -660,12 +660,19 @@ export const TRANSIT = {
 export const ELEV = {
   height: 3.0,      // 每级抬高（世界单位，渲染用）；level 1 = 3.0（与旧版一致）
   levels: 3,        // 最大级数：+3 / +6 / +9
+  maxStep: 1,       // 相邻两格允许的最大高差（级）：1 级 = 3.0 / 8 单位格 ≈ 21° 坡道；
+                    //   超过（如地面直接跳 +6 / +9，或 +3 直接跳 +9）视为坡道过陡，不能建立
   costMul: 1.7,     // 第 1 级造价倍率（与旧版一致）
   baseCost: 700,    // 第 1 级每格额外基础费用（桥墩/引桥）
   levelCost: 0.35,  // 每再升 1 级，造价倍率额外 +35%
   upkeepMul: 1.6,   // 第 1 级维护倍率
   levelUpkeep: 0.25,// 每再升 1 级，维护倍率额外 +25%
 };
+
+/** 高架坡道允许的最大坡度（度）：atan(maxStep × height / CELL)，默认 1 级/格 ≈ 20.6° */
+export function maxRampDeg() {
+  return Math.round(Math.atan((ELEV.maxStep | 0) * ELEV.height / CELL) * 180 / Math.PI);
+}
 
 /** 某等级道路（含高度级别 lv=0..ELEV.levels）的单格造价 */
 export function roadElevCost(type, lv = 0) {

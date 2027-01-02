@@ -288,8 +288,10 @@ test('道路高度分级：高架级别影响维护费与评估费用；evaluate
 test('道路高度分级：存档保存各格高度级别，读档后一致', () => {
   const c = town();
   c.freeMode = true;
-  // 16,20 与 17,20 原本已有地面路（示例小镇）：先拆再铺，保证按指定高度新建
-  c.setRoad(16, 20, 0); c.setRoad(17, 20, 0);
+  // 16,20 与 17,20 原本已有地面路（示例小镇）：连同周围 4 格邻格一起拆掉再铺，保证按指定高度新建
+  // （坡道坡度规则：+6 / +9 高架不能紧贴地面/1 级高架，周围要留空或逐级过渡）
+  for (const x of [15, 16, 17, 18]) c.setRoad(x, 20, 0);
+  for (const x of [15, 16, 17, 18]) { c.setRoad(x, 19, 0); c.setRoad(x, 21, 0); }
   assert.equal(c.setRoad(16, 20, R_ARTERIAL, { elev: 2 }).ok, true);
   assert.equal(c.setRoad(17, 20, R_ARTERIAL, { elev: 3 }).ok, true);
   const s = JSON.parse(JSON.stringify(c.toJSON()));
