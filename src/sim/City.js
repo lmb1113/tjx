@@ -18,6 +18,7 @@ import { FIRE, normalizeFire, fireRisk, fireFightProgress, fireSpreads } from '.
 import { TOURISM, tourismModel, tourismHappy } from './tourism.js';
 import { isDual, dirAxis, overAxisOf, overNode, cellOfNode, isOverNode, trafficMaskOf, layerOnAxis, layerLinkOk, axisType, planRoadCell, routeAxes, rampConflict } from './overpass.js';
 import { facilityConnected, facilityAccessCell } from './facaccess.js';
+import { utilityNetworks, roadCarriesNetwork, zoneAccessRoad } from './utilities.js';
 import { getTrafficWasm } from './trafficwasm.js';
 
 const TAU = TRAFFIC.tau;
@@ -794,7 +795,8 @@ export class City {
 
   /** 路网变化后可能改变设施接路状态 → 需要重算覆盖（只在设施存在时） */
   _markFacAccessCoverage() {
-    if (this.facilities.length > 0) this.dirty.coverage = true;
+    // 路网变化会改变设施接路 + 电网/水网连通分量（K2 管网沿道路传输）→ 覆盖场必须重算
+    if (this.facilities.length > 0 || this.dirty.powerNet !== false) this.dirty.coverage = true;
   }
 
   // =====================================================================
@@ -3264,20 +3266,17 @@ export class City {
         if (uy < GRID - 1) { const v = u + GRID; if (distTmp[v] < 0) { distTmp[v] = du + 1; bfsQ.push(v); } }
       }
     }
-    // 电 / 水：按半径给 1（容量不足由效率系数处理）
-    for (const f of this.facilities) {
-      const def = FAC_DEF[f.type];
-      if (def.cov !== 'power' && def.cov !== 'water') continue;
-      if (!facilityConnected(this, f)) continue; // 未接路设施不工作：水电不覆盖
-      const field = this.cov[def.cov];
-      const rad = facStat(def, facLvOf(f)).radius;
-      const cx = f.x + (def.size - 1) / 2;
-      const cy = f.y + (def.size - 1) / 2;
-      for (let y = Math.max(0, Math.floor(cy - rad)); y <= Math.min(GRID - 1, Math.ceil(cy + rad)); y++) {
-        for (let x = Math.max(0, Math.floor(cx - rad)); x <= Math.min(GRID - 1, Math.ceil(cx + rad)); x++) {
-          if (Math.hypot(x - cx, y - cy) <= rad + 0.2) field[y * GRID + x] = 1;
-        }
-      }
+    // 电 / 水：参考《城市：天际线 2》—— 电网 / 水网沿道路传输（可通行地面道路 = 管网）
+    //   · 道路的 4 邻接连通分量 = 一个网络；设施（接路）把容量注入它旁边那条路所属的网络；
+    //   · 网络的容量 > 0 → 该网络的道路格及其紧邻的临街地块覆盖为 1（没有半径概念）；
+    //   · 不同网络互不联通：修路把它们连起来 → 网络合并、容量互补；拆路/改高架/改轨道 → 网络断开、覆盖消失；
+    //   · 容量不足不再看全局，而是按网络：城市某片只有一个电厂而负载超了 → 该网络限电，其它网络不受影响。
+    //   utilityNetworks() 同时把每网络的 cap/dem/eff 存进 this._utilNet（_computeUtilityEff 用）。
+    const un = utilityNetworks(this);
+    this._utilNet = un;
+    for (const kind of ['power', 'water']) {
+      const srcCov = un[kind].cov, dstCov = this.cov[kind];
+      for (let i = 0; i < N; i++) if (srcCov[i]) dstCov[i] = 1;
     }
 
     // 设施噪声源：电厂/污水厂最吵、垃圾厂居中、其他设施轻微
@@ -3476,8 +3475,34 @@ export class City {
       const eco = 1 - 0.55 * cClean;
       pin[i] = Math.min(1, Math.max(0, (p / 55) * eco));
 
-      const cPower = cov.power[i] * ePower;
-      const cWater = cov.water[i] * eWater;
+      // 电 / 水：按「该格所属网络」的独立效率（K2 局部瓶颈）：网络容量不足只影响该网络的格
+      const un = this._utilNet;
+      let ePw = ePower, eWt = eWater;
+      if (un) {
+        const rn = un.roadNet;
+        // 该模拟格若有道路 → 取该道路网络；否则找相邻携带管网道路的网络（临街地块）
+        let n = rn[i];
+        if (n < 0) {
+          const ix = i % GRID, iy = (i / GRID) | 0;
+          if (ix > 0 && rn[i - 1] >= 0) n = rn[i - 1];
+          else if (ix < GRID - 1 && rn[i + 1] >= 0) n = rn[i + 1];
+          else if (iy > 0 && rn[i - GRID] >= 0) n = rn[i - GRID];
+          else if (iy < GRID - 1 && rn[i + GRID] >= 0) n = rn[i + GRID];
+        }
+        if (n >= 0) {
+          const pe = un.power.effOf[n], we = un.water.effOf[n];
+          // 全局平均效率与网络效率取小者：既保留「全局缺电」也体现「局部瓶颈」（网络无容量的格直接 0）
+          ePw = Math.min(ePw, pe === undefined ? 1 : pe);
+          eWt = Math.min(eWt, we === undefined ? 1 : we);
+          if (!(un.power.capOf[n] > 0)) ePw = 0;
+          if (!(un.water.capOf[n] > 0)) eWt = 0;
+        } else {
+          // 不在任何网络（无道路连接）→ 无电无水覆盖
+          if (un.count > 0) { ePw = 0; eWt = 0; }
+        }
+      }
+      const cPower = (cov.power[i] > 0 ? 1 : 0) * ePw;
+      const cWater = (cov.water[i] > 0 ? 1 : 0) * eWt;
       const cTrash = this._covAt(cov.trash, i) * eTrash;
       const cHealth = this._covAt(cov.health, i) * eHealth * pfx.healthEff;
       const cPolice = this._covAt(cov.police, i) * ePolice;
@@ -4445,22 +4470,35 @@ export class City {
     let pop = 0, jobs = 0;
     const actU = this._collectActiveBld() ? this._activeBld : null;
     const actNU = this._activeBldN;
+    // 同时按「管网连通分量」累计每个网络的居民 / 岗位（电网/水网需求按网络分组：K2 局部瓶颈）
+    const un = this._utilNet;
+    const popOf = un ? un.popOf : null, jobsOf = un ? un.jobsOf : null;
+    if (un) { popOf.fill(0); jobsOf.fill(0); }
     for (let kk = 0; kk < actNU; kk++) {
       const i = actU[kk];
       if (this.bldLvl[i] === 0) continue;
-      if (this.zone[i] === Z_R) pop += this.dwellers[i];
-      else jobs += this.jobsC[i] + this.jobsI[i];
+      let pv = 0, jv = 0;
+      if (this.zone[i] === Z_R) { pv = this.dwellers[i]; pop += pv; }
+      else { jv = this.jobsC[i] + this.jobsI[i]; jobs += jv; }
+      if (un) {
+        const road = zoneAccessRoad(this, i);
+        if (road >= 0) {
+          const n = un.comp[road];
+          if (n >= 0) { popOf[n] += pv; jobsOf[n] += jv; }
+        }
+      }
     }
     const sup = { power: 0, water: 0, trash: 0, school: 0, health: 0, police: 0 };
     for (const f of this.facilities) {
       const d = FAC_DEF[f.type];
       if (!(d.cov in sup)) continue;
+      if (d.cov === 'power' || d.cov === 'water') continue; // 电 / 水 走管网网络（下面用网络汇总）
       if (!facilityConnected(this, f)) continue; // 未接路设施不工作：不计容量
       sup[d.cov] += facStat(d, facLvOf(f)).capacity;
     }
     // 部门预算：拨款倍率 → 产能倍率（0.5→0.62、1→1、1.5→1.42）
     const bud = this.budget || normalizeBudget(null);
-    for (const k of Object.keys(sup)) sup[k] *= budgetEffect(bud[k]);
+    for (const k of Object.keys(sup)) if (k !== 'power' && k !== 'water') sup[k] *= budgetEffect(bud[k]);
     const setEff = (k, s, dem) => {
       const u = this.util[k];
       u.sup = s; u.dem = dem;
@@ -4469,8 +4507,39 @@ export class City {
     };
     // 政策：节约用电（−10% 电力需求） / 垃圾分类回收（−20% 垃圾产生量）
     const pfx = this._polFx || this._syncPolicies();
-    setEff('water', sup.water, pop * 1.0 + jobs * 0.7);
-    setEff('power', sup.power, (pop * 0.35 + jobs * 0.45) * pfx.powerDem);
+    // 电 / 水：参考 K2 —— 按「管网连通分量」分组
+    //   · 每个网络各自核容量/需求（网络内设施容量 vs 网络内建筑需求），网络内效率 eff = cap/dem
+    //   · 全局 sup/dem 仍给总量（兼容 UI 显示与旧逻辑），但 eff 取「按需求加权的网络效率」——
+    //     某个网络容量不足 → 只有那个网络的建筑限电/限水（其 eff < 1），并拉低整体有效效率
+    if (un) {
+      for (const kind of ['power', 'water']) {
+        const net = un[kind];
+        const kPop = kind === 'power' ? 0.35 : 1.0, kJob = kind === 'power' ? 0.45 : 0.7;
+        const kDem = kind === 'power' ? pfx.powerDem : 1;
+        let cap = 0, dem = 0, weightedEff = 0;
+        for (let n = 0; n < un.count; n++) {
+          const c = net.capOf[n];
+          const d = (un.popOf[n] * kPop + un.jobsOf[n] * kJob) * kDem;
+          net.demOf[n] = d;
+          cap += c; dem += d;
+          const e = d <= 0.001 ? 1 : c <= 0 ? 0 : Math.min(1, c / d);
+          net.effOf[n] = e;
+          weightedEff += e * d;
+        }
+        const effAll = dem <= 0.001 ? 1 : weightedEff / dem;
+        const u = this.util[kind];
+        u.sup = cap; u.dem = dem; u.eff = effAll;
+      }
+    } else {
+      // 兜底（未跑过 _rebuildCoverage 时）：沿用旧的全局统计（电/水容量 = 全部接路设施相加）
+      const supP = { power: 0, water: 0 };
+      for (const f of this.facilities) {
+        const d = FAC_DEF[f.type];
+        if ((d.cov === 'power' || d.cov === 'water') && facilityConnected(this, f)) supP[d.cov] += facStat(d, facLvOf(f)).capacity * budgetEffect(bud[d.cov] || 1);
+      }
+      setEff('water', supP.water, pop * 1.0 + jobs * 0.7);
+      setEff('power', supP.power, (pop * 0.35 + jobs * 0.45) * pfx.powerDem);
+    }
     setEff('trash', sup.trash, (pop * 0.5 + jobs * 0.55) * pfx.trashGen);
     setEff('school', sup.school, pop * 0.55 + jobs * 0.12);
     setEff('health', sup.health, pop * 0.75 + jobs * 0.08);

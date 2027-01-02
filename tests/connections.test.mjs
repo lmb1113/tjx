@@ -149,8 +149,11 @@ test('没有连接口 → 不长楼、不迁入（人和车不是凭空来的）
   assert.ok(c.tot.pop < 5, '没有连接口时不会有人迁入');
   assert.ok(c.tot.borderAccess === 0);
   // 把路从内部一直修到已购边界（x=0）→ 形成连接口 → 开始长楼、有人迁入
+  // （K2 管网：电厂/水厂各自的小路需接入城市主路，建筑才会被电网/水网覆盖）
   for (let x = 0; x < 5; x++) c.setRoad(x, 12, R_LOCAL);
+  for (const [x, y] of [[7, 7], [7, 8], [7, 9], [7, 10], [7, 11], [15, 6], [15, 7], [15, 8], [15, 9], [15, 10], [15, 11]]) c.setRoad(x, y, R_LOCAL);
   c.dirty.graph = true; c._rebuildGraph();
+  c.dirty.coverage = true; c._rebuildCoverage();
   assert.equal(c.connections.length, 1, '接通西侧边界后形成连接口');
   for (let d = 0; d < 180; d++) { c.demand.R = 100; c.tickDay(1); }
   let bld2 = 0;

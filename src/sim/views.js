@@ -194,6 +194,22 @@ function makeUtilityView(o) {
   return {
     key: o.key, group: 'util', name: o.name, short: o.short, icon: o.icon, color: o.color,
     hint: o.hint, lo: o.lo, hi: o.hi, stops: o.stops, stopsC: o.stopsC, rings: o.rings || [],
+    // 电 / 水（K2 管网）：携带管网的道路按所在网络的供电/供水状态着色（蓝色/黄色 = 有供给；橙色 = 有覆盖但容量不足；红色 = 未接入网络/没电）
+    roadColor: (o.key === 'power' || o.key === 'water') ? ((c, i) => {
+      const cv = c.cov[o.cov][i] || 0;
+      if (cv <= 0.04) return [0.62, 0.64, 0.68]; // 无管网/未覆盖：中性灰
+      let eff = 1;
+      const un = c._utilNet;
+      if (un) {
+        const rn = un.roadNet;
+        const n = rn[i];
+        if (n >= 0) eff = un[o.key].effOf[n] === undefined ? 1 : un[o.key].effOf[n];
+        if (n >= 0 && !(un[o.key].capOf[n] > 0)) eff = 0;
+      }
+      if (eff < 0.985) return [0.95, 0.63, 0.22]; // 覆盖但限供（橙）
+      if (o.key === 'power') return [0.92, 0.78, 0.3];  // 电力：黄
+      return [0.42, 0.66, 0.92];  // 供水：蓝
+    }) : null,
     sample(c, i, out) {
       if (c.terrain[i] === 2) {
         if (!o.river) return null;
@@ -202,7 +218,24 @@ function makeUtilityView(o) {
       }
       const cv = c.cov[o.cov][i];
       const u = c.util[o.cov];
-      const eff = u ? u.eff : 1;
+      // 电 / 水：按「该格所属管网」的独立效率判断限供（K2 局部瓶颈：某个网络容量不足只影响该网络）
+      let eff = u ? u.eff : 1;
+      if (o.key === 'power' || o.key === 'water') {
+        const un = c._utilNet;
+        if (un) {
+          const rn = un.roadNet;
+          let n = rn[i];
+          if (n < 0) {
+            const ix = i % GRID, iy = (i / GRID) | 0;
+            if (ix > 0 && rn[i - 1] >= 0) n = rn[i - 1];
+            else if (ix < GRID - 1 && rn[i + 1] >= 0) n = rn[i + 1];
+            else if (iy > 0 && rn[i - GRID] >= 0) n = rn[i - GRID];
+            else if (iy < GRID - 1 && rn[i + GRID] >= 0) n = rn[i + GRID];
+          }
+          if (n >= 0) eff = un[o.key].effOf[n] === undefined ? 1 : un[o.key].effOf[n];
+          else eff = cv > 0.04 ? 1 : 0;
+        }
+      }
       if (cv > 0.04) {
         if (eff < 0.985) { out[0] = 244; out[1] = 162; out[2] = 58; out[3] = 220; return out; } // 覆盖但限供
         ramp(o.stopsC, cv, out);
@@ -217,35 +250,50 @@ function makeUtilityView(o) {
       const u = c.util[o.cov] || { sup: 0, dem: 0, eff: 1 };
       let built = 0, hit = 0, popUn = 0;
             const LL = c.ownedMapList || ownAll(c);
+      const isNet = o.key === 'power' || o.key === 'water';
       for (let kk = 0; kk < LL.length; kk++) {
         const i = LL[kk];
         if (!isDev(c, i)) continue;
+        // 电网 / 水网沿道路传输：未临街的规划格本来就长不出楼、不接网 → 不计入「建成区覆盖」分母
+        if (isNet && !c._mapHasBld(i) && !(c.road[i] || c._adjRoadCell(i) >= 0)) continue;
         built++;
         if (c.cov[o.cov][i] > 0.04) hit++;
         else if (c.zoneAtMap(i) === Z_R) popUn += mapPop(c, i);
       }
       const gap = u.dem > 0.5 ? (u.sup <= 0 ? 100 : Math.round((1 - u.eff) * 100)) : 0;
       const unit = o.unit || COV_UNIT[o.cov] || '';
-      return [
+      const rows = [
         ['供给 / 需求', u.sup > 0 ? `${num(u.sup)} / ${num(u.dem)} ${unit}` : '无设施'],
         ['容量缺口', u.dem > 0.5 ? gap + '%' : '—'],
         ['建成区覆盖', built ? pct(hit / built) : '—'],
         ['未覆盖住宅人口', num(popUn) + ' 人'],
       ];
+      // 电 / 水：管网连通分量（K2 沿道路联网）：几个网络、几个有供给、几个缺容量
+      if ((o.key === 'power' || o.key === 'water') && c._utilNet) {
+        const net = c._utilNet[o.key];
+        const cnt = c._utilNet.count;
+        let withCap = 0, lack = 0;
+        for (let n = 0; n < cnt; n++) {
+          if (net.capOf[n] > 0) withCap++;
+          if (net.demOf[n] > net.capOf[n] + 0.001) lack++;
+        }
+        rows.push(['管网（沿道路）', `${cnt} 张网 · ${withCap} 张有供给${lack ? ` · ${lack} 张缺容量（局部限供）` : ''}`]);
+      }
+      return rows;
     },
   };
 }
 
 const waterView = makeUtilityView({
-  key: 'water', name: '供水', short: '供水', icon: '水', color: '#3b82f6', cov: 'water', river: true, rings: ['water'], stopsC: COL.water,
-  hint: '蓝色 = 供水覆盖（越深越充足）；橙色 = 覆盖但供水能力不足（限供）；红色 = 建成区未覆盖；亮蓝格为河流。供水以「吨/天」计。',
-  lo: '未覆盖', hi: '供水充足',
+  key: 'water', name: '供水', short: '供水', icon: '水', color: '#3b82f6', cov: 'water', river: true, rings: [], stopsC: COL.water,
+  hint: '水管沿道路铺设：蓝色 = 已接入水网（临街道路 + 紧邻地块）；橙色 = 覆盖但所在水网供水不足（限供）；红色 = 建成区未接入水网；亮蓝格为河流。把路修通、把水厂接上同一张路网即可联网；不同路网互不相连。供水以「吨/天」计。',
+  lo: '未接入水网', hi: '供水充足',
   stops: [[0, '#bfe0ff'], [0.5, '#5aa9ff'], [1, '#1d5fd0']],
 });
 const powerView = makeUtilityView({
-  key: 'power', name: '电力', short: '电力', icon: '电', color: '#f0b429', cov: 'power', river: false, rings: ['power'], stopsC: COL.power,
-  hint: '黄色 = 电力覆盖（越深越充足）；橙色 = 覆盖但发电装机不足（限电）；红色 = 建成区未覆盖。电力以「kW」计。',
-  lo: '未覆盖', hi: '电力充足',
+  key: 'power', name: '电力', short: '电力', icon: '电', color: '#f0b429', cov: 'power', river: false, rings: [], stopsC: COL.power,
+  hint: '电缆沿道路铺设：黄色 = 已接入电网（临街道路 + 紧邻地块）；橙色 = 覆盖但所在电网容量不足（限电）；红色 = 建成区未接入电网。把路修通、把电厂接上同一张路网即可联网；不同路网互不相连。电力以「kW」计。',
+  lo: '未接入电网', hi: '电力充足',
   stops: [[0, '#fff3b0'], [0.5, '#ffd23f'], [1, '#f59f00']],
 });
 const garbageView = makeUtilityView({

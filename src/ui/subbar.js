@@ -228,6 +228,7 @@ export function zoneSubHtml(app) {
 /** 设施大类：按 FAC_GROUPS 每组一行，图标 + 名称 + 造价 */
 export function facilitySubHtml(app) {
   return '<div class="sub-row sub-note"><span class="sub-tip">设施必须「接路」才工作：占地外圈边相邻至少一格可通行地面道路（普通道路，非轨道/高架/隧道）；未接路的设施不提供覆盖·容量·服务车、不能升级（预览橙色=可建但未接路，红框牌子提示）</span></div>'
+    + '<div class="sub-row sub-note"><span class="sub-tip">电 / 水（参考天际线 2）：电缆与水管沿道路铺设（可通行地面道路）；临街建筑自动接入所在路网；电厂 / 水厂把路接到同一张路网才有输出；不同路网互不相连——修路连通即合并，拆路 / 改高架 / 改轨道即断开；某张网容量不足只限该网内的建筑（局部瓶颈），其它网络不受影响。水厂 / 水塔不再按半径供水，煤电 / 风电不再按半径供电</span></div>'
     + '<div class="sub-row sub-note"><span class="sub-tip">设施可以建在分区/建筑上：建成时自动清掉分区、推倒范围内的房子（像天际线里把消防站塞进街区）</span></div>' + FAC_GROUPS.map((g) => {
     const btns = g.ids.map((key) => {
       const def = FAC_DEF.find((d) => d && d.key === key);
@@ -235,7 +236,10 @@ export function facilitySubHtml(app) {
       const hex = '#' + (def.color || def.accent).toString(16).padStart(6, '0');
       const on = app.tool === 'facility' && app.facType === def.id;
       const unit = COV_UNIT[def.cov] || '人';
-      const tip = `${def.name} · $${fmt(def.cost)} · 维护 $${def.upkeep}/天 · 覆盖半径 ${def.radius} 格${def.capacity ? ` · 容量 ${fmt(def.capacity)} ${unit}` : ''}\n可原地升级 1→${FAC_MAX_LV} 级（占地不变，每级半径 +3 格、容量 ×1.7/×2.6）\n${def.desc}`;
+      const isNetUtil = def.cov === 'power' || def.cov === 'water';
+      const tip = isNetUtil
+        ? `${def.name} · $${fmt(def.cost)} · 维护 $${def.upkeep}/天 · 容量 ${fmt(def.capacity)} ${unit}\n电/水沿道路传输（K2）：把路接到同一张路网即可联网；临街建筑自动接入；不同路网互不相连\n可原地升级 1→${FAC_MAX_LV} 级（占地不变，容量 ×1.7/×2.6）\n${def.desc}`
+        : `${def.name} · $${fmt(def.cost)} · 维护 $${def.upkeep}/天 · 覆盖半径 ${def.radius} 格${def.capacity ? ` · 容量 ${fmt(def.capacity)} ${unit}` : ''}\n可原地升级 1→${FAC_MAX_LV} 级（占地不变，每级半径 +3 格、容量 ×1.7/×2.6）\n${def.desc}`;
       const ico = iconSvg(def.key, 13);
       return `<button class="sub-btn fac${on ? ' on' : ''}" data-tool="facility" data-fac="${def.id}" title="${esc(tip)}"><span class="fi" style="background:${hex}">${ico}</span><span class="fnn">${esc(def.short || def.name)}</span><span class="fc">${fmt(def.cost)}</span></button>`;
     }).join('');

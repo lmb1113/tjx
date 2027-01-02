@@ -200,7 +200,7 @@ export class UIManager {
           <div class="wlist">
             <div class="wi"><b>1. 路网是骨架</b>按住左键拖拽修路（支路 2 车道 / 干道 4 车道 / 高速 6 车道，可斜向、可弯弧），同一路段可用另一等级覆盖切换；按 G 换吸附角度、C 切换曲线/直线 → 分区贴着路生长。</div>
             <div class="wi"><b>2. 分区会生长</b>分区细格 96×96（每模拟格 2×2、每格 4 世界单位）：只能贴着支路/干道两侧、沿街向内最多 4 个分区格深规划，高速两侧不能规划；建筑必须临街（贴路第一排）才可建造，形状随等级与道路限宽变化（1→5 级，沿街宽受车道数限制），环境与服务差会废弃。</div>
-            <div class="wi"><b>3. 服务要配套（设施必须接路才工作）</b>29 种设施 / 11 类服务，程序化白模建模。设施占地外圈（边上）必须贴着一条可通行地面道路（普通道路，非轨道/高架/隧道）才生效：未接路会挂红框「未接路 · 不工作」标牌、不提供覆盖 / 容量 / 服务车、也不能升级，在设施旁铺一条路立刻恢复。每种设施都能原地升级 1→3 级（覆盖半径 +3/+6 格、容量 ×1.7/×2.6）；查看模式点选设施 → 面板里点「升级」或按 P。</div>
+            <div class="wi"><b>3. 服务要配套（设施必须接路才工作）</b>29 种设施 / 11 类服务，程序化白模建模。设施占地外圈（边上）必须贴着一条可通行地面道路（普通道路，非轨道/高架/隧道）才生效：未接路会挂红框「未接路 · 不工作」标牌、不提供覆盖 / 容量 / 服务车、也不能升级，在设施旁铺一条路立刻恢复。每种设施都能原地升级 1→3 级（覆盖半径 +3/+6 格、容量 ×1.7/×2.6）；查看模式点选设施 → 面板里点「升级」或按 P。<b>电与水像《城市：天际线 2》一样沿道路传输</b>：可通行地面道路自带电缆/水管，临街建筑自动接入所在路网；电厂/水厂必须把路接到同一张路网才有输出；不同路网互不相连（修路连通即合并，拆路/改高架/改轨道即断开）；某张网容量不足只限该网内的建筑（局部瓶颈）。</div>
             <div class="wi"><b>4. 需求是信号</b>RCI 需求告诉你缺什么；就业、拥堵、污染、地价与幸福度会反过来影响人口迁移。</div>
             <div class="wi"><b>5. 先接通城市连接口</b>开局必须先有「城市连接口」（已购边界上的道路出口，带绿色箭头与标签）：只有连通连接口，外来人口与车流才能进出、住宅才会迁入、建筑才会生长。把道路继续修到已购范围边界会自动新增连接口（与新的外部城市建立连接）。</div>
             <div class="wi"><b>6. 买地扩容</b>世界 256×256 模拟格 = 16×16 = 256 块 16×16 地块；初始只拥有左上 3×3（48×48）。点底栏「地块」后，左键点击未购买的大格子即可购买（需与已购地块相邻，越外圈越贵），买到 256×256 全图。</div>
@@ -1339,14 +1339,32 @@ export class UIManager {
       rows.push(['道路接入', connected ? '已接入道路（正常工作）' : '未接入道路（不工作：不提供覆盖 / 容量 / 服务车，不能升级）']);
       if (!connected) rows.push(['恢复方式', '在设施占地外圈（边上，不含对角）铺一条可通行地面道路']);
       rows.push(['等级', `${lv} / ${FAC_MAX_LV} 级`]);
-      rows.push(['覆盖半径', `${st.radius} 格` + (st.next ? `（下级 ${st.next.radius} 格）` : '（已满级）')]);
-      if (def.capacity) {
-        const unit = COV_UNIT[def.cov] || '人';
-        const dem = c.util[def.cov] ? c.util[def.cov].dem : 0;
-        rows.push(['容量', `${fmt(st.capacity)} ${unit}（当前负荷 ${fmt(dem)} ${unit} · ${c.util[def.cov] ? Math.round(Math.min(1, c.util[def.cov].eff) * 100) : 100}%）`]);
-        if (st.next) rows.push(['下级容量', `+${fmt(st.next.capacity - st.capacity)} ${unit} → ${fmt(st.next.capacity)} ${unit}`]);
-      } else if (st.next) {
-        rows.push(['下级覆盖', `半径 +${st.next.radius - st.radius} 格`]);
+      // 电 / 水（K2 管网）：沿道路传输，不再按半径覆盖 → 显示联网状态与该网络容量/需求
+      const isNetUtil = def.cov === 'power' || def.cov === 'water';
+      if (isNetUtil) {
+        const un = c._utilNet;
+        const fi = c.facIdx && c.facIdx[cell] >= 0 ? c.facIdx[cell] : -1;
+        const nIdx = un && fi >= 0 ? un[def.cov].netOfFac[fi] : -1;
+        if (nIdx >= 0) {
+          const cap = un[def.cov].capOf[nIdx] || 0, dem = un[def.cov].demOf[nIdx] || 0;
+          const eff = un[def.cov].effOf[nIdx] || 0;
+          rows.push(['管网接入', `已接入道路电网/水网（该网络共 ${un.count} 张网中的 1 张）`]);
+          rows.push(['网络供需', `${fmt(dem)} / ${fmt(cap)} ${COV_UNIT[def.cov] || ''}（效率 ${Math.round(eff * 100)}%）`]);
+        } else {
+          rows.push(['管网接入', connected ? '已接路，但所在道路没有其它设施（等待联网）' : '未接入道路（不工作）']);
+        }
+        rows.push(['传输方式', '沿道路铺设（可通行地面道路 = 电缆 / 水管）；临街建筑自动接入；不同路网互不相连']);
+        rows.push(['容量', `${fmt(st.capacity)} ${COV_UNIT[def.cov] || ''}` + (st.next ? ` → ${fmt(st.next.capacity)} ${COV_UNIT[def.cov] || ''}` : '（已满级）')]);
+      } else {
+        rows.push(['覆盖半径', `${st.radius} 格` + (st.next ? `（下级 ${st.next.radius} 格）` : '（已满级）')]);
+        if (def.capacity) {
+          const unit = COV_UNIT[def.cov] || '人';
+          const dem = c.util[def.cov] ? c.util[def.cov].dem : 0;
+          rows.push(['容量', `${fmt(st.capacity)} ${unit}（当前负荷 ${fmt(dem)} ${unit} · ${c.util[def.cov] ? Math.round(Math.min(1, c.util[def.cov].eff) * 100) : 100}%）`]);
+          if (st.next) rows.push(['下级容量', `+${fmt(st.next.capacity - st.capacity)} ${unit} → ${fmt(st.next.capacity)} ${unit}`]);
+        } else if (st.next) {
+          rows.push(['下级覆盖', `半径 +${st.next.radius - st.radius} 格`]);
+        }
       }
       rows.push(['维护', `$${st.upkeep.toLocaleString('en-US')}/天` + (st.next ? ` → $${st.next.upkeep.toLocaleString('en-US')}/天` : '')]);
       // 升级 / 扩建操作行（点击读数条按钮或按 P）

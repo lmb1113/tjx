@@ -52,16 +52,23 @@ test('设施表：29 种、按 id 索引、覆盖类别都在 COV_KEYS 内', () 
 test('同类多设施：电容量相加（煤电+风电）；公园可叠加覆盖；污水处理压低污染', () => {
   const c = flatCity();
   const coal = FAC_BY_KEY.POWER, wind = FAC_BY_KEY.CLEANPOWER;
+  // K2 管网：电力沿道路传输。connectFacility 在煤电（20,20 3×3）北侧 y=19 铺路 x=20..22
   connectFacility(c, 20, 20, 3);
   assert.equal(c.buildFacility(coal.id, 20, 20).ok, true);
   c.dirty.coverage = true; c._rebuildCoverage();
-  const coalCov = c.cov.power[I(10, 20)];
-  assert.ok(coalCov > 0, '煤电应覆盖');
-  // 风电放在煤电覆盖外
+  const coalCov = c.cov.power[I(20, 19)]; // 紧贴电厂的北侧道路格
+  assert.ok(coalCov > 0, '煤电应覆盖（沿它接入的道路）');
+  // 风电放在远处（connectFacility 在 y=3 铺路 x=4..5 → 独立网络，覆盖自己接入的路）
   connectFacility(c, 4, 4, 2);
   assert.equal(c.buildFacility(wind.id, 4, 4).ok, true);
   c.dirty.coverage = true; c._rebuildCoverage();
-  assert.equal(c.cov.power[I(4, 4)], 1, '风电应覆盖自身附近');
+  assert.equal(c.cov.power[I(4, 3)], 1, '风电应覆盖它接入的道路');
+  // 把两段路连通（y=3 从 x=4 到 20 的竖线 + x=20 从 y=3 到 19 的竖线）→ 两个电厂并入同一网络 → 容量相加
+  for (let x = 5; x <= 20; x++) c.setRoad(x, 3, 1);
+  for (let y = 4; y <= 18; y++) c.setRoad(20, y, 1);
+  c.dirty.coverage = true; c._rebuildCoverage();
+  c._computeUtilityEff();
+  assert.ok(c.util.power.sup >= 6000 + 3200 - 1, '同网络内电容量应相加');
   // 污染：风电零污染，不增加周围污染
   const polBefore = c.pollution[I(8, 8)];
   assert.equal(polBefore, 0, '清洁电源不产生污染');

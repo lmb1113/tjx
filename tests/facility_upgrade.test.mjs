@@ -99,18 +99,16 @@ test('升级带来的真实效果：覆盖半径扩大（远处格被覆盖）�
   assert.equal(wire(c, 10, 10, w.size), true, '水厂旁铺一条支路接路');
   c.dirty.coverage = true; c._rebuildCoverage();
   const st1 = facStat(w, 1), st3 = facStat(w, 3);
-  // 找一个位于 1 级半径外、3 级半径内的格子（沿 x 方向）
-  const cx = 10 + (w.size - 1) / 2;
-  const fx = Math.round(cx + st1.radius + 1.5);
-  const testX = Math.round(cx + (st1.radius + st3.radius) / 2);
-  assert.ok(c.cov.water[I(testX, 10)] === 0, '1 级时该格应在供水范围外');
+  // K2 管网：水沿道路传输（半径不再是覆盖范围）。水厂在 (10,10) 2×2，wire 在它北侧 y=9 铺路 x=10..11。
+  //   ① 覆盖：紧邻该道路的格（及道路格本身）被水网覆盖；远离道路的格不被覆盖（即使在家园半径内）
+  assert.ok(c.cov.water[I(10, 9)] > 0, '水厂接入的道路应被供水覆盖');
+  assert.ok(c.cov.water[I(10, 12)] === 0, '离道路 2 格远的地块（非临街）不被供水覆盖');
+  //   ② 升级 → 容量变大（upgradeFacility 后 dirty.coverage 需重算，容量在 _computeUtilityEff 里）
   c.money = 1e6;
-  // 必须先（升级前）确认 cov 未覆盖
   c.upgradeFacility(I(10, 10));
   c.upgradeFacility(I(10, 10));
   c.dirty.coverage = true; c._rebuildCoverage();
-  assert.ok(c.cov.water[I(testX, 10)] > 0, '3 级后该格应在供水范围内');
-  // 容量：直接检查 util.sup
+  // 容量：直接检查 util.sup（升级后 3 级水厂容量）
   for (let k = 0; k < 30; k++) { c.dwellers[I(20 + (k % 6), 20 + ((k / 6) | 0))] = 10; c.zone[I(20 + (k % 6), 20 + ((k / 6) | 0))] = 1; }
   c._computeUtilityEff();
   assert.ok(c.util.water.sup >= st3.capacity - 1, `3 级水厂供水能力应为 ${st3.capacity}（实际 ${c.util.water.sup}）`);
