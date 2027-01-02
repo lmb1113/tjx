@@ -107,15 +107,15 @@ export class UIManager {
 
       <div id="bottombar">
         <div id="bottombar-inner">
-          <button class="cat" data-cat="inspect" title="查看信息（I）：点击格子或车辆查看详情（不悬停触发）"><span class="ci">${iconSvg(CAT_ICON.inspect, 16)}</span><span class="cn">查看</span><span class="ck">I</span></button>
-          <button class="cat" data-cat="road" title="交通与路网（B）"><span class="ci">${iconSvg(CAT_ICON.road, 16)}</span><span class="cn">交通</span><span class="ck">B</span></button>
-          <button class="cat" data-cat="zone" title="分区规划（住宅 / 商业 C / 工业 V）"><span class="ci">${iconSvg(CAT_ICON.zone, 16)}</span><span class="cn">分区</span><span class="ck"></span></button>
-          <button class="cat" data-cat="facility" title="服务设施"><span class="ci">${iconSvg(CAT_ICON.facility, 16)}</span><span class="cn">设施</span><span class="ck"></span></button>
-          <button class="cat" data-cat="transit" title="公共交通（4/5/6/7/8）"><span class="ci">${iconSvg(CAT_ICON.transit, 16)}</span><span class="cn">公交</span><span class="ck">4-8</span></button>
-          <button class="cat" data-cat="land" title="购买地块 / 扩容地图"><span class="ci">${iconSvg(CAT_ICON.land, 16)}</span><span class="cn">地块</span><span class="ck"></span></button>
-          <button class="cat" data-cat="terrain" title="地形编辑：抬高 / 降低 / 整平"><span class="ci">${iconSvg(CAT_ICON.terrain, 16)}</span><span class="cn">地形</span><span class="ck"></span></button>
-          <button class="cat" data-cat="policy" title="城市政策：全城级开关（税收/环境/发展）"><span class="ci">${iconSvg(CAT_ICON.policy, 16)}</span><span class="cn">政策</span><span class="ck"></span></button>
-          <button class="cat" data-cat="demolish" title="拆除（推土机）"><span class="ci">${iconSvg(CAT_ICON.demolish, 16)}</span><span class="cn">拆除</span><span class="ck"></span></button>
+          <button class="cat" data-cat="inspect" title="查看信息：点击格子或车辆查看详情（不悬停触发）"><span class="ci">${iconSvg(CAT_ICON.inspect, 16)}</span><span class="cn">查看</span></button>
+          <button class="cat" data-cat="road" title="交通与路网"><span class="ci">${iconSvg(CAT_ICON.road, 16)}</span><span class="cn">交通</span></button>
+          <button class="cat" data-cat="zone" title="分区规划（住宅 / 商业 / 工业）"><span class="ci">${iconSvg(CAT_ICON.zone, 16)}</span><span class="cn">分区</span></button>
+          <button class="cat" data-cat="facility" title="服务设施"><span class="ci">${iconSvg(CAT_ICON.facility, 16)}</span><span class="cn">设施</span></button>
+          <button class="cat" data-cat="transit" title="公共交通"><span class="ci">${iconSvg(CAT_ICON.transit, 16)}</span><span class="cn">公交</span></button>
+          <button class="cat" data-cat="land" title="购买地块 / 扩容地图"><span class="ci">${iconSvg(CAT_ICON.land, 16)}</span><span class="cn">地块</span></button>
+          <button class="cat" data-cat="terrain" title="地形编辑：抬高 / 降低 / 整平"><span class="ci">${iconSvg(CAT_ICON.terrain, 16)}</span><span class="cn">地形</span></button>
+          <button class="cat" data-cat="policy" title="城市政策：全城级开关（税收/环境/发展）"><span class="ci">${iconSvg(CAT_ICON.policy, 16)}</span><span class="cn">政策</span></button>
+          <button class="cat" data-cat="demolish" title="拆除（推土机）"><span class="ci">${iconSvg(CAT_ICON.demolish, 16)}</span><span class="cn">拆除</span></button>
         </div>
       </div>
 

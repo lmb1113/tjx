@@ -226,8 +226,7 @@ export class App {
       if (e.key === 'Shift') this.shiftDown = true;
       if (e.key === 'Alt') this.altDown = true;
       const k = e.key.toLowerCase();
-      if (k === 'b') this.setTool('road');
-      else if (k === '1') this.setTool('road', { roadType: 1 });
+      if (k === '1') this.setTool('road', { roadType: 1 });
       else if (k === '2') this.setTool('road', { roadType: 2 });
       else if (k === '3') this.setTool('road', { roadType: 3 });
       // 注意：R / F 已分配给相机俯仰（R 俯视、F 仰视），不再作为分区/设施工具切换键；
@@ -246,15 +245,10 @@ export class App {
       else if (k === 'k') this.setTool('nodeedit');
       else if (k === 'p') this.upgradeSelectedFacility();
       else if (k === 'r' && this.tool === 'interchange') { this.rotateInterchange(1); }
-      else if (k === '4') this.setTransitTool('bus');
-      else if (k === '5') this.setTransitTool('taxi');
-      else if (k === '6') this.setTransitTool('metro');
-      else if (k === '7') this.setTransitTool('rail');
-      else if (k === '8') this.setTransitTool('freight');
-      else if (k === 'i' || k === 'escape') {
+      else if (k === 'escape') {
         if (this.tool === 'route' && this._routeStops.length) { this._cancelRoute(); }
         else if (this._drag) { this._cancelDrag(); }
-        else if (k === 'escape' && (this._selVehicleId >= 0 || this.ui._inspectCell >= 0 || this.ui._inspectVehicleId >= 0)) { this.closeInspect(); }
+        else if (this._selVehicleId >= 0 || this.ui._inspectCell >= 0 || this.ui._inspectVehicleId >= 0) { this.closeInspect(); }
         else this.setTool('inspect');
       }
       else if (k === 'enter' && this.tool === 'route') { e.preventDefault(); this._finishRoute(); }
