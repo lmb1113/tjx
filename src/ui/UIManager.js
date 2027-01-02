@@ -418,8 +418,24 @@ export class UIManager {
         app.city.speed = +btn.dataset.sp;
         app.city.paused = false;
         this.syncSpeed();
+      } else if (btn.dataset.drawmode !== undefined) {
+        app.setDrawMode(btn.dataset.drawmode);
+        this.syncTool();
+      } else if (btn.dataset.guide !== undefined) {
+        app.roadGuideDir = +btn.dataset.guide;
+        app._roadCacheKey = null;
+        this.syncTool();
+        this.toast('辅助方向', app.roadGuideDir === 0 ? '对齐到 0° / 90°（横平竖直）' : `对齐到 ${app.roadGuideDir}° / ${app.roadGuideDir + 90}°`, 'info', 1500);
+      } else if (btn.dataset.roadoneway !== undefined) {
+        const v = +btn.dataset.roadoneway;
+        app.roadOneWay = v;
+        if (app.drawMode === 'oneway') app.drawMode = app.roadStraightMode ? 'straight' : 'curve';
+        this.syncTool();
+        this.toast('新路单行', v === 0 ? '新路双向' : `新铺的路设单行：${{ 1: '向北 ↑', 2: '向东 →', 4: '向南 ↓', 8: '向西 ←' }[v]}`, 'info', 1500);
       } else if (btn.dataset.curve !== undefined) {
         app.roadStraightMode = btn.dataset.curve === '0';
+        app.drawMode = app.roadStraightMode ? 'straight' : 'curve';
+        if (app.drawMode !== 'oneway') app.roadOneWay = 0;
         this.syncTool();
       } else if (btn.dataset.snap !== undefined) {
         app.roadSnap = +btn.dataset.snap;
@@ -714,8 +730,11 @@ export class UIManager {
     if (curEl) {
       const rd = app.tool === 'road' ? ROAD_DEF[app.roadType] : null;
       const icNow = interchangeList().find((x) => x.key === (app.interchangeKey || 'roundabout'));
+      const dmTxt = app.tool === 'road'
+        ? (app.roadDrawMode === 'oneway' ? ' · 单行道' : (app.roadDrawMode === 'straight' || app.roadStraightMode ? ' · 直线' : ' · 曲线'))
+        : '';
       const tn = { signal: '红绿灯', nodeedit: '节点编辑', oneway: '单行道', laneedit: '车道', interchange: icNow ? `立交 · ${icNow.name} ${((app.interchangeRot | 0) % 4) * 90}°` : '立交' }[app.tool] || '';
-      curEl.textContent = rd ? `${rd.name}${app.roadElev ? ` · 高架 ${app.roadElev} 级` : ''}` : tn;
+      curEl.textContent = rd ? `${rd.name}${app.roadElev ? ` · 高架 ${app.roadElev} 级` : ''}${dmTxt}` : tn;
       curEl.style.display = curEl.textContent ? '' : 'none';
     }
     this._subbar.querySelectorAll('.sub-btn').forEach((b) => {
@@ -729,6 +748,9 @@ export class UIManager {
       else if (b.dataset.brush) on = +b.dataset.brush === app.brush;
       else if (b.dataset.snap !== undefined) on = +b.dataset.snap === app.roadSnap;
       else if (b.dataset.curve !== undefined) on = (b.dataset.curve === '0') === !!app.roadStraightMode;
+      else if (b.dataset.drawmode !== undefined) on = (app.roadDrawMode || (app.roadStraightMode ? 'straight' : 'curve')) === b.dataset.drawmode;
+      else if (b.dataset.guide !== undefined) on = (app.roadGuideDir | 0) === +b.dataset.guide;
+      else if (b.dataset.roadoneway !== undefined) on = (app.roadDrawMode || 'curve') !== 'oneway' && (app.roadOneWay | 0) === +b.dataset.roadoneway;
       else if (b.dataset.elev !== undefined) on = +b.dataset.elev === (app.roadElev | 0);
       else if (b.dataset.align !== undefined) on = (b.dataset.align === '1') === (app.roadAlign !== false);
       else if (b.dataset.lensnap !== undefined) on = +b.dataset.lensnap === (app.roadLenSnap | 0);
@@ -1559,10 +1581,13 @@ export class UIManager {
     }
     const targetLen = app._roadRoute ? app._roadRoute.cells.length : Math.max(1, Math.round(len));
     const curves = !straight && Math.abs(bulge || 0) >= 0.022;
-    const bdeg = curves ? ` · 弧 ${(Math.abs(bulge) * 180).toFixed(0)}° ${bulge > 0 ? '左' : '右'}弯` : '';
+    // 圆弧总转角：矢高比 bulge = tan(θ/4) → θ = 4·atan(bulge)（整条弧从起点切线转到终点切线的角度，度）
+    const arcDeg = curves ? (4 * Math.atan(Math.abs(bulge)) * 180 / Math.PI) : 0;
+    const bdeg = curves ? ` · 弧 ${arcDeg.toFixed(0)}° ${bulge > 0 ? '左' : '右'}弯` : '';
     const tags = [];
     if (opts.align) tags.push('对齐');
     if (opts.lenSnap) tags.push('长度吸附');
+    if (opts.oneWay) tags.push('单行·' + ({ 1: '北↑', 2: '东→', 4: '南↓', 8: '西←' }[opts.oneWay] || ''));
     if (opts.snapKind === 'junction') tags.push('起笔·路口');
     else if (opts.snapKind === 'endpoint') tags.push('起笔·端点');
     else if (opts.snapKind === 'corner') tags.push('起笔·拐角');
@@ -1574,7 +1599,7 @@ export class UIManager {
       ? `<div class="rr-line">纵坡：${gr.tunnel ? `<span style="color:#93c5fd">隧道 ${gr.tunnel} 格</span> · ` : ''}${gr.cut ? `削方 ${gr.cut} 格` : ''}${gr.cut && gr.fill ? ' · ' : ''}${gr.fill ? `填方 ${gr.fill} 格` : ''}${gr.tunnel ? ` · 隧道加价 $${(gr.tunnel * 2600).toLocaleString()}` : ''}</div>`
       : '';
     el.innerHTML = `
-      <div class="rr-angle"><b>${d}°</b><span>${arrow}</span>${(snapStep && !opts.align) ? `<em>吸附 ${snapStep}°</em>` : `<em>${opts.align ? '平行/垂直对齐' : '自由'}</em>`}</div>
+      <div class="rr-angle"><b>${d}°</b><span>${arrow}</span>${(snapStep && !opts.align) ? `<em>吸附 ${snapStep}°</em>` : `<em>${opts.align ? '平行/垂直对齐' : (opts.mode === 'oneway' ? '单行道' : (opts.mode === 'straight' ? '直线' : '自由'))}</em>`}</div>
       <div class="rr-line">路线 <b>${targetLen}</b> 格（约 ${(len * 0.08).toFixed(2)} km）${curves ? bdeg : ''}${elev ? ` · <span style="color:#ffd166">高架 ${elev} 级 (+${elev * 3} 单位${elev > 1 ? ' · 坡道需 +3 引桥过渡' : ''})</span>` : ''}${ev.upgrade ? ` · 升级 ${ev.upgrade} 格` : ''}${blocked}</div>
       <div class="rr-line ${costCls}">费用 <b>$${ev.cost.toLocaleString()}</b>${ev.add ? ` · 新建 ${ev.add} 格` : ''}${ev.upgrade ? ` · 升级 ${ev.upgrade} 格` : ''}</div>
       ${gradeLine}

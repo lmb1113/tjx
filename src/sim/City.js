@@ -1016,6 +1016,96 @@ export class City {
     return { ok: true, dir: d };
   }
 
+  /**
+   * 画路 / 整段单行（K2 风格）：给某格设单行方向，自动适配：
+   *   · 双向 2 车道及以上：直接设 d（方向必须在该格有路臂）
+   *   · 1 车道（小巷 / 步行街）：默认不能单行（超车/让行）—— 但「画路后沿行进方向自动单行」时
+   *     允许把行驶方向设为「在该格有路臂的 **反向** 或反向对向」…… 具体：
+   *       若 d 在该格没有路臂、但 d 的对向（d^1，N↔S、E↔W 的位对）有路臂 → 1 车道沿路改向为 d 对向？不——
+   *       1 车道单行：车辆沿道路轴线单向行驶，方向取「该格在该轴上有路臂的那一侧」；
+   *       规则：1 车道格设 d 时，若 (roadMask & d) 有臂 → 直接用 d；
+   *             否则若对向有臂 → 用对向（沿路走向一致，只是方向反了，无法单向跨过整段 → 拒绝并提示「反向」）。
+   *   · 路口（≥3 臂）：单行方向只能指向一个臂 —— 多向路口设单行会限制转弯，允许但做提示？K2 允许路口单行。
+   *     → 这里允许（只要该方向有路臂）。
+   *   · 轨道：拒绝。
+   * 返回 { ok, dir, auto: 'flipped'|'', reason }
+   */
+  setRoadDirAuto(x, y, dir) {
+    if (!this.inb(x, y)) return { ok: false, reason: '超出地图' };
+    const i = y * GRID + x;
+    const t = this.road[i];
+    if (!t) return { ok: false, reason: '这里没有道路' };
+    const def = ROAD_DEF[t];
+    let d = dir | 0;
+    if (!(d === 1 || d === 2 || d === 4 || d === 8)) d = 0;
+    if (def && def.track) return { ok: false, reason: `${def.name}不支持单行设置（轨道为双向）` };
+    if (!d) {
+      if (this.roadDir[i] === 0) return { ok: false, reason: '' };
+      this.roadDir[i] = 0; this.dirty.graph = true;
+      return { ok: true, dir: 0 };
+    }
+    const m = this.roadMask[i] || 0;
+    let auto = '';
+    if (!(m & d)) {
+      // 该方向没有路臂：1 车道道路沿路走向可以翻转方向（两端相对），2+ 车道说明方向与道路走向不符 → 拒绝
+      const opp = d === 1 ? 4 : d === 4 ? 1 : d === 2 ? 8 : 2;
+      if (def && def.lanes <= 1 && (m & opp)) { d = opp; auto = 'flipped'; }
+      else return { ok: false, reason: '这个方向没有道路连接，不能设为单行方向' };
+    }
+    if (this.roadDir[i] === d) return { ok: false, reason: '' };
+    this.roadDir[i] = d;
+    this.dirty.graph = true;
+    return { ok: true, dir: d, auto };
+  }
+
+  /**
+   * 路段（整段）单行 / 车道：从 (x,y) 出发沿同轴相邻道路（同类型、同高度、非轨道）找出「一段」
+   *   （两端到路口 / 端头 / 类型变化 / 转弯 为止），返回该段所有格 [[x,y],...]（含起点，按 x 或 y 递增排序）。
+   *   用于「单行道 / 车道」工具点击一段路：一键设整段（K2 风格）。
+   */
+  roadSegmentAt(x, y) {
+    if (!this.inb(x, y)) return null;
+    const i = y * GRID + x;
+    const t = this.road[i];
+    if (!t || isTrackRoad(t)) return null;
+    const e0 = this.roadElev ? (this.roadElev[i] | 0) : 0;
+    const m = this.roadMask[i] || 0;
+    const hz = (m & 2) || (m & 8), vt = (m & 1) || (m & 4);
+    // 方向：优先取更长的臂；只有一轴有臂时取该轴
+    const axis = (hz && vt) ? ((m & 2) ? 0 : 1) : (hz ? 0 : vt ? 1 : (this.roadRender && this.roadRender[i] === 2 ? 1 : 0));
+    const key = (j) => `${this.road[j]}|${this.roadElev ? (this.roadElev[j] | 0) : 0}`;
+    const k0 = key(i);
+    const step = axis === 0 ? 1 : GRID;
+    const out = [[x, y]];
+    const same = (j) => {
+      if (j < 0 || j >= N || !this.road[j] || isTrackRoad(this.road[j])) return false;
+      if (key(j) !== k0) return false;
+      const mj = this.roadMask[j] || 0;
+      // 该轴方向上有臂才算连续
+      return axis === 0 ? ((mj & 2) || (mj & 8)) : ((mj & 1) || (mj & 4));
+    };
+    for (const s of [-1, 1]) {
+      let j = i;
+      let guard = 0;
+      while (guard++ < 512) {
+        const n = j + s * step;
+        // 跨行/列保护
+        if (axis === 0) { if (n < 0 || n >= N || ((n / GRID) | 0) !== y) break; }
+        else { if (n < 0 || n >= N || (n % GRID) !== x) break; }
+        if (!same(n)) break;
+        // 遇到路口（在轴上仍直通、但另一轴也有臂）则把路口格算入本段并停止
+        const mn = this.roadMask[n] || 0;
+        const other = axis === 0 ? ((mn & 1) || (mn & 4)) : ((mn & 2) || (mn & 8));
+        out.push([n % GRID, (n / GRID) | 0]);
+        j = n;
+        if (other) break;
+      }
+    }
+    if (out.length <= 1) return { cells: out, axis, type: t };
+    if (axis === 0) out.sort((a, b) => a[0] - b[0]); else out.sort((a, b) => a[1] - b[1]);
+    return { cells: out, axis, type: t };
+  }
+
   /** 设置某格道路的车道数覆盖：lanes = 0 恢复类型默认；1..8 手动设置（不能超过类型上限 +2） */
   setRoadLanes(x, y, lanes) {
     if (!this.inb(x, y)) return { ok: false, reason: '超出地图' };
@@ -2878,16 +2968,19 @@ export class City {
     return Math.max(0.25, Math.min(4, f));
   }
 
-  /** 单行规则：从 a 格驶向相邻的 b 格是否允许（a/b 都必须允许沿 a→b 方向通行） */
+  /**
+   * 单行规则：从 a 格驶向相邻的 b 格是否允许（K2 风格：单行只约束「驶出格」，不要求驶入格也同向）。
+   *   · 单行格（roadDir≠0）只允许沿它的方向驶出：dir[a] && dir[a] !== d → 禁
+   *   · 单行格可以被从任意方向驶入（路口 / 对向单行汇入 → 允许）
+   *   注意：旧实现要求「两格都同向」会把路口接入 / 两条单行衔接都掐断。
+   */
   _canTravel(a, b) {
     const dir = this.roadDir;
     if (a >= N || b >= N) return true; // 跨线桥面节点无单行/车道覆盖
-    if (!dir || (!dir[a] && !dir[b])) return true;
+    if (!dir || !dir[a]) return true;
     const d = b === a + 1 ? 2 : b === a + GRID ? 4 : b === a - 1 ? 8 : b === a - GRID ? 1 : 0;
     if (!d) return true;
-    if (dir[a] && dir[a] !== d) return false;
-    if (dir[b] && dir[b] !== d) return false;
-    return true;
+    return dir[a] === d;
   }
 
   _rebuildGraph() {

@@ -693,6 +693,10 @@ export class WorldView {
     this.nodePreview = new THREE.Group();
     this.nodePreview.visible = false;
     this.scene.add(this.nodePreview);
+    // 选中路段高亮（单行道 / 车道工具点一段路）：整段格子描边
+    this.segHighlight = new THREE.Group();
+    this.segHighlight.visible = false;
+    this.scene.add(this.segHighlight);
 
     // 选中框
     this.selectBox = new THREE.LineSegments(
@@ -3053,11 +3057,66 @@ export class WorldView {
       l2.renderOrder = 9;
       this.roadPreview.add(l2);
     }
+    // 单行道预览：沿路线每隔 3 个采样点画一枚方向箭头（亮黄三角，指向 route.direction 的方位：1 N / 2 E / 4 S / 8 W）
+    if (route.direction) {
+      const dm = (route.direction === 1 || route.direction === 2 || route.direction === 4 || route.direction === 8) ? route.direction : 0;
+      if (dm) {
+        const yaw = dm === 1 ? Math.PI : dm === 2 ? Math.PI / 2 : dm === 4 ? 0 : -Math.PI / 2;
+        const arrowMat = new THREE.MeshBasicMaterial({ color: 0xffd23f, transparent: true, opacity: 0.95, depthWrite: false });
+        const arrowGeo = new THREE.ConeGeometry(0.55, 1.15, 3);
+        arrowGeo.rotateX(Math.PI / 2);
+        for (let s = 0; s < V.length; s += 3) {
+          const [vx, vz] = V[s];
+          const a = new THREE.Mesh(arrowGeo, arrowMat);
+          a.position.set(vx, gh(vx, vz) + capH + 0.1 + yBase, vz);
+          a.rotation.y = yaw;
+          a.renderOrder = 9;
+          this.roadPreview.add(a);
+        }
+      }
+    }
     this.roadPreview.visible = true;
   }
 
   clearRoadPreview() {
     this.roadPreview.visible = false;
+  }
+
+  /**
+   * 选中路段高亮（单行道 / 车道工具点一段路后）：把该段所有格描一圈亮黄色边框（贴路面高度）。
+   *   cells: [[x,y], ...] 或 null/[] 清除
+   */
+  setSegHighlight(cells) {
+    const g = this.segHighlight;
+    if (!g) return;
+    while (g.children.length) {
+      const ch = g.children.pop();
+      ch.geometry && ch.geometry.dispose && ch.geometry.dispose();
+      ch.material && ch.material.dispose && ch.material.dispose();
+    }
+    if (!cells || !cells.length) { g.visible = false; return; }
+    const c = this.city;
+    for (const [x, y] of cells) {
+      const i = y * GRID + x;
+      if (!c.road[i]) continue;
+      const e = c.roadElev ? (c.roadElev[i] | 0) : 0;
+      const gy = e ? this.groundY(i) + e * ELEV_H : (c.roadDeck && c.roadDeck[i] > -900 ? c.roadDeck[i] : this.groundY(i));
+      const w = ROAD_DEF[c.road[i]] ? ROAD_DEF[c.road[i]].width + 0.5 : 4;
+      const geo = new THREE.BufferGeometry();
+      const h = w / 2;
+      const cx = (x - GRID / 2 + 0.5) * CELL, cz = (y - GRID / 2 + 0.5) * CELL;
+      const yy = gy + ROAD_LIFT + 0.16;
+      const pts = [
+        cx - h, yy, cz - h, cx + h, yy, cz - h, cx + h, yy, cz - h,
+        cx + h, yy, cz + h, cx + h, yy, cz + h, cx - h, yy, cz + h,
+        cx - h, yy, cz + h, cx - h, yy, cz - h,
+      ];
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
+      const line = new THREE.LineSegments(geo, new THREE.LineBasicMaterial({ color: 0xffd23f, transparent: true, opacity: 0.95 }));
+      line.renderOrder = 9;
+      g.add(line);
+    }
+    g.visible = g.children.length > 0;
   }
 
   /** 悬停导引：按住拖拽即开始画路；从起点格沿吸附方向显示虚线导引与终点圈 */

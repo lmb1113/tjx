@@ -160,12 +160,12 @@ export function buildLaneGraph(city) {
           if (ax === oa) { if (!(overMask[i] & BIT[dout])) continue; }
           else { if (!(mask[i] & BIT[dout])) continue; }
         }
-        // 单行道：从 i 驶向 j 必须同时满足 i/j 的单行方向（否则禁止这条边）；
-        // 双层交叉格的桥面层不受地面层单行方向约束
+        // 单行道（K2 语义）：单行只约束「驶出格 i」——i 是单行且方向不是 dout → 禁止这条边；
+        // 驶入单行格（j 是单行）不限制（从路口/对向汇入允许）。双层交叉格的桥面层不受地面层单行约束
         if (city.roadDir) {
           const bit = BIT[dout];
-          const oi = onOverAt(city, i, dout), oj = onOverAt(city, j, dout);
-          if ((!oi && city.roadDir[i] && city.roadDir[i] !== bit) || (!oj && city.roadDir[j] && city.roadDir[j] !== bit)) continue;
+          const oi = onOverAt(city, i, dout);
+          if (!oi && city.roadDir[i] && city.roadDir[i] !== bit) continue;
         }
         const to = j * 4 + dout;
         if (!nodeOk[to]) continue;
@@ -293,8 +293,8 @@ export function findRoadRoute(city, from, to, opts = {}) {
     if (!road[j] || !cm(j) || isTrackRoad(road[j])) continue;
     if (city.roadDir) {
       const bit = BIT[dout];
-      const of = onOverAt(city, from, dout), oj = onOverAt(city, j, dout);
-      if ((!of && city.roadDir[from] && city.roadDir[from] !== bit) || (!oj && city.roadDir[j] && city.roadDir[j] !== bit)) continue;
+      const of = onOverAt(city, from, dout);
+      if (!of && city.roadDir[from] && city.roadDir[from] !== bit) continue;
     }
     const to_n = j * 4 + dout;
     if (!nodeOk[to_n]) continue;
@@ -2177,8 +2177,8 @@ export class TrafficSystem {
       const n = ny * GRID + nx;
       if (!okCell(n)) continue;
       if (c.roadDir) {
-        const oc = onOverAt(c, cur, d), on = onOverAt(c, n, d);
-        if ((!oc && c.roadDir[cur] && c.roadDir[cur] !== BIT[d]) || (!on && c.roadDir[n] && c.roadDir[n] !== BIT[d])) continue;
+        const oc = onOverAt(c, cur, d);
+        if (!oc && c.roadDir[cur] && c.roadDir[cur] !== BIT[d]) continue;
       }
       // n 前方（除 cur 外）是否还有路？没有 = 死胡同，走到 n 只能折返
       const nx2 = nx + DX[d], ny2 = ny + DY[d];

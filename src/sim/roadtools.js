@@ -1,6 +1,6 @@
 // 路网绘制工具：角度吸附、线段栅格化（4 连通阶梯）、费用预估、批量施工
 // 纯函数，不依赖 DOM / 渲染，便于单测。
-import { GRID, ROAD_DEF, ELEV, roadElevCost, isTrackRoad, GRADE, maxRampDeg } from './constants.js';
+import { GRID, CELL, ROAD_DEF, ELEV, roadElevCost, isTrackRoad, GRADE, maxRampDeg } from './constants.js';
 import { planRoadCell, routeAxes, rampConflict, layerElevOn } from './overpass.js';
 
 /** 角度吸附：把 (dx,dy) 吸附到 stepDeg 的整数倍方向，返回吸附后的单位向量与实际角度（度） */
@@ -618,6 +618,297 @@ export function planNodeMove(city, x, y, nx, ny, opts = {}) {
   }
   const cells = [[x, y], [nx, ny], ...reconnect];
   return { ok: true, type, arms, reconnect, remove: [[x, y]], target: [nx, ny], cells };
+}
+
+// ============================================================================
+// 路网绘制 · 方向与吸附纯逻辑（参考《城市：天际线 2》的修路手感）
+//   1) 平行 / 垂直 / 辅助方向对齐：不依赖格坐标路臂 → 任意角度道路（笔画）也能对齐
+//   2) 几何吸附：起笔吸到附近道路段的端点 / 拐角 / 路口 / 曲线采样点，落笔吸到附近已有道路
+//   3) 角度吸附（0/15/45/90）+ 辅助方向
+//   4) 长度吸附：把「路线总长」吸到 4 / 8 格的整数倍（不再只吸终点的直线距离）
+// ============================================================================
+
+/** 方向单位向量（度）→ {ux,uy,deg}（deg 折到 (-180,180]） */
+function unitOfDeg(deg) {
+  let d = deg;
+  while (d > 180) d -= 360;
+  while (d <= -180) d += 360;
+  const rad = (d * Math.PI) / 180;
+  return { ux: Math.cos(rad), uy: Math.sin(rad), deg: d };
+}
+
+/** 某条路在 (fx,fy) 附近可用的「参考方向」：返回 {deg, from}（deg 为度，方向线无正负）或 null */
+function refDirAt(city, fx, fy, radius = 3.5) {
+  const R = Math.max(1, radius);
+  const x0 = Math.max(0, Math.floor(fx - R)), x1 = Math.min(GRID - 1, Math.ceil(fx + R));
+  const y0 = Math.max(0, Math.floor(fy - R)), y1 = Math.min(GRID - 1, Math.ceil(fy + R));
+  let best = null, bd = 1e9;
+  // 笔画（任意角度 / 曲线）：按「点到线段距离」找最近的线段 → 用该段方向
+  //   （直线笔画只有 2 个端点采样，只看采样点距离会漏掉中段）
+  for (const st of (city.roadStrokes || [])) {
+    const p = st && st.p;
+    if (!p || p.length < 2) continue;
+    for (let k = 0; k < p.length - 1; k++) {
+      const ax = p[k][0], ay = p[k][1], bx = p[k + 1][0], by2 = p[k + 1][1];
+      const vx = bx - ax, vy = by2 - ay;
+      const l2 = vx * vx + vy * vy;
+      if (l2 < 1e-8) continue;
+      let t = ((fx - ax) * vx + (fy - ay) * vy) / l2;
+      t = Math.max(0, Math.min(1, t));
+      const d = Math.hypot(ax + vx * t - fx, ay + vy * t - fy);
+      if (d > R || d >= bd) continue;
+      bd = d;
+      best = { deg: (Math.atan2(vy, vx) * 180) / Math.PI, from: 'stroke' };
+    }
+  }
+  // 斜向 4 连通阶梯路（roadStroke 标记为 1、但 roadStrokes 里没有采样点，如斜向铺的整格路）：
+  //   用 2 邻域内这些阶梯格的整体走向（首尾格连线）当方向（45° 阶梯 → 45°）
+  {
+    const diag = [];
+    for (const st of (city.roadStrokes || [])) {
+      const cells = st && st.cells;
+      if (!cells || cells.length < 3) continue;
+      let cx = 0, cy = 0;
+      for (const [qx, qy] of cells) { cx += qx; cy += qy; }
+      cx /= cells.length; cy /= cells.length;
+      const dc = Math.hypot(cx - fx, cy - fy);
+      const half = Math.max(4, Math.hypot(cells[cells.length - 1][0] - cells[0][0], cells[cells.length - 1][1] - cells[0][1]) * 0.5);
+      if (dc > R + half) continue;
+      // 最近的一段阶梯的走向：取两端格连线
+      const ax = cells[0][0], ay = cells[0][1], bx = cells[cells.length - 1][0], by2 = cells[cells.length - 1][1];
+      if (Math.abs(bx - ax) + Math.abs(by2 - ay) < 2) continue;
+      diag.push({ deg: (Math.atan2(by2 - ay, bx - ax) * 180) / Math.PI, d: dc });
+    }
+    for (const q of diag) if (q.d < bd) { bd = q.d; best = { deg: q.deg, from: 'stroke' }; }
+  }
+  // 整格路：最近的道路格，按路臂取直行方向
+  for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+    const i = y * GRID + x;
+    if (!city.road[i] || isTrackRoad(city.road[i])) continue;
+    const d = Math.hypot(x - fx, y - fy);
+    if (d > R || d >= bd) continue;
+    // 只有笔画（斜向 / 曲线）登记的路格，其 roadMask 是 4 连通阶梯（斜向相邻格互相不连）→ 没有稳定方向：
+    //   跳过它，继续找同笔画里更远的采样点（上面的 stroke 分支已按最近采样点取了切线方向）
+    if (city.roadStroke && city.roadStroke[i] && !(city.roadMask[i] & 15)) continue;
+    const m = city.roadMask[i] || 0;
+    const arms = [];
+    if (m & 1) arms.push(-90); if (m & 2) arms.push(0); if (m & 4) arms.push(90); if (m & 8) arms.push(180);
+    if (!arms.length) {
+      const rr = city.roadRender ? city.roadRender[i] : 0;
+      if (rr === 1) arms.push(0); else if (rr === 2) arms.push(90); else continue; // 无路臂的孤立格 / 斜向阶梯格：方向不明 → 跳过
+    }
+    let deg = arms[0];
+    if (arms.length >= 2) {
+      for (let k = 0; k < arms.length; k++) {
+        const opp = ((arms[k] + 180) % 360 + 360) % 360;
+        if (arms.some((a) => ((a % 360) + 360) % 360 === opp)) { deg = arms[k]; break; }
+      }
+    }
+    bd = d;
+    best = { deg, from: 'road' };
+  }
+  // 斜向阶梯路（未登记笔画 / 阶梯格 mask=0）：对半径内的道路格做主轴（PCA）求整体走向
+  if (!best) {
+    const pts = [];
+    for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+      const i = y * GRID + x;
+      if (!city.road[i] || isTrackRoad(city.road[i])) continue;
+      if (Math.hypot(x - fx, y - fy) > R + 0.5) continue;
+      pts.push([x, y]);
+    }
+    if (pts.length >= 3) {
+      let sx2 = 0, sy2 = 0, sxy = 0, sxx = 0, syy = 0;
+      for (const [x, y] of pts) { sx2 += x; sy2 += y; }
+      const mx = sx2 / pts.length, my = sy2 / pts.length;
+      for (const [x, y] of pts) { const dx = x - mx, dy = y - my; sxx += dx * dx; syy += dy * dy; sxy += dx * dy; }
+      const ang = 0.5 * Math.atan2(2 * sxy, sxx - syy); // 主轴角度（rad）
+      const deg = (ang * 180) / Math.PI;
+      const tr = sxx + syy, det = sxx * syy - sxy * sxy;
+      const disc = Math.max(0, tr * tr / 4 - det);
+      const l1 = tr / 2 + Math.sqrt(disc), l2 = tr / 2 - Math.sqrt(disc);
+      if (l1 > 0 && l2 >= 0 && (l1 + 1e-6) / (l2 + 1e-6) > 3) best = { deg, from: 'diag' };
+    }
+  }
+  // 整格斜向路（roadStroke 标记但无采样步长，如 polylineCells 铺出的斜线）：按「roadStroke/cells 登记」找斜线整体走向
+  if (!best) {
+    for (const st of (city.roadStrokes || [])) {
+      const cells = st && st.cells;
+      if (!cells || cells.length < 4) continue;
+      let sx2 = 0, sy2 = 0, sxy = 0, sxx = 0, syy = 0;
+      let near = 0;
+      for (const [x, y] of cells) {
+        if (Math.hypot(x - fx, y - fy) > R + 3) continue;
+        sx2 += x; sy2 += y; near++;
+      }
+      if (near < 3) continue;
+      const mx = sx2 / near, my = sy2 / near;
+      for (const [x, y] of cells) {
+        if (Math.hypot(x - fx, y - fy) > R + 3) continue;
+        const dx = x - mx, dy = y - my; sxx += dx * dx; syy += dy * dy; sxy += dx * dy;
+      }
+      const ang = 0.5 * Math.atan2(2 * sxy, sxx - syy);
+      const deg = (ang * 180) / Math.PI;
+      const tr = sxx + syy, det = sxx * syy - sxy * sxy;
+      const disc = Math.max(0, tr * tr / 4 - det);
+      const l1 = tr / 2 + Math.sqrt(disc), l2 = tr / 2 - Math.sqrt(disc);
+      // 斜向阶梯（单步 45°）λ2 很小；横竖直线 λ2=0 会被上面整格路分支覆盖
+      if (l1 > 0 && (l1 + 1e-6) / (l2 + 1e-6) > 3) { best = { deg, from: 'diag' }; break; }
+    }
+  }
+  return best;
+}
+
+/**
+ * 对齐吸附（全角度）：指针方向 (dx,dy) 若靠近某个「已有路方向」的平行或垂直方向（±tol° 内）→ 吸到该方向；
+ * 否则按 stepDeg 兜底（stepDeg>0 才吸；否则保留自由方向）。
+ *   opts.tol  ：平行/垂直判定的容差（度，默认 12）
+ *   opts.extra：辅助方向数组（度），用于自定义对齐方向（不传则只用附近道路方向）
+ * 返回 { ux, uy, deg, aligned, refDeg, refFrom }：aligned=true 表示吸到了平行/垂直/辅助方向
+ */
+export function alignDirection(city, fx, fy, dx, dy, stepDeg = 0, opts = {}) {
+  const len = Math.hypot(dx, dy);
+  if (len < 1e-6) return { ux: 1, uy: 0, deg: 0, aligned: false, refDeg: null, refFrom: '' };
+  const rawDeg = (Math.atan2(dy, dx) * 180) / Math.PI;
+  const tol = opts.tol !== undefined ? opts.tol : 12;
+  const cands = [];
+  // 附近已有道路的方向（任意角度：斜路 / 曲线笔画）→ 平行 / 垂直都算候选
+  const ref = refDirAt(city, fx, fy, opts.radius || 3.5);
+  if (ref) {
+    cands.push({ deg: ref.deg, from: ref.from });
+    cands.push({ deg: ref.deg + 90, from: ref.from });
+  }
+  if (Array.isArray(opts.extra) && opts.extra.length) {
+    for (const e of opts.extra) if (Number.isFinite(e)) { cands.push({ deg: e, from: 'extra' }); cands.push({ deg: e + 90, from: 'extra' }); }
+  }
+  let pick = null, bd = 1e9;
+  for (const c of cands) {
+    // 方向线无正负（0° 与 180° 同线）：按 mod 180 比较，最小夹角范围 [0, 90]
+    let d = ((c.deg - rawDeg) % 180 + 180) % 180;
+    if (d > 90) d = 180 - d;
+    if (d < bd) { bd = d; pick = { deg: c.deg, from: c.from }; }
+  }
+  if (pick && bd <= tol) {
+    const u = unitOfDeg(pick.deg);
+    return { ...u, aligned: true, refDeg: pick.deg, refFrom: pick.from };
+  }
+  if (stepDeg > 0) {
+    const u = unitOfDeg(Math.round(rawDeg / stepDeg) * stepDeg);
+    return { ...u, aligned: false, refDeg: null, refFrom: '' };
+  }
+  const u = unitOfDeg(rawDeg);
+  return { ...u, aligned: false, refDeg: null, refFrom: '' };
+}
+
+/**
+ * 几何吸附（起笔 / 落笔）：给定指针格坐标 (fx,fy) 与半径：
+ *   - 先看最近的点状目标（已有路段的端点 / 拐角 / 路口；曲线路采样点）：{x,y,kind:'endpoint'|'corner'|'junction'|'stroke'}
+ *   - 再看最近的道路段（投影到轴线 / 笔画线段）：{x,y,kind:'segment', deg}
+ *   - 都没有 → {hit:false}
+ */
+export function snapGeom(city, fx, fy, radius = 2.2, opts = {}) {
+  const R = Math.max(0.5, radius);
+  const segOnly = !!opts.segment;
+  const includeStroke = opts.includeStroke !== false;
+  let bestPt = null, bestSeg = null;
+  // 1) 整格路点目标（端点/路口/拐角）——复用 snapToRoadNet 的节点判定与优先级
+  if (!segOnly) {
+    const sn = snapToRoadNet(city, fx, fy, R, { nodesOnly: true, includeStroke: false });
+    if (sn.hit) bestPt = { hit: true, x: sn.x, y: sn.y, kind: sn.kind, dist: Math.hypot(sn.x - fx, sn.y - fy), cell: sn.cell };
+  }
+  // 2) 曲线 / 直线笔画：最近采样点（点）与最近线段（投影）
+  if (includeStroke) {
+    for (const st of (city.roadStrokes || [])) {
+      const p = st && st.p;
+      if (!p || p.length < 2) continue;
+      for (let k = 0; k < p.length; k++) {
+        const d = Math.hypot(p[k][0] - fx, p[k][1] - fy);
+        if (d <= R && (!bestPt || d < bestPt.dist)) {
+          bestPt = { hit: true, x: p[k][0], y: p[k][1], kind: 'stroke', dist: d, cell: Math.round(p[k][1]) * GRID + Math.round(p[k][0]) };
+        }
+      }
+      for (let k = 0; k < p.length - 1; k++) {
+        const ax = p[k][0], ay = p[k][1], bx = p[k + 1][0], by2 = p[k + 1][1];
+        const vx = bx - ax, vy = by2 - ay;
+        const l2 = vx * vx + vy * vy;
+        if (l2 < 1e-8) continue;
+        let t = ((fx - ax) * vx + (fy - ay) * vy) / l2;
+        t = Math.max(0, Math.min(1, t));
+        const qx = ax + vx * t, qy = ay + vy * t;
+        const d = Math.hypot(qx - fx, qy - fy);
+        if (d <= R && (!bestSeg || d < bestSeg.dist)) {
+          bestSeg = { hit: true, x: qx, y: qy, kind: 'segment', deg: (Math.atan2(vy, vx) * 180) / Math.PI, dist: d };
+        }
+      }
+    }
+  }
+  // 3) 整格路：把指针投影到最近一条轴线上
+  if (opts.segment !== false && !opts.nodesOnly) {
+    const x0 = Math.max(0, Math.floor(fx - R)), x1 = Math.min(GRID - 1, Math.ceil(fx + R));
+    const y0 = Math.max(0, Math.floor(fy - R)), y1 = Math.min(GRID - 1, Math.ceil(fy + R));
+    for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+      const i = y * GRID + x;
+      if (!city.road[i] || isTrackRoad(city.road[i])) continue;
+      const m = city.roadMask[i] || 0;
+      const hz = (m & 2) || (m & 8); const vt = (m & 1) || (m & 4);
+      const cand = [];
+      if (hz || (!hz && !vt)) cand.push([Math.max(x - 0.5, Math.min(x + 0.5, fx)), y, 0]);
+      if (vt) cand.push([x, Math.max(y - 0.5, Math.min(y + 0.5, fy)), 90]);
+      for (const [qx, qy, deg] of cand) {
+        const d = Math.hypot(qx - fx, qy - fy);
+        if (d <= R * 0.75 && (!bestSeg || d < bestSeg.dist)) bestSeg = { hit: true, x: qx, y: qy, kind: 'segment', deg, dist: d };
+      }
+    }
+  }
+  if (bestPt) return bestPt;
+  if (bestSeg) return bestSeg;
+  return { hit: false };
+}
+
+/**
+ * 长度吸附（沿方向）：把总长 t 吸到 step 的整数倍，返回吸附后的终点。
+ */
+export function snapLengthPt(sx, sy, ux, uy, t, step) {
+  let tt = snapLength(t, step);
+  let ex = Math.max(0, Math.min(GRID - 1, sx + ux * tt));
+  let ey = Math.max(0, Math.min(GRID - 1, sy + uy * tt));
+  return { ex, ey, len: Math.hypot(ex - sx, ey - sy) };
+}
+
+/**
+ * 曲线弯弧（Curve 模式，K2 手感）：
+ *   弦 = 起笔 → 当前指针（指针就是终点本身；不松手继续弯：指针沿弦方向前进 = 拉长直线，指针偏离弦线 = 弯成弧）。
+ *   指针到直线「起笔→落笔基准」的垂直距离 = 弓高 → 矢高比（bulge = 弓高 / 弦长，夹在 ±0.48）。
+ *   死区：垂直距离小于约 2.2 个世界单位（0.28 格）视为直线（不弯）。
+ *   返回 { bulge, ok }：bulge = 0 表示直；> 0 向左弯（网格 y 向下时为正法线侧）。
+ *   opts.limit：可选，弦长上限（超过后按上限算，避免贴边拉太长时把弧压平）
+ */
+export function curveBulge(sx, sy, bx, by, mx, my, minChord = 1.6, opts = {}) {
+  const c = Math.hypot(bx - sx, by - sy);
+  if (c < minChord) return { bulge: 0, ok: false };
+  // 垂距（有符号）：(M - S) 在 A→B 左法线方向的投影；这里直接在指针位置上算
+  const dx = bx - sx, dy = by - sy;
+  const nx = -dy / c, ny = dx / c;
+  const perp = (mx - sx) * nx + (my - sy) * ny; // 有符号垂距（格）
+  const dead = 0.28; // 0.28 格 ≈ 2.2 世界单位
+  if (Math.abs(perp) < dead) return { bulge: 0, ok: true };
+  // 夹在 ±MIN(|c|*0.48, 6.5 格)：太长的弦不要弯成夸张的圆
+  const maxPerp = Math.min(c * 0.48, opts.maxPerp || 6.5);
+  const sgn = perp > 0 ? 1 : -1;
+  const clamped = Math.min(maxPerp, Math.abs(perp));
+  const mag = Math.max(0, clamped - dead) * (0.48 / Math.max(0.05, maxPerp - dead));
+  return { bulge: sgn * Math.min(0.48, mag), ok: true };
+}
+
+/**
+ * 路线长度 → 是否触发「总长吸附」：吸附时终点沿方向平移 (snapLen - len)。
+ * 返回新的终点 {ex, ey}（沿单位向量 ux,uy 从起点量 snapLen）
+ */
+export function snapTotalLength(sx, sy, ux, uy, len, step) {
+  if (!(step > 0)) return { ex: sx + ux * len, ey: sy + uy * len, len };
+  const t = snapLength(len, step);
+  const cl = (v) => Math.max(0, Math.min(GRID - 1, v));
+  const ex = cl(sx + ux * t), ey = cl(sy + uy * t);
+  return { ex, ey, len: Math.hypot(ex - sx, ey - sy) };
 }
 
 /**

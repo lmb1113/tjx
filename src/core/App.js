@@ -11,11 +11,23 @@ import { City, parcelOfMap, parcelRect, parcelPriceForRing } from '../sim/City.j
 import { applyPreset } from '../sim/preset.js';
 import { planInterchange, applyInterchange, interchangeList } from '../sim/interchange.js';
 import { WorldView } from '../render/WorldView.js';
-import { snapDirection, snapEndpoint, rasterizeLine, evaluateRoute, commitRoute, arcPoints, arcCells, bulgeFromPointer, freeEndpoint, polylineCells, polylineLength, snapToRoadNet, snapLength, snapToAlign, nearbyRoadDirection, roadCellKind, planNodeMove, moveRoadNode, routeErrorSummary, ROUTE_REASON } from '../sim/roadtools.js';
+import { snapDirection, snapEndpoint, rasterizeLine, evaluateRoute, commitRoute, arcPoints, arcCells, bulgeFromPointer, freeEndpoint, polylineCells, polylineLength, snapToRoadNet, snapLength, snapToAlign, nearbyRoadDirection, roadCellKind, planNodeMove, moveRoadNode, routeErrorSummary, ROUTE_REASON, alignDirection, snapGeom, snapLengthPt, snapTotalLength, curveBulge } from '../sim/roadtools.js';
 import { UIManager } from '../ui/UIManager.js';
 import { VIEW_KEYS, VIEW_GROUPS, VIEW_BY_KEY } from '../sim/views.js';
 
 const SAVE_KEY = 'modelforge-city-save-v1';
+
+/** 向量 → 最近的主方向（南北 / 东西）：1=N 2=E 4=S 8=W（与 roadDir 位一致）；0 = 无法判定 */
+function dirOfVector(dx, dy) {
+  if (Math.abs(dx) < 1e-6 && Math.abs(dy) < 1e-6) return 0;
+  if (Math.abs(dx) >= Math.abs(dy)) return dx >= 0 ? 2 : 8;
+  return dy >= 0 ? 4 : 1;
+}
+/** 向量 → 单位方向向量 {ux, uy}（单行道虚线与箭头方向用）；0 向量返回 {0,0} */
+function dirVecOf(dx, dy) {
+  const l = Math.hypot(dx, dy);
+  return l > 1e-6 ? { ux: dx / l, uy: dy / l } : { ux: 0, uy: 0 };
+}
 
 // 俯仰（R 俯视 / F 仰视）的可调范围与手感：单位弧度。
 // 注意：这里用的是 OrbitControls 的极角 polar（相机与 +Y 轴的夹角）：
@@ -84,6 +96,10 @@ export class App {
     this.roadCurve = 0; // 当前拖拽的矢高比（圆弧弯曲），0 = 直线
     this._phase = null; // 修路手势阶段：'line'（拖出线段）→ 'bend'（移动指针弯曲成弧）
     this._roadRoute = null;
+    this.drawMode = 'curve';  // 修路绘制模式（K2 风格）：'curve' 曲线 / 'straight' 直线 / 'oneway' 单行道
+    this.roadOneWay = 0;      // 画路时给新路设单行道方向：0 双向 / 1 N / 2 E / 4 S / 8 W（沿起笔→落笔方向）
+    this.roadGuideDir = 0;    // 辅助对齐方向组：0（0/90 正交）/ 45（45/135）/ 30（30/120）/ 60（60/150），-1 = 关
+    this._selSeg = null;      // 选中的道路段（oneway/laneedit 点击整段）：{ cells, type }
     this.zoneType = Z_R;
     this.facType = 1;
     this.transitKind = 'bus';   // 交通建造工具：bus/taxi/freight 线路，metro/rail 轨道
@@ -140,6 +156,13 @@ export class App {
     this.ui.refreshAll();
     this._loop = this._loop.bind(this);
     requestAnimationFrame(this._loop);
+  }
+
+  /** 当前绘制模式（给 UI 读）：'curve' | 'straight' | 'oneway' */
+  get roadDrawMode() {
+    if (this.drawMode === 'oneway') return 'oneway';
+    if (this.drawMode === 'straight' || this.roadStraightMode) return 'straight';
+    return 'curve';
   }
 
   _centerCamera(tx, ty, dist, polar) {
@@ -240,7 +263,7 @@ export class App {
       else if (k === 'pageup') { e.preventDefault(); this.setRoadElev(this.roadElev + 1); }
       else if (k === 'pagedown') { e.preventDefault(); this.setRoadElev(this.roadElev - 1); }
       else if (k === 't') this.setTool('signal');
-      else if (k === 'u') this.setTool('oneway');
+      else if (k === 'u') this.startOneWayDraw();
       else if (k === 'j') this.setTool('laneedit');
       else if (k === 'k') this.setTool('nodeedit');
       else if (k === 'p') this.upgradeSelectedFacility();
@@ -441,62 +464,82 @@ export class App {
     const w = this._pickWorld(cx, cy);
     if (!w) return;
     const c = this.city;
+    const mode = d.roadMode || 'curve'; // 曲线 / 直线 / 单行道
     // ---- 起笔吸附（按下时确定，并固定到 drag 上避免抖动）----
     if (!d.startSnap) {
       const sr = this.roadSnapRadius || 0;
       const sn0 = sr > 0 ? snapToRoadNet(c, w.fx, w.fy, sr, { nodesOnly: false, includeStroke: true }) : { hit: false };
-      // 只在指针确实靠近该点时吸附；起点默认是按下格
       let sx0 = startCell % GRID, sy0 = (startCell / GRID) | 0;
       let snapKind = '';
       if (sn0.hit && sn0.dist <= sr) { sx0 = sn0.x; sy0 = sn0.y; snapKind = sn0.kind; }
       d.startSnap = { x: sx0, y: sy0, kind: snapKind };
     }
     const sx = d.startSnap.x, sy = d.startSnap.y;
-    // ---- 方向：角度吸附 + 平行/垂直对齐 ----
-    let step = d.snapStep;
+    // ---- 方向：对齐吸附（平行/垂直/辅助方向，兼容任意角度道路）+ 角度吸附 ----
     const rawDx = w.fx - sx, rawDy = w.fy - sy;
     let usedAlign = false;
-    if (!d.forceStraight && step === 0 && this.roadAlign && !this.altDown) {
-      const ref = nearbyRoadDirection(c, sx, sy, 3.5);
-      if (ref !== null) {
-        // 指针远离参考方向超过 12° 才启用对齐（避免小段贴路时被强行对齐）
-        const rawDeg = Math.atan2(rawDy, rawDx) * 180 / Math.PI;
-        const diff = Math.abs(((rawDeg - ref + 540) % 360) - 180);
-        const perp = Math.abs(((rawDeg - (ref + 90) + 540) % 360) - 180);
-        if (Math.min(diff, perp) <= 12) { step = 0; usedAlign = true; }
+    let al = null;
+    if (this.roadAlign && !this.altDown) {
+      const extra = this._alignExtras();
+      al = alignDirection(c, sx, sy, rawDx, rawDy, d.snapStep, { extra, tol: 12 });
+      if (al.aligned) { usedAlign = true; }
+    }
+    if (!al) al = alignDirection(c, sx, sy, rawDx, rawDy, d.snapStep, { extra: null, tol: 0 });
+
+    // ---- 曲线弯弧（K2 手感：拖拽先定弦，再侧移弯弧）----
+    //   规则：起笔后指针沿当前方向拉出弦（直线）；当指针相对弦线「侧向」偏离超过死区（0.28 格）时，
+    //   方向与弦长冻结（B 点不再跟着指针转），侧向偏移量决定弓高 → 形成圆弧；
+    //   回到弦线附近（侧偏 < 死区）后恢复自由方向，可以继续拉长/改方向。
+    const bendOn = (mode === 'curve' && !d.forceStraight);
+    let bulge = 0;
+    let chordEnd = null; // 弯弧时的弦终点（冻结）
+    if (bendOn) {
+      if (!d.curveU) d.curveU = { ux: al.ux, uy: al.uy };
+      const u = d.curveU;
+      const tProj = rawDx * u.ux + rawDy * u.uy;
+      const lat = -rawDx * u.uy + rawDy * u.ux; // 指针相对弦线的有符号侧偏（格）
+      if (Math.abs(lat) > 0.28 && tProj >= 1.6) {
+        // 弯弧：弦长取「已拉出的最大长度」冻结（d.curveT），方向仍用冻结的 u
+        const T = Math.max(1.6, d.curveT || tProj);
+        chordEnd = { x: sx + u.ux * T, y: sy + u.uy * T };
+        const cb = curveBulge(sx, sy, chordEnd.x, chordEnd.y, w.fx, w.fy, 1.6, { maxPerp: 6.5 });
+        bulge = cb.ok ? cb.bulge : 0;
+        if (Math.abs(bulge) < 1e-3) chordEnd = null;
+      } else {
+        d.curveU = { ux: al.ux, uy: al.uy };
+        d.curveT = Math.max(0, Math.min(GRID, tProj));
       }
     }
     let sn;
-    if (usedAlign) {
-      const ref = nearbyRoadDirection(c, sx, sy, 3.5);
-      const al = snapToAlign(rawDx, rawDy, ref, 0);
-      let t = rawDx * al.ux + rawDy * al.uy;
-      if (t < 0.45) t = 0.45;
-      let ex = Math.max(0, Math.min(GRID - 1, sx + al.ux * t));
-      let ey = Math.max(0, Math.min(GRID - 1, sy + al.uy * t));
-      sn = { ex, ey, deg: al.deg, len: Math.hypot(ex - sx, ey - sy), ux: al.ux, uy: al.uy };
+    if (chordEnd) {
+      sn = { ex: chordEnd.x, ey: chordEnd.y, deg: (Math.atan2(d.curveU.uy, d.curveU.ux) * 180) / Math.PI, len: Math.hypot(chordEnd.x - sx, chordEnd.y - sy), ux: d.curveU.ux, uy: d.curveU.uy };
     } else {
-      sn = freeEndpoint(sx, sy, w.fx, w.fy, step, 0.45);
+      const t = Math.max(0.45, rawDx * al.ux + rawDy * al.uy);
+      const ex = Math.max(0, Math.min(GRID - 1, sx + al.ux * t));
+      const ey = Math.max(0, Math.min(GRID - 1, sy + al.uy * t));
+      sn = { ex, ey, deg: al.deg, len: Math.hypot(ex - sx, ey - sy), ux: al.ux, uy: al.uy };
     }
     let bx = sn.ex, by = sn.ey;
-    // ---- 长度吸附（沿方向）----
-    if (this.roadLenSnap > 0) {
-      const ux = sn.ux, uy = sn.uy;
-      let t = (bx - sx) * ux + (by - sy) * uy;
-      t = snapLength(t, this.roadLenSnap);
-      bx = Math.max(0, Math.min(GRID - 1, sx + ux * t));
-      by = Math.max(0, Math.min(GRID - 1, sy + uy * t));
-      // 若贴边被裁，重新取裁后长度
-      const alen = Math.hypot(bx - sx, by - sy);
-      sn = { ex: bx, ey: by, deg: Math.atan2(by - sy, bx - sx) * 180 / Math.PI, len: alen, ux: alen > 1e-6 ? (bx - sx) / alen : 0, uy: alen > 1e-6 ? (by - sy) / alen : 0 };
+    // ---- 落笔几何吸附：靠近已有道路段（投影到线段 / 端点）时把终点吸过去（K2 风格的接路）----
+    let endSnapInfo = null;
+    const endR = (this.roadSnapRadius || 0) * 0.75;
+    if (!chordEnd && endR > 0 && Math.hypot(bx - sx, by - sy) > 1.2) {
+      const eg = snapGeom(c, bx, by, endR, { includeStroke: true });
+      if (eg.hit && eg.kind !== 'stroke') {
+        // 只在终点确实靠近该段时才吸（避免拖拽中途把整条路拽歪）
+        const dist2 = Math.hypot(eg.x - bx, eg.y - by);
+        if (dist2 <= Math.min(endR, 0.9)) { bx = eg.x; by = eg.y; endSnapInfo = eg; sn = { ...sn, ux: bx - sx, uy: by - sy, len: Math.hypot(bx - sx, by - sy) }; }
+      }
     }
-    // ---- 弯曲：指针相对弦的垂直偏移 → 矢高比 ----
-    let bulge = 0;
-    if (!d.forceStraight && Math.hypot(bx - sx, by - sy) >= 1.6) {
-      bulge = bulgeFromPointer(sx, sy, bx, by, w.fx, w.fy);
-      if (Math.abs(bulge) < 0.022) bulge = 0;
+    // ---- 长度吸附：把总长吸到 4 / 8 格整数倍（K2 风格）----
+    if (this.roadLenSnap > 0 && !endSnapInfo && !chordEnd) {
+      const l0 = Math.hypot(bx - sx, by - sy);
+      const ux = l0 > 1e-6 ? (bx - sx) / l0 : sn.ux, uy = l0 > 1e-6 ? (by - sy) / l0 : sn.uy;
+      const sp = snapTotalLength(sx, sy, ux, uy, l0, this.roadLenSnap);
+      bx = sp.ex; by = sp.ey;
+      sn = { ...sn, ux, uy, len: sp.len };
     }
-    const cacheKey = bx.toFixed(3) + ',' + by.toFixed(3) + ':' + bulge.toFixed(3) + ':' + d.roadType + ':e' + this.roadElev + ':' + step + ':' + (usedAlign ? 1 : 0) + ':' + this.roadLenSnap + ':' + sx.toFixed(2) + ',' + sy.toFixed(2);
+    const cacheKey = bx.toFixed(3) + ',' + by.toFixed(3) + ':' + bulge.toFixed(3) + ':' + d.roadType + ':e' + this.roadElev + ':' + d.snapStep + ':' + (usedAlign ? 1 : 0) + ':' + this.roadLenSnap + ':' + mode + ':' + (this.roadOneWay | 0) + ':' + sx.toFixed(2) + ',' + sy.toFixed(2);
     if (this._roadCacheKey === cacheKey && this._roadRoute) return;
     const straight = Math.abs(bulge) < 1e-3;
     let pts;
@@ -510,7 +553,6 @@ export class App {
     const world = (gx, gy) => [(gx - GRID / 2 + 0.5) * CELL, (gy - GRID / 2 + 0.5) * CELL];
     const previewW = pts.map((q) => world(q.x, q.y));
     const arcLen = polylineLength(pts);
-    // 分段是否可建（按段中点的格子 + 原因）：直接用 evaluateRoute 的逐格判定（含「禁止覆盖」的 overlap）
     const segValid = new Array(GRID * GRID).fill(false);
     const segReason = new Array(GRID * GRID).fill('');
     for (let k = 0; k < cells.length; k++) {
@@ -518,31 +560,74 @@ export class App {
       if (cx1 < 0 || cy1 < 0 || cx1 >= GRID || cy1 >= GRID) continue;
       const ci = cy1 * GRID + cx1;
       const ok = ev.segValid[k] !== false;
-      // 同一格被路线多次覆盖时，只要有一次不合法就标红
       if (!segValid[ci] || !ok) { segValid[ci] = ok; segReason[ci] = ok ? '' : (ev.reasons[k] || ''); }
     }
     const rawDeg = Math.atan2(w.fy - sy, w.fx - sx) * 180 / Math.PI;
-    const snapDeg = (usedAlign || d.snapStep > 0) ? Math.round(rawDeg / (usedAlign ? 45 : d.snapStep)) * (usedAlign ? 45 : d.snapStep) : rawDeg;
     const realDeg = Math.atan2(by - sy, bx - sx) * 180 / Math.PI;
-    const delta = ((realDeg - snapDeg + 540) % 360) - 180;
+    // 单行道方向：单行道模式下沿「起笔 → 落笔」方向自动取主方向；其它模式取「新路单行」按钮选的方向
+    const oneWayDir = mode === 'oneway' ? dirOfVector(bx - sx, by - sy) : (this.roadOneWay | 0);
     this.roadCurve = bulge;
     this._roadRoute = {
       cells, pts, bulge, arcLen, cost: ev.cost, add: ev.add, upgrade: ev.upgrade, blocked: ev.blocked, affordable: ev.affordable,
       end: [bx, by], bend: !straight, elev: this.roadElev, reasons: segReason, counts: ev.counts, error: ev.error,
-      startSnap: d.startSnap,
+      startSnap: d.startSnap, mode, oneWayDir, dirVec: dirVecOf(bx - sx, by - sy),
     };
-    this.world.setRoadPreview({ previewW, segValid, snapDeg, angle: realDeg, deltaDeg: straight && (d.snapStep > 0 || usedAlign) ? delta : 0, elev: this.roadElev, reasons: segReason, affordable: ev.affordable }, d.roadType, c);
-    // 吸附标记：起点吸附点（绿/黄环）+ 终点（靠近路网时高亮可接）
+    const snapDeg = usedAlign ? al.deg : (d.snapStep > 0 ? Math.round(rawDeg / d.snapStep) * d.snapStep : rawDeg);
+    const delta = ((realDeg - snapDeg + 540) % 360) - 180;
+    this.world.setRoadPreview({ previewW, segValid, snapDeg, angle: realDeg, deltaDeg: straight && (d.snapStep > 0 || usedAlign) ? delta : 0, elev: this.roadElev, reasons: segReason, affordable: ev.affordable, direction: oneWayDir || undefined, mode }, d.roadType, c);
     const marks = [];
     if (d.startSnap.kind) marks.push({ x: sx, y: sy, color: d.startSnap.kind === 'stroke' ? 0xffd166 : 0x3ddc84, r: 1.15 });
-    const endSnap = (this.roadSnapRadius || 0) > 0 ? snapToRoadNet(c, bx, by, this.roadSnapRadius * 0.75, {}) : { hit: false };
-    if (endSnap.hit && endSnap.kind !== 'stroke') marks.push({ x: endSnap.x, y: endSnap.y, color: 0x3ddc84, r: 1.15 });
+    if (endSnapInfo) marks.push({ x: endSnapInfo.x, y: endSnapInfo.y, color: 0x3ddc84, r: 1.15 });
+    else if (!chordEnd && this.roadSnapRadius > 0) {
+      const es = snapToRoadNet(c, bx, by, this.roadSnapRadius * 0.75, {});
+      if (es.hit && es.kind !== 'stroke') marks.push({ x: es.x, y: es.y, color: 0x3ddc84, r: 1.15 });
+    }
     this.world.setNodeMarks(marks);
     this.ui.showRoadReadout(realDeg, arcLen, ev, d.snapStep, bulge, straight, this.roadElev, {
       align: usedAlign, lenSnap: this.roadLenSnap > 0, snapKind: d.startSnap.kind, error: ev.error, startSnap: d.startSnap,
-      grade: { cut: ev.cut || 0, fill: ev.fill || 0, tunnel: ev.tunnel || 0 },
+      grade: { cut: ev.cut || 0, fill: ev.fill || 0, tunnel: ev.tunnel || 0 }, oneWay: oneWayDir || (this.roadOneWay | 0), mode,
     });
     this._roadCacheKey = cacheKey;
+  }
+
+  /** 对齐辅助方向（roadGuideDir）：0 → 0/90（正交）；45 → 45/135；30 → 30/120；60 → 60/150；-1 → 关 */
+  _alignExtras() {
+    const g = this.roadGuideDir;
+    if (g === -1) return [];
+    if (g === 45) return [45, 135];
+    if (g === 30) return [30, 120];
+    if (g === 60) return [60, 150];
+    return [0, 90];
+  }
+
+  /**
+   * 给一条刚施工完成的路线设置单行方向（K2 风格：拖拽起笔 → 落笔 即行驶方向）。
+   *   · 依次对路线格调用 city.setRoadDirAuto（1 车道道路自动沿该轴改向；路口多向 / 无该向路臂 拒绝）
+   *   · 返回 { ok, failed, reasons } 并 toast 汇总
+   */
+  _applyOneWayToRoute(route, dir) {
+    if (!route || !route.cells || !(dir === 1 || dir === 2 || dir === 4 || dir === 8)) return { ok: 0, failed: 0 };
+    // 单行判定依赖 roadMask（路臂）：刚铺完的路 mask 还是 0（_onRoadUp 里此时还没重建图）→
+    //   先重建一次路网掩码，否则每格都会误报「这个方向没有道路连接」
+    this.city._rebuildGraph();
+    let ok = 0, failed = 0; const reasons = [];
+    for (const [x, y] of route.cells) {
+      if (!this.city.inb(x, y)) continue;
+      const i = y * GRID + x;
+      if (!this.city.road[i]) continue;
+      const r = this.city.setRoadDirAuto(x, y, dir);
+      if (r.ok) ok++;
+      else if (r.reason) { failed++; if (!reasons.includes(r.reason)) reasons.push(r.reason); }
+    }
+    if (ok > 0) {
+      this._changed = true;
+      this.city.dirty.graph = true;
+      const dn = { 1: '向北 ↑', 2: '向东 →', 4: '向南 ↓', 8: '向西 ←' }[dir] || '';
+      this.ui.toast('单行道', `已设单行方向：${dn}（${ok} 格）${failed ? ` · ${failed} 格未设（${reasons[0] || ''}）` : ''}`, failed ? 'info' : 'ok', 2200);
+    } else if (failed > 0) {
+      this.ui.toast('单行道', `${failed} 格未设单行：${reasons[0] || '该路段不能设单行'}`, 'warn', 2400);
+    }
+    return { ok, failed };
   }
 
   _onPointerDown(e) {
@@ -560,6 +645,8 @@ export class App {
         roadType: this.roadType, snapStep: this._snapStep(), moved: false, tool: this.tool, preSnap: this._snapshot(),
         forceStraight: this.roadStraightMode || this.shiftDown,
         startSnap: null,
+        roadMode: this.drawMode === 'oneway' ? 'oneway' : (this.roadStraightMode ? 'straight' : 'curve'),
+        roadOneWay: this.drawMode === 'oneway' ? 0 : (this.roadOneWay | 0),
       };
       if (this.tool === 'nodeedit') {
         // 节点编辑：必须是道路节点（端点/路口/拐角）才能拖
@@ -680,11 +767,15 @@ export class App {
         const w = this._pickWorld(e.clientX, e.clientY);
         const gtype = this.tool === 'road' ? this.roadType : this._trackRoadId(this.transitKind);
         if (w) this.world.setRoadGuide(cell, w, this._snapStep(), gtype, this.city);
-        // 悬停起笔吸附点标记：靠近路网节点/曲线点时高亮（提示可接上去）
+        // 悬停起笔吸附点标记：靠近路网节点/曲线点 / 道路段时高亮（K2 风格的接路提示：绿环=节点，青环=线段投影）
         const sr = this.roadSnapRadius || 0;
         const sn = (sr > 0 && w) ? snapToRoadNet(this.city, w.fx, w.fy, sr, {}) : { hit: false };
         if (sn.hit) this.world.setNodeMarks([{ x: sn.x, y: sn.y, color: sn.kind === 'stroke' ? 0xffd166 : 0x3ddc84, r: 1.1, dy: 0.35 }]);
-        else this.world.setNodeMarks([]);
+        else {
+          const eg = (sr > 0 && w) ? snapGeom(this.city, w.fx, w.fy, sr * 0.75, { includeStroke: true }) : { hit: false };
+          if (eg.hit && eg.kind === 'segment') this.world.setNodeMarks([{ x: eg.x, y: eg.y, color: 0x30d5c8, r: 0.95, dy: 0.32 }]);
+          else this.world.setNodeMarks([]);
+        }
       }
       if (this.tool === 'nodeedit' && !this._drag) {
         const w = this._pickWorld(e.clientX, e.clientY);
@@ -833,6 +924,15 @@ export class App {
           const cells = (res.changedCells || []).filter(([x, y]) => this.city.road[y * GRID + x] === roadType);
           if (cells.length > 0) this.city.addStroke(roadType, pts, cells);
         }
+      }
+      // 单行道模式：给本次新铺 / 改动的格子设置行进方向（起笔 → 落笔；1 车道沿路改向，方向不符的格提示）
+      //   只作用于本次真正改动过的格（changedCells），不波及拖拽经过的既有道路
+      const routeForOneWay = res.changedCells && res.changedCells.length ? { ...route, cells: res.changedCells } : route;
+      if (route.mode === 'oneway' || d.roadMode === 'oneway') {
+        this._applyOneWayToRoute(routeForOneWay, route.oneWayDir || dirOfVector(route.end[0] - sx0, route.end[1] - sy0));
+      } else if ((route.oneWayDir || d.roadOneWay) && res.changed > 0) {
+        // 曲线 / 直线模式里「新路单行」选了方向：给新路同样设单行
+        this._applyOneWayToRoute(routeForOneWay, route.oneWayDir || d.roadOneWay);
       }
       if (res.failed > 0) {
         const why = route.error || res.reason || '';
@@ -1165,6 +1265,8 @@ export class App {
     this.world.clearRoadPreview();
     this.world.setNodeMovePreview(null);
     if (this.world.setNodeMarks) this.world.setNodeMarks([]);
+    if (this.world.setSegHighlight) this.world.setSegHighlight(null);
+    this._selSeg = null;
     this._roadRoute = null;
     if (this.world.clearInterchangePreview) this.world.clearInterchangePreview();
     this.ui.hideRoadReadout();
@@ -1208,10 +1310,10 @@ export class App {
       this.ui.toast('节点编辑', '在底部细类里点「节点编辑」工具后：拖动白色圆环标出的端点 / 路口 / 拐角，相连道路会自动重连（撤销 Ctrl+Z）', 'info', 3200);
     }
     if (this.tool === 'oneway') {
-      this.ui.toast('单行道', '先选一个方向（N/E/S/W 或双向），再点/拖道路：车辆只允许按该方向行驶（影响寻路/通勤/车流）', 'info', 3000);
+      this.ui.toast('单行道', '先选一个方向（北/东/南/西 或双向），再点一段路：整段一键设单行（像《城市：天际线 2》整条路一个方向；端点/转弯口自动保留双向）· 也可以用「绘制模式 · 单行道」直接拖拽画单行道', 'info', 3600);
     }
     if (this.tool === 'laneedit') {
-      this.ui.toast('车道设置', '先选车道数（默认/2/4/6），再点道路：手动覆盖该段车道数（影响通行容量与车道线）', 'info', 3000);
+      this.ui.toast('车道设置', '先选车道数（默认/2/4/6），再点一段路：整段一键覆盖车道数（影响通行容量与车道线）', 'info', 3000);
     }
     if (this.tool === 'signal') {
       this.ui.toast('红绿灯', '路口默认开启红绿灯（四向独立相位）；点击路口可关闭 / 重新开启信号灯', 'info', 3000);
@@ -1225,20 +1327,102 @@ export class App {
     this.ui.refreshAll();
   }
 
-  /** 切换“强制直线”模式（C 键）：开启后拖拽不会弯曲成弧 */
-  toggleStraightRoad() {
-    this.roadStraightMode = !this.roadStraightMode;
-    this.ui.syncTool();
-    this.ui.toast('修路', this.roadStraightMode ? '直线模式：拖拽不会弯曲' : '曲线模式：拖到终点后移动指针即可把路弯成弧', 'info', 2200);
+  /** U 键：进入「单行道」绘制（道路工具 + 单行道模式；再按一次回到普通道路绘制） */
+  startOneWayDraw() {
+    if (this.tool === 'road' && this.drawMode === 'oneway') {
+      this.setDrawMode('curve');
+      return;
+    }
+    this.setTool('road');
+    this.setDrawMode('oneway');
   }
 
-  /** 切换道路角度吸附：15° → 45° → 90° → 关闭 */
+  /**
+   * 单行道工具点一段路 → 整段一键设置（K2 风格）：
+   *   · dirSel = 0 双向：整段恢复双向
+   *   · dirSel 为 N/S/E/W：给该段所有格设该方向（1 车道沿路走向自动翻转；方向与整段轴线不符 → 只设兼容的格并提示）
+   *   · 选中段高亮（_selSeg）显示在渲染层
+   */
+  // eslint-disable-next-line no-unused-vars
+  _applyOneWaySegment(cx, cy) {
+    const seg = this.city.roadSegmentAt(cx, cy);
+    if (!seg) { this.ui.toast('单行道', '这里没有可设单行的道路（轨道不支持）', 'warn', 1600); return; }
+    const dir = this.dirSel | 0;
+    let ok = 0, failed = 0, flipped = 0, skipped = 0; const reasons = [];
+    for (const [sx, sy] of seg.cells) {
+      const r = this.city.setRoadDirAuto(sx, sy, dir);
+      if (r.ok) { ok++; if (r.auto === 'flipped') flipped++; }
+      else if (r.reason) {
+        // 端点 / 转弯格没有该方向的道路连接：跳过不设（保留双向，让车辆能拐出）→ 不算失败
+        if (/方向没有道路连接/.test(r.reason) && dir !== 0) { skipped++; }
+        else { failed++; if (!reasons.includes(r.reason)) reasons.push(r.reason); }
+      }
+    }
+    this._selSeg = { cells: seg.cells, type: seg.type, axis: seg.axis };
+    if (this.world.setSegHighlight) this.world.setSegHighlight(seg.cells);
+    if (ok > 0) {
+      this._changed = true;
+      this._renderOneWay();
+      const dn = { 0: '双向', 1: '向北 ↑', 2: '向东 →', 4: '向南 ↓', 8: '向西 ←' }[dir] || '';
+      this.ui.toast('单行道', `已设整段 ${seg.cells.length - skipped} 格：${dn}${flipped ? ` · ${flipped} 格沿路改向` : ''}${skipped ? ` · ${skipped} 格端点/转弯口保持双向` : ''}${failed ? ` · ${failed} 格未设（${reasons[0] || ''}）` : ''}`, failed ? 'info' : 'ok', 2400);
+    } else if (failed > 0) {
+      this.ui.toast('单行道', `整段 ${failed} 格未设单行：${reasons[0] || '方向与道路走向不符'}`, 'warn', 2400);
+    } else if (dir === 0) {
+      this.ui.toast('单行道', '该段已是双向通行', 'info', 1400);
+    } else {
+      this.ui.toast('单行道', '该段已是这个单行方向', 'info', 1400);
+    }
+  }
+
+  /** 车道工具点一段路 → 整段一键设车道数（方向不变） */
+  _applyLanesSegment(cx, cy) {
+    const seg = this.city.roadSegmentAt(cx, cy);
+    if (!seg) { this.ui.toast('车道设置', '这里没有可设车道的道路', 'warn', 1600); return; }
+    const n = this.laneSel | 0;
+    let ok = 0, failed = 0; const reasons = [];
+    for (const [sx, sy] of seg.cells) {
+      const r = this.city.setRoadLanes(sx, sy, n);
+      if (r.ok) ok++;
+      else if (r.reason) { failed++; if (!reasons.includes(r.reason)) reasons.push(r.reason); }
+    }
+    this._selSeg = { cells: seg.cells, type: seg.type, axis: seg.axis };
+    if (this.world.setSegHighlight) this.world.setSegHighlight(seg.cells);
+    if (ok > 0) {
+      this._changed = true;
+      this._renderOneWay();
+      this.ui.toast('车道设置', `已设整段 ${seg.cells.length} 格：${n === 0 ? '恢复默认车道数' : `${n} 车道`}${failed ? ` · ${failed} 格未设（${reasons[0] || ''}）` : ''}`, failed ? 'info' : 'ok', 2000);
+    } else if (failed > 0) {
+      this.ui.toast('车道设置', `整段 ${failed} 格未设：${reasons[0] || '车道数超出范围'}`, 'warn', 2200);
+    }
+  }
+
+  /** 切换「曲线 / 直线」绘制（C 键）：曲线模式下弯弧跟随指针；直线模式不弯 */
+  toggleStraightRoad() {
+    this.roadStraightMode = !this.roadStraightMode;
+    this.drawMode = this.roadStraightMode ? 'straight' : 'curve';
+    this.ui.syncTool();
+    this.ui.toast('修路', this.roadStraightMode ? '直线模式：拖拽不会弯曲' : '曲线模式：拖拽时指针偏离弦线即弯成弧（跟手动）', 'info', 2200);
+  }
+
+  /** 切换道路角度吸附：0（自由）→ 15° → 45° → 90° → 0 */
   cycleRoadSnap() {
     const order = [0, 15, 45, 90];
     const idx = order.indexOf(this.roadSnap);
     this.roadSnap = order[(idx + 1) % order.length];
     this.ui.syncTool();
-    this.ui.toast('道路角度吸附', this.roadSnap === 0 ? '自由角度（任意角度画路）' : `每 ${this.roadSnap}° 吸附` + (this.roadSnap === 90 ? '（正交，仅横/竖）' : ''), 'info', 1800);
+    this.ui.toast('道路角度吸附', this.roadSnap === 0 ? '自由角度（任意角度画路）' : `每 ${this.roadSnap}°` + (this.roadSnap === 90 ? '（正交，仅横/竖）' : ''), 'info', 1800);
+  }
+
+  /** 切换道路绘制模式（K2 风格）：曲线 → 直线 → 单行道 → 曲线（按 C 键或细类按钮） */
+  setDrawMode(mode) {
+    const m = (mode === 'oneway' || mode === 'straight' || mode === 'curve') ? mode : 'curve';
+    this.drawMode = m;
+    if (m === 'straight') this.roadStraightMode = true;
+    else if (m === 'curve') this.roadStraightMode = false;
+    if (m !== 'oneway') this.roadOneWay = 0;
+    this.ui.syncTool();
+    const txt = { curve: '曲线：拖拽时指针偏离弦线即弯成弧', straight: '直线：拖拽不会弯曲', oneway: '单行道：拖拽画路并沿起笔 → 落笔方向设单行（反向自动翻转为该路走向）' }[m];
+    this.ui.toast('绘制模式', txt, 'info', 2200);
   }
 
   /** 当前生效的角度吸附步长（按住 Shift 临时关闭） */
@@ -1315,21 +1499,15 @@ export class App {
     if (this.tool === 'oneway') {
       if (cell === this._lastPaintCell) return;
       this._lastPaintCell = cell;
-      const r = this.city.setRoadDir(cx, cy, this.dirSel);
-      if (r.ok) {
-        this._changed = true;
-        if (this._renderOneWay) this._renderOneWay();
-      } else if (r.reason) this.ui.toast('单行道', r.reason + `（${cx}, ${cy}）`, 'warn', 1600);
+      // K2 风格：点一段路 → 整段一键设单行（方向由「该段轴线」决定：水平段 → 东/西，竖直段 → 南/北；双向 0 = 恢复双向）
+      this._applyOneWaySegment(cx, cy);
       return;
     }
     if (this.tool === 'laneedit') {
       if (cell === this._lastPaintCell) return;
       this._lastPaintCell = cell;
-      const r = this.city.setRoadLanes(cx, cy, this.laneSel);
-      if (r.ok) {
-        this._changed = true;
-        this.world._rebuildRoads && this.world.rebuildAll && this.world.rebuildAll();
-      } else if (r.reason) this.ui.toast('车道设置', r.reason + `（${cx}, ${cy}）`, 'warn', 1600);
+      // K2 风格：点一段路 → 整段一键设车道数
+      this._applyLanesSegment(cx, cy);
       return;
     }
     if (this.tool === 'signal') {

@@ -26,6 +26,7 @@ function keyRig() {
   a.setTransitTool = (kind) => { calls.push(['setTransitTool', kind]); a.transitKind = kind; a.tool = 'transit'; };
   a.cycleRoadSnap = () => calls.push(['cycleRoadSnap']);
   a.toggleStraightRoad = () => calls.push(['toggleStraightRoad']);
+  a.startOneWayDraw = () => calls.push(['startOneWayDraw']);
   a.setRoadElev = (n) => calls.push(['setRoadElev', n]);
   a.upgradeSelectedFacility = () => calls.push(['upgrade']);
   a.rotateInterchange = (n) => calls.push(['rotateInterchange', n]);
@@ -79,7 +80,7 @@ test('快捷键保留：1/2/3 道路、C/V/X 分区、T/U/J/K 工具、G/L/H/Pag
     expectOne('PageUp', ['setRoadElev', 1]);
     expectOne('PageDown', ['setRoadElev', -1]);
     expectOne('t', ['setTool', 'signal', undefined]);
-    expectOne('u', ['setTool', 'oneway', undefined]);
+    expectOne('u', ['startOneWayDraw']);
     expectOne('j', ['setTool', 'laneedit', undefined]);
     expectOne('k', ['setTool', 'nodeedit', undefined]);
     expectOne('p', ['upgrade']);

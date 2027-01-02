@@ -93,26 +93,53 @@ export function roadSubHtml(app, tab = 'road') {
       ${row('轨道', [9, 10])}
       <div class="sub-row sub-note"><span class="sub-tip">轨道已并入路网：与道路同一套工具（拖拽 / 角度吸附 / 对齐 / 曲线 / 高架 / 撤销 / 存档）。地铁轨独立路权不堵车、可从建筑下方穿过；铁路轨走空地，可修到边界接驳城际。铺好轨道后在「交通 → 站点线路」里串联站点设线。</span></div>`;
   } else if (active === 'opts') {
+    const drawMode = app.roadDrawMode || (app.roadStraightMode ? 'straight' : 'curve');
     pane = `
       <div class="sub-row">
-        <span class="sub-label">修路模式</span>
-        <button class="sub-btn${!app.roadStraightMode ? ' on' : ''}" data-curve="1" title="拖出线段后继续移动指针即可弯成圆弧">曲线</button>
-        <button class="sub-btn${app.roadStraightMode ? ' on' : ''}" data-curve="0" title="强制直线（不弯）">直线</button>
+        <span class="sub-label">绘制模式</span>
+        <button class="sub-btn${drawMode === 'curve' ? ' on' : ''}" data-drawmode="curve" title="曲线（默认）：拖拽时指针偏离起→终弦线即弯成弧（跟手动，像《城市：天际线 2》）">曲线</button>
+        <button class="sub-btn${drawMode === 'straight' ? ' on' : ''}" data-drawmode="straight" title="直线：拖拽不弯曲">直线</button>
+        <button class="sub-btn${drawMode === 'oneway' ? ' on' : ''}" data-drawmode="oneway" title="单行道：拖拽画路并沿起笔 → 落笔方向自动设单行（方向自动取南北/东西；1 车道小巷沿路改向）">单行道</button>
         <span class="sub-sep"></span>
         <span class="sub-label">角度吸附</span>
         ${btn('data-snap', 0, '自由', '自由角度：任意角度画路（默认）', app.roadSnap === 0)}
         ${btn('data-snap', 15, '15°', '每 15° 吸附', app.roadSnap === 15)}
         ${btn('data-snap', 45, '45°', '每 45° 吸附', app.roadSnap === 45)}
         ${btn('data-snap', 90, '90°', '仅横/竖（正交）', app.roadSnap === 90)}
-        <span class="sub-sep"></span>
+      </div>
+      <div class="sub-row">
         <span class="sub-label">对齐</span>
-        ${btn('data-align', 1, '平行/垂直', '靠近已有道路时自动对齐（按住 Alt 临时关闭）', app.roadAlign !== false)}
+        ${btn('data-align', 1, '平行/垂直', '靠近已有道路（含斜路/曲线路）时自动平行 / 垂直对齐（按住 Alt 临时关闭）', app.roadAlign !== false)}
         ${btn('data-align', 0, '关', '关闭自动对齐', app.roadAlign === false)}
+        <span class="sub-sep"></span>
+        <span class="sub-label">辅助方向</span>
+        ${btn('data-guide', 0, '正交', '对齐到 0° / 90°（横平竖直）', (app.roadGuideDir | 0) === 0)}
+        ${btn('data-guide', 45, '45°', '对齐到 45° / 135°（斜向）', (app.roadGuideDir | 0) === 45)}
+        ${btn('data-guide', 30, '30°', '对齐到 30° / 120°', (app.roadGuideDir | 0) === 30)}
+        ${btn('data-guide', 60, '60°', '对齐到 60° / 150°', (app.roadGuideDir | 0) === 60)}
+        ${btn('data-guide', -1, '关', '关闭辅助方向对齐（仅用附近道路平行/垂直与角度吸附）', (app.roadGuideDir | 0) === -1)}
         <span class="sub-sep"></span>
         <span class="sub-label">长度吸附</span>
         ${btn('data-lensnap', 0, '关', '不吸附长度', (app.roadLenSnap | 0) === 0)}
-        ${btn('data-lensnap', 4, '4格', '终点沿方向吸附到 4 格的整数倍', (app.roadLenSnap | 0) === 4)}
-        ${btn('data-lensnap', 8, '8格', '终点沿方向吸附到 8 格的整数倍', (app.roadLenSnap | 0) === 8)}
+        ${btn('data-lensnap', 4, '4格', '路线总长吸附到 4 格的整数倍（K2 风格）', (app.roadLenSnap | 0) === 4)}
+        ${btn('data-lensnap', 8, '8格', '路线总长吸附到 8 格的整数倍', (app.roadLenSnap | 0) === 8)}
+      </div>
+      <div class="sub-row">
+        <span class="sub-label">端点吸附</span>
+        ${btn('data-snapradius', 0, '关', '不吸附到已有路网点', (app.roadSnapRadius | 0) === 0)}
+        ${btn('data-snapradius', 1.4, '近', '吸附半径 1.4 格：靠近端点/路口才吸', Math.abs((app.roadSnapRadius || 0) - 1.4) < 0.01)}
+        ${btn('data-snapradius', 2.2, '中', '吸附半径 2.2 格（默认）：起笔 / 落笔自动吸到附近的路口、端点、拐角、曲线点或道路段', Math.abs((app.roadSnapRadius || 0) - 2.2) < 0.01)}
+        ${btn('data-snapradius', 3.4, '远', '吸附半径 3.4 格', Math.abs((app.roadSnapRadius || 0) - 3.4) < 0.01)}
+        <span class="sub-tip">起笔/落笔自动吸到附近道路节点（绿环）、曲线点（黄环，斜向也可对齐）或道路段（青环）</span>
+      </div>
+      <div class="sub-row">
+        <span class="sub-label">新路单行</span>
+        ${btn('data-roadoneway', 0, '双向', '新铺的路不设单行（正常双向）', (app.roadDrawMode || 'curve') !== 'oneway' && !(app.roadOneWay | 0))}
+        ${btn('data-roadoneway', 1, '北↑', '新铺的路设单行：向北（拖拽时按起笔→落笔方向自动取轴）', (app.roadDrawMode || 'curve') !== 'oneway' && (app.roadOneWay | 0) === 1)}
+        ${btn('data-roadoneway', 2, '东→', '新铺的路设单行：向东', (app.roadDrawMode || 'curve') !== 'oneway' && (app.roadOneWay | 0) === 2)}
+        ${btn('data-roadoneway', 4, '南↓', '新铺的路设单行：向南', (app.roadDrawMode || 'curve') !== 'oneway' && (app.roadOneWay | 0) === 4)}
+        ${btn('data-roadoneway', 8, '西←', '新铺的路设单行：向西', (app.roadDrawMode || 'curve') !== 'oneway' && (app.roadOneWay | 0) === 8)}
+        <span class="sub-tip">画路时即可给新路设单行（也可用「绘制模式 · 单行道」直接拖出单行道）</span>
       </div>
       <div class="sub-row">
         <span class="sub-label">道路高度</span>
@@ -126,15 +153,7 @@ export function roadSubHtml(app, tab = 'road') {
         <button class="sub-btn" data-elev-delta="-1" title="PageDown：降低一级">−1</button>
         <button class="sub-btn" data-elev-delta="1" title="PageUp：升高一级">+1</button>
       </div>
-      <div class="sub-row">
-        <span class="sub-label">端点吸附</span>
-        ${btn('data-snapradius', 0, '关', '不吸附到已有路网点', (app.roadSnapRadius | 0) === 0)}
-        ${btn('data-snapradius', 1.4, '近', '吸附半径 1.4 格：靠近端点/路口才吸', Math.abs((app.roadSnapRadius || 0) - 1.4) < 0.01)}
-        ${btn('data-snapradius', 2.2, '中', '吸附半径 2.2 格（默认）：起点/终点自动吸到附近的路口、端点、拐角或曲线点', Math.abs((app.roadSnapRadius || 0) - 2.2) < 0.01)}
-        ${btn('data-snapradius', 3.4, '远', '吸附半径 3.4 格', Math.abs((app.roadSnapRadius || 0) - 3.4) < 0.01)}
-        <span class="sub-tip">起笔/落笔自动吸到附近道路节点（绿环）或曲线点（黄环）</span>
-      </div>
-      <div class="sub-row sub-note"><span class="sub-tip">高架坡道坡度：相邻两格高差最多 1 级（+3 单位 ≈ 21°）；地面直接铺 +6 / +9 或从地面直接跳 +9 会提示「坡道过陡」，需先用 +3 引桥逐级升降（相邻高架之间同理）</span></div>`;
+      <div class="sub-row sub-note"><span class="sub-tip">画路（K2 风格）：拖拽 = 起笔→落笔定弦，曲线模式下指针偏移弦线即弯弧（跟手动）；对齐会吸附到附近任意角度道路（斜路/曲线的平行或垂直）与辅助方向；端点吸附把起/落笔吸到道路节点、曲线点或道路段；总长吸附把路线长度吸到 4/8 格倍数。高架坡道：相邻两格高差最多 1 级（+3 单位 ≈ 21°），超了提示「坡道过陡」，需 +3 引桥逐级升降</span></div>`;
   } else if (active === 'edit') {
     pane = `
       <div class="sub-row">
@@ -157,19 +176,19 @@ export function roadSubHtml(app, tab = 'road') {
       ${app.tool === 'oneway' ? `<div class="sub-row">
         <span class="sub-label">单行方向</span>
         ${btn('data-dirsel', 0, '双向', '双向通行（清除单行）', (app.dirSel | 0) === 0)}
-        ${btn('data-dirsel', 1, '北 ↑', '只允许向北行驶', (app.dirSel | 0) === 1)}
-        ${btn('data-dirsel', 2, '东 →', '只允许向东行驶', (app.dirSel | 0) === 2)}
-        ${btn('data-dirsel', 4, '南 ↓', '只允许向南行驶', (app.dirSel | 0) === 4)}
-        ${btn('data-dirsel', 8, '西 ←', '只允许向西行驶', (app.dirSel | 0) === 8)}
-        <span class="sub-tip">在道路上点击或拖拽设置；方向没有路臂会提示</span>
+        ${btn('data-dirsel', 1, '北 ↑', '只允许向北行驶（整段设单行，K2 风格：点一段路即整段生效）', (app.dirSel | 0) === 1)}
+        ${btn('data-dirsel', 2, '东 →', '只允许向东行驶（整段设单行）', (app.dirSel | 0) === 2)}
+        ${btn('data-dirsel', 4, '南 ↓', '只允许向南行驶（整段设单行）', (app.dirSel | 0) === 4)}
+        ${btn('data-dirsel', 8, '西 ←', '只允许向西行驶（整段设单行）', (app.dirSel | 0) === 8)}
+        <span class="sub-tip">点一段路 → 整段一键设置；1 车道（小巷）沿路走向自动改向；方向与道路走向不符会提示。也可在「绘制模式 · 单行道」里拖拽直接画单行道</span>
       </div>` : ''}
       ${app.tool === 'laneedit' ? `<div class="sub-row">
         <span class="sub-label">车道数</span>
-        ${btn('data-lanesel', 0, '默认', '恢复该道路类型的默认车道数', (app.laneSel | 0) === 0)}
-        ${btn('data-lanesel', 2, '2 车道', '覆盖为 2 车道', (app.laneSel | 0) === 2)}
-        ${btn('data-lanesel', 4, '4 车道', '覆盖为 4 车道', (app.laneSel | 0) === 4)}
-        ${btn('data-lanesel', 6, '6 车道', '覆盖为 6 车道', (app.laneSel | 0) === 6)}
-        <span class="sub-tip">在道路上点击或拖拽设置（不能超过该类型 +2 车道）</span>
+        ${btn('data-lanesel', 0, '默认', '恢复该道路类型的默认车道数（整段生效）', (app.laneSel | 0) === 0)}
+        ${btn('data-lanesel', 2, '2 车道', '覆盖为 2 车道（整段生效）', (app.laneSel | 0) === 2)}
+        ${btn('data-lanesel', 4, '4 车道', '覆盖为 4 车道（整段生效）', (app.laneSel | 0) === 4)}
+        ${btn('data-lanesel', 6, '6 车道', '覆盖为 6 车道（整段生效）', (app.laneSel | 0) === 6)}
+        <span class="sub-tip">点一段路 → 整段一键设车道数（不能超过该类型 +2 车道）</span>
       </div>` : ''}
       <div class="sub-row sub-note"><span class="sub-tip">道路不能直接覆盖：改类型需先拆除再铺（按新建全额计费）；同一类型可单格点击原地升降高度（按差价结算）；高架可垂直跨过地面道路自动形成双层立交（地面保留、桥面层互不连通）</span></div>`;
   } else {
